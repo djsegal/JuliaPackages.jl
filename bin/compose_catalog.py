@@ -1,0 +1,1019 @@
+#!/usr/bin/env python3
+"""Merge verified forge projects into a registered package snapshot."""
+import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+from urllib.parse import quote, urlsplit
+
+from binary_artifacts import normalize_platforms, registry_label
+from recover_release_trees import ARCHIVE_LIMIT_OUTCOMES, archive_path
+from reviewed_intake import SCOPE_MANIFEST, add_topics, bare_fields, match_license_files, staged_paths, staged_rows
+from runtime_projection import observations as runtime_observations
+from registry_census import apply_registry_authority, fixture_registries, reviewed_origins, verified_public_origin
+
+GENERAL = "23338594-aafe-5451-b93e-139f81909106"
+DATA = Path(__file__).resolve().parents[1] / "data"
+STDLIB_INPUTS = (DATA / "stdlib-sources.json", DATA / "stdlib-doc-symbols.json", DATA / "stdlib-manual-anchors.json")
+RECOVERED_REGISTRY_SOURCES = DATA / "registry-source-recovery.json"
+FIXTURE_EXCLUSIONS = DATA / "fixture-exclusions.json"
+PROJECT_INPUTS = (DATA / "stdlib-project-declarations.jsonl", DATA / "unregistered-project-declarations.jsonl")
+PROJECT_SCOPE_REVIEWS = DATA / "project-scope-reviews.json"
+SOURCE_RELATIONSHIPS = DATA / "source_relationships.jsonl"
+REVIEWED_SOURCE_HISTORY = DATA.parent / "docs/evidence/1377y/source-history.jsonl"
+ALTERNATE_SOURCE_HISTORY = DATA.parent / "docs/evidence/1377zc/source-history.jsonl"
+REVIEWED_LABELS = DATA.parent / "docs/evidence/1377y/reviewed-labels.jsonl"
+DOCUMENTATION_INPUT = DATA / "readme-documentation.jsonl"
+CITATION_INPUT = DATA / "citation-metadata.jsonl"
+ADVISORY_INPUT = DATA / "advisories-pilot.jsonl"
+STDLIB_LABEL_INPUT = DATA / "stdlib-labels.jsonl"
+STDLIB_PURPOSE = DATA / "stdlib-purpose.jsonl"
+STDLIB_EXAMPLE_INPUTS = (DATA / "stdlib-example-receipt.json", DATA / "stdlib-examples.jl")
+TAR_EXAMPLE_INPUTS = (DATA / "tar-roundtrip.json", DATA / "tar-roundtrip.jl")
+RELEASE_PURPOSE_INPUT = DATA / "release-purpose-reviews.jsonl"
+
+
+def add_pkgeval(record, report, origin):
+    general = next((row for row in record["registrations"] if row["registry"]["uuid"] == GENERAL), None)
+    if not general:
+        return
+    observation = report.get(general["name"])
+    if not observation or observation["status"] not in {"test", "fail", "skip", "crash", "kill"}:
+        return
+    version = observation.get("version")
+    release = general.get("versions", {}).get(version, {})
+    tree = release.get("git-tree-sha1")
+    if version != record.get("latest_version") or not tree or release.get("yanked"):
+        return
+    record["pkgeval"] = {**origin, "registry": GENERAL, "uuid": record["uuid"], "tree": tree,
+                         "version": version, "status": observation["status"], "reason": observation.get("reason"),
+                         "duration_seconds": observation.get("duration"),
+                         "log": origin["logs"] + quote(general["name"], safe="") + ".log"}
+
+
+def readme_reference(record):
+    forge = record["forge"]
+    raw = forge.pop("readme", None)
+    if not raw:
+        return None
+    if "oid" in raw and raw.get("text") is not None:
+        revision = forge.get("defaultBranchRef", {}).get("target", {}).get("oid")
+        if revision:
+            subdir = quote(record["subdir"], safe="/") + "/" if record.get("subdir") else ""
+            return {"source": f'{record["repository"]}/blob/{revision}/{subdir}README.md',
+                    "oid": raw["oid"], "revision": revision, "status": "observed"}
+    if "data" in raw:
+        data = raw["data"]
+        revision = data.get("commit_id")
+        if revision:
+            return {"source": f'{record["repository"]}/-/blob/{revision}/README.md',
+                    "oid": data["blob_id"], "revision": revision, "status": "observed"}
+        if data.get("html_url"):
+            return {"source": data["html_url"], "oid": data["sha"], "status": "observed"}
+    return None
+
+
+def source_key(url):
+    return (url or "").lower().rstrip("/").removesuffix(".git")
+
+
+def project_location(record):
+    return source_key(record["repository"]), record["subdir"] or ""
+
+
+def project_revision(record):
+    return (((record.get("forge") or {}).get("defaultBranchRef") or {}).get("target") or {}).get("oid")
+
+
+def matching_relationships(origins, reviews):
+    observed = {(source_key(row["repository"]), row["subdir"], row["name"], row["revision"]) for row in origins}
+    def key(claim):
+        return (source_key(claim["repository"]), claim["subdir"], claim["name"], claim["revision"])
+
+    return [review for review in reviews if (
+        {key(claim) for claim in review["locations"]} == observed if "locations" in review else
+        {key(review[role]) for role in ("ancestor", "descendant")} <= observed)]
+
+
+def exact_fixture(record, root, proof):
+    revision = proof["revision"]
+    return (
+        root and project_revision(root) == project_revision(record) == revision
+        and root["name"] == proof["root"]["name"]
+        and root.get("module_oid") == proof["root"]["module_blob"]
+        and record.get("module_oid") == proof["module_blob"]
+        and (root.get("project_blob") or proof["root"]["project_blob"]) == proof["root"]["project_blob"]
+        and (record.get("project_blob") or proof["project_blob"]) == proof["project_blob"]
+        and any(row["path"] == "test/runtests.jl" and re.fullmatch(r"[a-f0-9]{40}", row["blob"])
+                for row in proof["test_harness"])
+    )
+
+
+def reviewed_scope_matches(record, proof):
+    # Older discovery feeds omit the Project blob. The reviewed Project is
+    # still pinned by its immutable commit, scoped path and named module.
+    project_blob = proof.get("project_blob", "")
+    return (
+        re.fullmatch(r"[a-f0-9]{40}", project_blob)
+        and proof["revision"] == project_revision(record)
+        and proof["module_blob"] == record.get("module_oid")
+        and record.get("project_blob", project_blob) == project_blob
+    )
+
+
+def resolve_discovery(claims, exclusions):
+    claims = tuple(claims)
+    locations = defaultdict(list)
+    filtered = {}
+    roots = defaultdict(list)
+    for _, row in claims:
+        if not row["subdir"]:
+            roots[project_location(row)[0], project_revision(row)].append(row)
+    for feed, record in claims:
+        location = project_location(record)
+        fixture = exclusions.get((record["uuid"], location, record["name"]))
+        if fixture and (
+            reviewed_scope_matches(record, fixture) if fixture.get("status") == "new_uuid_scope_review" else
+            any(exact_fixture(record, root, fixture) for root in roots[location[0], fixture["revision"]])
+            if "root" in fixture else
+            fixture["revision"] == project_revision(record) or fixture["module_blob"] == record.get("module_oid")
+        ):
+            filtered[location] = fixture
+        else:
+            locations[location].append((feed, record))
+    sources = []
+    selected = None
+    for _, variants in sorted(locations.items()):
+        _, record = max(variants, key=lambda pair: (
+            (pair[1].get("forge") or {}).get("pushedAt") or "", bool(pair[1].get("module_oid")),
+            project_revision(pair[1]) or "", pair[0], json.dumps(pair[1], sort_keys=True)))
+        selected = selected or record
+        origins = sorted({(project_revision(row) or "", row["name"], row.get("module_oid") or "", feed)
+                          for feed, row in variants})
+        sources.extend(dict(repository=record["repository"], subdir=record["subdir"], name=name,
+                            revision=revision or None, module_blob=blob or None, feed=feed)
+                       for revision, name, blob, feed in origins)
+    return selected, len(locations), sources, list(filtered.values())
+
+
+def reviewed_descendant(claims, origins, relationships):
+    # A new location or revision reopens review instead of inheriting this selection.
+    for relation in relationships:
+        if relation.get("selection") == "reviewed_primary_origin":
+            primary = relation["primary"]
+            matching = [row for _, row in claims if project_location(row) == project_location(primary)
+                        and project_revision(row) == primary["revision"] and row["name"] == primary["name"]]
+            verified = max(matching, key=lambda row: bool(row.get("module_oid")), default=None)
+            if verified and all(row.get("module_oid") in (None, primary["module_blob"]) and
+                                row.get("project_blob") in (None, relation["project_blob"]) for row in matching):
+                return {**verified, "module_oid": primary["module_blob"]}, relation
+        if relation.get("selection") != "reviewed_active_descendant":
+            continue
+        keys = {(project_location(relation[role]), relation[role]["revision"]) for role in ("ancestor", "descendant")}
+        if {(project_location(row), row["revision"]) for row in origins} != keys:
+            continue
+        descendant = relation["descendant"]
+        for _, row in claims:
+            if project_location(row) == project_location(descendant) and project_revision(row) == descendant["revision"]:
+                return {**row, "module_oid": descendant["module"]["blob"]}, relation
+    return None, None
+
+
+def stdlib_authorities():
+    inventory, manual, anchors = (json.loads(path.read_text()) for path in STDLIB_INPUTS)
+    version = inventory["julia_version"]
+    if (anchors["julia"], anchors["julia_revision"]) != (version, inventory["julia_commit"]):
+        raise ValueError("Manual anchors do not match the shipped Julia inventory")
+    tag = f"https://github.com/JuliaLang/julia/blob/v{version}/"
+    symbols = defaultdict(dict)
+    for check in manual["checks"]:
+        symbol = check["symbol"]
+        symbols[check["name"]][symbol.lower()] = {
+            "kind": "official_manual", "symbol": symbol, "source": check["links"][0],
+            "links": check["links"], "julia_version": version, "observed_at": check.get("observed_at", manual["observed_at"]),
+        }
+        if check.get("documentation_sha256"):
+            symbols[check["name"]][symbol.lower()]["documentation_sha256"] = check["documentation_sha256"]
+    authorities = {}
+    pages = {page["uuid"]: page for page in anchors["pages"]}
+    for item in inventory["packages"]:
+        uuid, name = item["uuid"], item["name"]
+        repository = item["repository"].removesuffix(".git")
+        source = f'{repository}/tree/{item["repo_revision"]}'
+        if item["provenance_type"] == "julia_release_bundled_stdlib":
+            source += "/" + item["source_file"].rsplit("/", 1)[0]
+        if page := pages.get(uuid):
+            bindings = defaultdict(list)
+            variants = defaultdict(list)
+            for anchor in page["anchors"] + page["extension_anchors"]:
+                binding, _, signature = anchor.partition("-Tuple{")
+                if anchor not in page["extension_anchors"] and not binding.startswith(name + "."):
+                    raise ValueError(f"{name}: mismatched manual anchor {anchor}")
+                bindings[binding].append({
+                    "anchor": anchor, "url": page["url"] + "#" + quote(anchor, safe=".@!"),
+                    "signature": "Tuple{" + signature if signature else None,
+                })
+            for binding, overloads in bindings.items():
+                overloads.sort(key=lambda item: (item["signature"] is not None, item["anchor"]))
+                record = {
+                    "kind": "official_manual", "symbol": binding, "source": overloads[0]["url"],
+                    "links": [item["url"] for item in overloads], "overloads": overloads,
+                    "julia_version": version, "julia_revision": inventory["julia_commit"],
+                    "shipped_version": item["shipped_version"], "documenting_uuid": uuid,
+                    "source_scope": "verified_runtime_manual", "documentation_sha256": page["sha256"],
+                    "observed_at": page["observed_at"],
+                }
+                if binding.startswith(name + "."):
+                    record["owner_uuid"] = uuid
+                else:
+                    record["documented_extension"] = True
+                variants[binding.lower()].append(record)
+            for key, group in variants.items():
+                symbols[name][key] = group[0] if len(group) == 1 else {**group[0], "case_variants": group}
+        authorities[uuid] = {
+            **item, "repository": repository, "source": source, "julia_version": version,
+            "julia_commit": inventory["julia_commit"], "release_archive": inventory["source"],
+            "release_archive_sha256": inventory["archive_sha256"], "release_declaration": tag + item["source_file"],
+            "documentation": item.get("documentation", source), "symbols": symbols[name],
+        }
+    return authorities
+
+
+def apply_stdlib(record, authority, copies):
+    registration_fields = ("repository", "subdir", "project", "forge", "readme",
+                           "description_evidence", "publications", "community_links", "labels", "review")
+    prior = {key: record.pop(key) for key in registration_fields if key in record}
+    if record["registrations"]:
+        record["registry_origin"] = prior
+    record.update(name=authority["name"], repository=authority["repository"], subdir=None,
+                  stdlib=authority, discovery_copies=copies)
+    return record
+
+
+def add_description(record, reviews):
+    if record.get("subdir") and record.get("forge"):
+        record["forge"] = {**record["forge"], "description_scope": "repository"}
+    for evidence in reversed(reviews.get(record["uuid"], [])):
+        apply_description(record, evidence)
+        if record.get("description_evidence"):
+            break
+
+
+def apply_description(record, evidence):
+    description = ((record.get("forge") or {}).get("description") or "").strip()
+    if not evidence or record.get("description_evidence") or (not record.get("subdir") and description not in {"", "-", "—", evidence.get("supersedes")}):
+        return
+    readme = record.get("readme") or {}
+    if "tree" in evidence:
+        current = ("name" not in evidence or evidence["name"] == record["name"]) and matches_release(record, evidence)
+        if evidence.get("method") in {"reviewed_exact_release_self_description", "reviewed_legacy_release_self_description"}:
+            selected = selected_registration(record)
+            current = current and selected and evidence["registry"] == selected["registry"]["uuid"]
+    elif evidence.get("method") == "reviewed_package_documentation":
+        repository, subdir = project_location(record)
+        commit = project_revision(record)
+        path = evidence["path"]
+        prefix = subdir + "/" if subdir else ""
+        browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else "/blob/"
+        origin, marker, locator = evidence["source"].partition(browse)
+        current = (
+            evidence["name"] == record["name"] and project_location(evidence) == (repository, subdir)
+            and commit == evidence["commit"] and re.fullmatch(r"[a-f0-9]{40}", commit or "")
+            and re.fullmatch(r"[a-f0-9]{40}", evidence["blob"])
+            and path.startswith(prefix) and path.removeprefix(prefix) in {"docs/src/index.md", "docs/index.md"}
+            and marker and source_key(origin) == repository and locator == f"{commit}/{quote(path, safe='/')}"
+        )
+    elif evidence.get("method") == "declared_generated_gap_wrapper":
+        wrapped = evidence["wrapped_project"]
+        repository, subdir = project_location(record)
+        name = record["name"]
+        commit = evidence["commit"]
+        current = (
+            not record["registrations"] and repository == "https://github.com/oscar-system/gap_pkg"
+            and name == subdir == evidence["name"] and name.lower() == f"gap_pkg_{wrapped.lower()}"
+            and re.fullmatch(r"[a-f0-9]{40}", commit) and evidence["path"] == f"{subdir}/README.md"
+            and evidence["source"] == f"https://github.com/oscar-system/GAP_pkg/blob/{commit}/{subdir}/README.md"
+            and evidence["source"] == readme.get("source") and evidence["revision"] == readme.get("oid")
+            and evidence.get("version") == record.get("project", {}).get("version")
+        )
+    else:
+        current = evidence["revision"] == readme.get("oid") and evidence["source"] == readme.get("source")
+    if current:
+        record["description_evidence"] = evidence
+
+
+def by_uuid(path):
+    rows = defaultdict(list)
+    with path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            rows[row.pop("uuid")].append(row)
+    return rows
+
+
+def add_documentation(record, documentation):
+    readme = record.get("readme") or {}
+    matches = []
+    for row in documentation:
+        target = urlsplit(row["url"])
+        if target.scheme != "https" or not target.hostname or target.username is not None:
+            continue
+        if row.get("publication_scope") == "observed_upstream_manual":
+            if row["name"] != record["name"] or project_location(row) != project_location(record):
+                continue
+        if "package_revision" in row:
+            # Reviewed subproject declaration and docs are pinned to the same current Git commit.
+            if row["package_revision"] != project_revision(record):
+                continue
+        elif (row["source"], row["revision"]) != (readme.get("source"), readme.get("oid")):
+            continue
+        if not any(item["url"] == row["url"] for item in matches):
+            matches.append(row)
+    if matches:
+        record["documentation_evidence"] = matches
+
+
+def add_labels(record, review):
+    record.update(review)
+    readme = record.get("readme") or {}
+    source = readme.get("source"), readme.get("oid")
+    accepted = []
+    for label in record.get("labels", []):
+        if label["method"] == "registry_structure" and label["subcategory"] == "Binary artifacts":
+            continue
+        if label["method"] in {"reviewed_package_purpose_1377h", "reviewed_package_purpose_1377q", "reviewed_package_purpose_1377w"} and (label["source"], label["revision"]) != source:
+            continue
+        if label["method"] == "reviewed_package_purpose_1377v" and (label["source"], label["revision"]) != source:
+            origin, _, location = label["source"].partition("/blob/")
+            revision = project_revision(record)
+            if (not revision or source_key(origin) != source_key(record.get("repository"))
+                    or location != f'{revision}/src/{record["name"]}.jl'):
+                continue
+        if label["method"] == "checked_upstream_archive_1377h":
+            evidence = label["evidence"]
+            if (evidence["wrapper_source"], evidence["wrapper_blob"]) != source or evidence["wrapper_version"] != record.get("latest_version"):
+                continue
+        accepted.append(label)
+    if not any(label["subcategory"] == "Binary artifacts" for label in accepted) and (label := registry_label(record)):
+        accepted.append(label)
+    if accepted or "labels" in record:
+        record["labels"] = accepted
+
+
+def describe_binary_products(record, fields):
+    if record.get("description_evidence") or ((record.get("forge") or {}).get("description") or "").strip():
+        return
+    field = next((row for row in fields if row["registry"] == GENERAL
+                  and row["version"] == record.get("latest_version")
+                  and row.get("binary_artifacts", {}).get("common_products")), None)
+    if not field:
+        return
+    products = field["binary_artifacts"]["common_products"]
+    names = ", ".join(sorted({row["name"] for row in products})[:6])
+    qualifier = " including" if len({row["name"] for row in products}) > 6 else ""
+    record["description_evidence"] = {
+        **{key: field[key] for key in ("tree", "version", "registry", "source")},
+        "excerpt": f"Provides binary products{qualifier} {names}.",
+        "method": "declared_jll_products", "products": products,
+    }
+
+
+def matches_release(record, evidence, *, latest_only=True):
+    if latest_only and evidence["version"] != record.get("latest_version"):
+        return False
+    for registration in record["registrations"]:
+        release = registration.get("versions", {}).get(evidence["version"], {})
+        if (registration["registry"]["uuid"] == evidence["registry"]
+                and release.get("git-tree-sha1") == evidence["tree"] and not release.get("yanked")):
+            return True
+    return False
+
+
+def selected_registration(record):
+    version = record.get("latest_version")
+    registrations = [entry for entry in record["registrations"] if version in entry["versions"] and
+                     not entry["versions"][version].get("yanked")]
+    return next((entry for entry in registrations if entry["registry"]["uuid"] == GENERAL),
+                next(iter(registrations), None))
+
+
+def add_legacy_binary(record, decisions):
+    pair = {"category": "Developer tools", "subcategory": "Binary artifacts"}
+    if any(all(label[key] == value for key, value in pair.items()) for label in record.get("labels", [])):
+        return
+    selected = selected_registration(record)
+    if not selected or not record["name"].endswith("_jll"):
+        return
+    for row in decisions:
+        if (row["name"] == record["name"] and row["verified_scope"] == "declared_legacy_binary_artifact_wrapper"
+                and row["registry"] == selected["registry"]["uuid"] and matches_release(record, row)):
+            record.setdefault("labels", []).append({**pair, "confidence": "high",
+                "method": "reviewed_legacy_binary_wrapper", "source": row["source"], "revision": row["tree"],
+                "evidence": row})
+            break
+
+
+def add_release_purpose(record, decisions):
+    labels = list(record.get("labels", []))
+    pairs = {(label["category"], label["subcategory"]) for label in labels
+             if label.get("method") != "declared_purpose_rule"}
+    selected = selected_registration(record)
+    for decision in decisions:
+        if not selected or decision["registry"] != selected["registry"]["uuid"] or not matches_release(record, decision):
+            continue
+        if not any(subcategory != "Binary artifacts" for _, subcategory in pairs):
+            record["review"] = {**decision, "state": "reviewed" if decision["labels"] else "insufficient_evidence"}
+        for label in decision["labels"]:
+            pair = label["category"], label["subcategory"]
+            if pair not in pairs:
+                labels.append({**label, "confidence": "high", "method": "reviewed_release_purpose",
+                               "source": decision["source"], "revision": decision["tree"], "evidence": decision})
+                pairs.add(pair)
+        record["labels"] = labels
+        summary = decision.get("summary")
+        if summary and not record.get("description_evidence") and (record.get("subdir") or not ((record.get("forge") or {}).get("description") or "").strip()):
+            record["description_evidence"] = {key: decision[key] for key in ("tree", "version", "registry", "source", "path", "blob", "lines")}
+            record["description_evidence"]["excerpt"] = summary
+
+
+def release_observations(directory):
+    observations = {}
+    if directory:
+        for path in sorted(directory.glob("*.json")):
+            row = json.loads(path.read_text())
+            observations.setdefault(row["uuid"], []).append(row)
+    return observations
+
+
+def exact_archive_observations(directory):
+    results = release_observations(directory)
+    if not directory:
+        return results
+    fields = ("registry", "version", "tree", "source", "observed_at", "source_observed_at",
+              "status", "archive_sha256", "archive_bytes", "archive_codec", "archive_tar_bytes", "acquisition", "package_server_outcome",
+              "mirror_error", "mirror_outcome", "next_retry_at", "retry_exhausted")
+    return {
+        uuid: [{key: row[key] for key in fields if key in row} for row in receipts
+               if row["status"] in ARCHIVE_LIMIT_OUTCOMES | {"http_404"} or
+               (row["status"] == "verified_exact_tree" and archive_path(directory.parent, row["tree"], row.get("archive_codec", "gzip")).is_file())]
+        for uuid, receipts in results.items()
+    }
+
+
+def add_recovered_registry_source(record, recovered):
+    if not recovered:
+        return
+    registration = next((row for row in record["registrations"]
+                         if row["registry"]["uuid"] == recovered["registry"] and not row["repository"]
+                         and row["subdir"] == recovered["subdir"]
+                         and row["registry"]["sha256"] == recovered["registry_archive_sha256"]), None)
+    if not registration:
+        return
+    exact = recovered["status"] == "exact_tree_uuid_matched" and matches_release(record, recovered, latest_only=False)
+    if exact:
+        if not record["repository"]:
+            record["repository"] = recovered["repository"]
+        record.setdefault("release_observations", []).append(recovered)
+    elif recovered["status"] == "current_project_uuid_matched":
+        record["current_source_identity"] = recovered
+
+
+def restore_reviewed_origin(record, reviews):
+    for index, registration in enumerate(record["registrations"]):
+        if not (proof := verified_public_origin(registration, reviews)):
+            continue
+        registration["verified_public_origin"] = proof
+        if index == 0 and not (record.get("repository") or "").startswith("https://"):
+            record["repository"] = proof["repository"]
+            record["current_source_identity"] = proof
+
+
+def add_example(record, examples):
+    evidence = examples.get(record["uuid"])
+    if evidence and matches_release(record, evidence):
+        record["documented_example"] = evidence
+
+
+def add_shipped_review(record, authority, reviews, example_receipt, example_source):
+    review = next((row for row in reviews
+                   if row["name"] == authority["name"] and row["version"] == authority["shipped_version"]
+                   and row["revision"] == authority["repo_revision"] and row["project_sha256"] == authority["project_sha256"]
+                   and row["julia_version"] == authority["julia_version"]), None)
+    if not review:
+        return
+    evidence = {key: review[key] for key in ("source", "path", "lines", "revision", "julia_version",
+                                            "module_blob", "project_sha256", "documentation_sha256") if key in review}
+    record["description_evidence"] = {**evidence, "excerpt": review["description"], "method": "reviewed_shipped_purpose"}
+    labels = record.setdefault("labels", [])
+    for pair in review["labels"]:
+        proof = {**pair, **evidence, "confidence": "high", "method": "reviewed_shipped_purpose"}
+        if proof not in labels:
+            labels.append(proof)
+    if example_receipt["julia"] != authority["julia_version"] or example_receipt["julia_runtime_commit"] != authority["julia_commit"]:
+        return
+    ranges = ((6, 12), (14, 19), (21, 28))
+    for example, (first, last) in zip(example_receipt["examples"], ranges, strict=True):
+        if example["uuid"] != record["uuid"] or example["module_blob"] != review["module_blob"]:
+            continue
+        record["documented_example"] = {
+            "scope": "shipped_runtime", "name": example["name"], "version": authority["julia_version"],
+            "source": example["manual"], "path": STDLIB_EXAMPLE_INPUTS[1].name, "lines": [first, last],
+            "code": "\n".join(example_source[:4] + [""] + example_source[first - 1:last]),
+            "expected": json.dumps(example["observed_result"]), "module_blob": example["module_blob"],
+            "search_text": f'{example["name"]} {record["name"]}',
+            "observation": {key: value for key, value in example_receipt.items() if key != "examples"},
+        }
+
+
+def add_tar_roundtrip(record, authority, example, code):
+    if (record["uuid"] != example["uuid"] or authority["shipped_version"] != example["tar"]
+            or authority["julia_version"] != example["julia"] or authority["julia_commit"] != example["julia_runtime_commit"]
+            or not any(label.get("module_blob") == example["module_blob"] for label in record.get("labels", []))):
+        return
+    record["documented_example"] = {
+        "scope": "shipped_runtime", "name": "Round-trip a nested gzip archive",
+        "search_text": "Tar gzip compressed nested archive round trip create extract files directory",
+        "version": example["tar"], "source": example["manual"], "module_blob": example["module_blob"],
+        "code": code.decode(), "expected": f'{example["archive_bytes"]} bytes. All names and file bytes match after extraction',
+        "prerequisite": example["prerequisite"],
+        "observation": {key: value for key, value in example.items() if key not in {"manual", "prerequisite"}},
+    }
+
+
+def add_community_links(record, community):
+    rows = [link for link in community.get(record["uuid"], [])
+            if source_key(link["repository"]) == source_key(record["repository"])]
+    if rows:
+        record["community_links"] = rows
+
+
+def downstream_references(path, registry, release_fields):
+    if not path.is_file():
+        return {}
+    with path.open() as stream:
+        references = {}
+        for line in stream:
+            row = json.loads(line)
+            references.setdefault(row["uuid"], []).append(row)
+    if not references:
+        return {}
+
+    downstream = {}
+    with registry.open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            for observation in references.get(record["uuid"], ()):
+                if not matches_release(record, observation, latest_only=False):
+                    continue
+                dependency = observation["dependency"]
+                fields = next((entry for entry in release_fields.get(record["uuid"], ())
+                               if all(entry[key] == observation[key] for key in ("registry", "version", "tree"))), {})
+                project = fields.get("project", {})
+                if project.get(dependency["scope"], {}).get(dependency["name"]) != dependency["uuid"]:
+                    continue
+                if project.get("compat", {}).get(dependency["name"]) != dependency["compat"]:
+                    continue
+                downstream.setdefault(dependency["uuid"], []).append(observation)
+    return downstream
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("registry", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("directories", type=Path, nargs="*")
+    parser.add_argument("--github-metadata", type=Path)
+    parser.add_argument("--github-readmes", type=Path)
+    parser.add_argument("--release-readmes", type=Path)
+    parser.add_argument("--release-ci", type=Path)
+    parser.add_argument("--release-fields", type=Path)
+    parser.add_argument("--runtime-root", type=Path)
+    parser.add_argument("--reviewed-root", type=Path)
+    parser.add_argument("--advisory-feed", type=Path)
+    parser.add_argument("--registry-generation")
+    parser.add_argument("--release-receipts", type=Path)
+    parser.add_argument("--downloads", type=Path)
+    parser.add_argument("--pkgeval", type=Path)
+    parser.add_argument("--build-queue", type=Path)
+    parser.add_argument("--build-results", type=Path)
+    parser.add_argument("--labels", type=Path)
+    parser.add_argument("--publication-links", type=Path)
+    parser.add_argument("--fixture-tombstones", type=Path)
+    parser.add_argument("--description-reviews", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "data/description_reviews.jsonl")
+    parser.add_argument("--documented-examples", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "data/documented_examples.jsonl")
+    parser.add_argument("--community-links", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "data/community_links.jsonl")
+    parser.add_argument("--downstream-references", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "data/downstream_references.jsonl")
+    args = parser.parse_args()
+    known = set()
+    counts = Counter()
+    authorities = stdlib_authorities()
+    recovered_sources = {row["uuid"]: row for row in json.loads(RECOVERED_REGISTRY_SOURCES.read_text())}
+    origin_reviews = reviewed_origins()
+    shipped = {}
+    copies = defaultdict(dict)
+    discoveries = defaultdict(list)
+    tombstones = {}
+    historical = {}
+    excluded = fixture_registries()
+    fixture_exclusions = {(row["uuid"], project_location(row), row["name"]): row
+                          for row in json.loads(FIXTURE_EXCLUSIONS.read_text())["records"]}
+    reviewed_projects = json.loads(PROJECT_SCOPE_REVIEWS.read_text())
+    source_relationships = by_uuid(SOURCE_RELATIONSHIPS)
+    source_history = by_uuid(REVIEWED_SOURCE_HISTORY)
+    if ALTERNATE_SOURCE_HISTORY.is_file():
+        for uuid, entries in by_uuid(ALTERNATE_SOURCE_HISTORY).items():
+            source_history[uuid].extend(entries)
+    newly_reviewed_topics = by_uuid(REVIEWED_LABELS)
+    for row in reviewed_projects:
+        if row["status"] in {"application_environment", "internal_test_infrastructure"}:
+            fixture_exclusions[row["uuid"], project_location(row), row["name"]] = row["scope_review"]
+    stdlib_projects, unregistered_projects = map(by_uuid, PROJECT_INPUTS)
+    documentation = by_uuid(DOCUMENTATION_INPUT)
+    citations = by_uuid(CITATION_INPUT)
+    advisories = by_uuid(ADVISORY_INPUT)
+    official = json.loads(args.advisory_feed.read_text()) if args.advisory_feed else {}
+    official_packages = official.pop("packages", {})
+    shipped_topics = by_uuid(STDLIB_LABEL_INPUT)
+    shipped_reviews = by_uuid(STDLIB_PURPOSE)
+    example_receipt = json.loads(STDLIB_EXAMPLE_INPUTS[0].read_text())
+    example_source = STDLIB_EXAMPLE_INPUTS[1].read_bytes()
+    tar_receipt = json.loads(TAR_EXAMPLE_INPUTS[0].read_text())
+    tar_recipe = TAR_EXAMPLE_INPUTS[1].read_bytes()
+    if sha256(tar_recipe).hexdigest() != tar_receipt["script_sha256"]:
+        raise ValueError("Tar round-trip fixture differs from its receipt")
+    if sha256(example_source).hexdigest() != example_receipt["script_sha256"]:
+        raise ValueError("Shipped example source differs from execution receipt")
+    example_lines = example_source.decode().splitlines()
+    reviews = defaultdict(list)
+    if args.description_reviews.is_file():
+        with args.description_reviews.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                reviews[row.pop("uuid")].append(row)
+    reviewed_fields, reviewed_topics, reviewed_licenses, reviewed_release_purpose, legacy_binary = {}, {}, {}, {}, {}
+    release_topics = {}
+    if args.reviewed_root:
+        reviewed_fields = staged_rows(args.reviewed_root, "fields")
+        reviewed_topics = staged_rows(args.reviewed_root, "topics")
+        if all(path.is_file() for path in staged_paths(args.reviewed_root, "licenses")):
+            reviewed_licenses = staged_rows(args.reviewed_root, "licenses")
+        if all(path.is_file() for path in staged_paths(args.reviewed_root, "release_purpose")):
+            reviewed_release_purpose = staged_rows(args.reviewed_root, "release_purpose")
+        for uuid, entries in staged_rows(args.reviewed_root, "descriptions").items():
+            reviews[uuid] = entries + reviews[uuid]
+        if all(path.is_file() for path in staged_paths(args.reviewed_root, "release_descriptions")):
+            for uuid, entries in staged_rows(args.reviewed_root, "release_descriptions").items():
+                reviews[uuid] = entries + reviews[uuid]
+        if all(path.is_file() for path in staged_paths(args.reviewed_root, "local_topics")):
+            for uuid, entries in staged_rows(args.reviewed_root, "local_topics").items():
+                reviewed_topics[uuid].extend(entries)
+        if all(path.is_file() for path in staged_paths(args.reviewed_root, "legacy_binary")):
+            legacy_binary = staged_rows(args.reviewed_root, "legacy_binary")
+        if SCOPE_MANIFEST.is_file():
+            for uuid, entries in staged_rows(args.reviewed_root, "release_summaries").items():
+                reviews[uuid] = entries + reviews[uuid]
+            release_topics = staged_rows(args.reviewed_root, "release_topics")
+            for entries in staged_rows(args.reviewed_root, "scope_reviews").values():
+                for proof in entries:
+                    fixture_exclusions[proof["uuid"], project_location(proof), proof["name"]] = proof
+    examples = {}
+    if args.documented_examples.is_file():
+        with args.documented_examples.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                examples[row.pop("uuid")] = row
+    community = {}
+    if args.community_links.is_file():
+        with args.community_links.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                community.setdefault(row.pop("uuid"), []).append(row)
+    github = {}
+    if args.github_metadata:
+        for path in sorted(args.github_metadata.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name)):
+            github.update(json.loads(path.read_text()))
+    readmes = {}
+    if args.github_readmes:
+        for path in sorted(args.github_readmes.glob("*.json")):
+            row = json.loads(path.read_text())
+            if row["status"] == "observed":
+                key = row["repository"].lower(), row["revision"]
+                readmes[key] = {key: value for key, value in row.items() if key != "text"}
+    release_readmes = {}
+    if args.release_readmes:
+        for path in sorted(args.release_readmes.glob("*.json")):
+            row = json.loads(path.read_text())
+            release_readmes.setdefault(row["uuid"], []).append({key: value for key, value in row.items() if key != "text"})
+    release_ci = release_observations(args.release_ci)
+    runtime = runtime_observations(args.runtime_root, args.registry_generation) if args.runtime_root else {}
+    release_fields = release_observations(args.release_fields)
+    if args.runtime_root:
+        normalize_platforms(release_fields, args.runtime_root)
+    archive_receipts = exact_archive_observations(args.release_receipts)
+    downstream = downstream_references(args.downstream_references, args.registry, release_fields)
+    downloads = json.loads(args.downloads.read_text()) if args.downloads else {}
+    download_counts = downloads.pop("counts", {})
+    trend = downloads.pop("trend", {})
+    trend_counts = downloads.pop("trend_counts", {})
+    tests, pkgeval_origin = {}, {}
+    if args.pkgeval:
+        raw = args.pkgeval.read_bytes()
+        report = json.loads(raw)
+        run = report["run"]
+        tests = report["tests"]
+        pkgeval_origin = {
+            "source": f"https://pkgeval.s3.us-east-2.amazonaws.com/runs/{run}/report/daily.json",
+            "report_sha256": sha256(raw).hexdigest(),
+            "date": report["date"], "julia_build": report["build"], "platform": None,
+            "logs": f"https://pkgeval.s3.us-east-2.amazonaws.com/runs/{run}/logs/primary/",
+        }
+    latest = {}
+    if args.build_queue:
+        with args.build_queue.open() as stream:
+            for line in stream:
+                _, uuid, version = line.rstrip("\n").split("\t")
+                latest[uuid] = version
+    builds = {}
+    if args.build_results:
+        for path in sorted(args.build_results.glob("*.json")):
+            row = json.loads(path.read_text())
+            builds[row["uuid"], row["version"]] = row
+    labels = {}
+    release_purpose = by_uuid(RELEASE_PURPOSE_INPUT)
+    if args.labels:
+        with args.labels.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                labels[row["uuid"]] = {key: row[key] for key in ("labels", "review") if key in row}
+    publication_links = {}
+    publication_aliases = {}
+    if args.publication_links and args.publication_links.is_file():
+        publication_links = {
+            source_key(url): [link for link in links if link.startswith(("https://doi.org/", "https://zenodo.org/records/"))]
+            for url, links in json.loads(args.publication_links.read_text()).items()
+        }
+        for directory in args.directories:
+            if directory.name not in {"sourcehut-projects", "bitbucket-projects"}:
+                continue
+            for path in directory.glob("*.json"):
+                observation = json.loads(path.read_text())
+                if observation["status"] == "verified":
+                    links = publication_links.get(source_key(observation["repository"]), [])
+                    publication_aliases.setdefault(observation["uuid"], set()).update(links)
+
+    partial = args.output.with_suffix(".partial")
+    with partial.open("w") as target, args.registry.open() as stream:
+        for line in stream:
+            record = apply_registry_authority(json.loads(line), excluded)
+            uuid = record["uuid"]
+            if history := record.get("historical_registrations"):
+                historical[uuid] = history
+            if not record["registrations"]:
+                continue
+            archive_observations = [row for row in archive_receipts.get(uuid, ())
+                                    if matches_release(record, row, latest_only=False)]
+            if archive_observations:
+                record["release_observations"] = archive_observations
+            add_recovered_registry_source(record, recovered_sources.get(uuid))
+            restore_reviewed_origin(record, origin_reviews)
+            normalized = source_key(record["repository"])
+            name = normalized.removeprefix("https://github.com/")
+            if name in github:
+                record["forge"] = github[name]
+            forge = github.get(name) or {}
+            canonical = forge.get("nameWithOwner", name).lower()
+            revision = (forge.get("defaultBranchRef") or {}).get("target", {}).get("oid")
+            if not record["subdir"] and (canonical, revision) in readmes:
+                record["readme"] = readmes[canonical, revision]
+            if uuid in latest:
+                record["latest_version"] = latest[uuid]
+                if (uuid, latest[uuid]) in builds:
+                    record["build"] = builds[uuid, latest[uuid]]
+            builds_for_release = [dict(row, release_current=row["version"] == record.get("latest_version"))
+                                  for row in runtime.get(uuid, [])
+                                  if row["name"] == record["name"] and matches_release(record, row, latest_only=False)]
+            if builds_for_release:
+                record["runtime_observations"] = builds_for_release
+                current = [row for row in builds_for_release if row["release_current"] and row["environment_current"]]
+                if current:
+                    record["current_runtime_status"] = ("loaded" if any(row["runtime_status"] == "verified" for row in current)
+                                                        else "attempted")
+            if (official_row := official_packages.get(uuid)) and official_row["name"] == record["name"]:
+                general = next((entry for entry in record["registrations"] if entry["registry"]["uuid"] == GENERAL), None)
+                if general:
+                    matched = {version: value for version, value in official_row["releases"].items()
+                               if general["versions"].get(version, {}).get("git-tree-sha1") == value["tree"]}
+                    if matched:
+                        record["official_advisories"] = {**official_row, "releases": matched,
+                            **{key: official[key] for key in ("source", "source_revision", "feed_sha256", "observed_at",
+                                                             "registry_generation")}}
+            if advisories[uuid]:
+                pilot, = advisories[uuid]
+                matched = {version: row for version, row in pilot["releases"].items()
+                           if matches_release(record, dict(row, version=version, registry=pilot["registry"]), latest_only=False)}
+                if matched:
+                    record["advisory_pilot"] = {**pilot, "releases": matched}
+            if not record.get("readme"):
+                fallback = next((row for row in release_readmes.get(uuid, []) if matches_release(record, row)), None)
+                if fallback:
+                    record["readme"] = fallback
+                    counts["release_readme"] += 1
+            if uuid in download_counts:
+                record["downloads"] = {**downloads, "successful_user_requests": download_counts[uuid]}
+            if uuid in trend_counts:
+                recent, previous = trend_counts[uuid]
+                record["downloads"]["trend"] = {**trend, "requests": recent, "previous_requests": previous,
+                                                 "increase": recent - previous}
+            add_pkgeval(record, tests, pkgeval_origin)
+            counts["pkgeval_latest"] += "pkgeval" in record
+            links = set(publication_links.get(normalized, [])) | publication_aliases.get(uuid, set())
+            if links and not record["subdir"]:
+                record["publications"] = sorted(links)
+            add_labels(record, labels.get(uuid, {}))
+            add_topics(record, reviewed_topics.get(uuid, []))
+            add_topics(record, newly_reviewed_topics[uuid])
+            add_description(record, reviews)
+            if uuid in release_purpose:
+                add_release_purpose(record, release_purpose[uuid])
+            if uuid in reviewed_release_purpose:
+                add_release_purpose(record, [row for row in reviewed_release_purpose[uuid] if row["name"] == record["name"]])
+            if uuid in release_topics:
+                add_release_purpose(record, [row for row in release_topics[uuid] if row["name"] == record["name"]])
+            if uuid in legacy_binary:
+                add_legacy_binary(record, legacy_binary[uuid])
+            add_documentation(record, documentation[uuid])
+            fields = [row for row in release_fields.get(uuid, []) if matches_release(record, row, latest_only=False)]
+            bare = []
+            for row in reviewed_fields.get(uuid, []):
+                if row["name"] != record["name"] or not matches_release(record, row):
+                    continue
+                registration = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
+                if (source_key(registration["repository"]), registration.get("subdir")) == (source_key(row["repository"]), row["subdir"]):
+                    bare.append(bare_fields(row))
+            if bare:
+                counts["bare_release_fields"] += len(bare)
+                record["bare_release_fields"] = bare
+            existing = {tuple(row[key] for key in ("registry", "version", "tree")) for row in fields}
+            fields.extend(row for row in bare if tuple(row[key] for key in ("registry", "version", "tree")) not in existing)
+            if uuid in reviewed_licenses:
+                counts["license_text_matches"] += match_license_files(bare, fields, reviewed_licenses[uuid])
+            if fields:
+                record["release_fields"] = fields
+                app_names = sorted({app["executable"].lower() for field in fields if matches_release(record, field)
+                                    for app in field.get("pkg_apps", {}).get("executables", [])})
+                if app_names:
+                    record["pkg_app_names"] = app_names
+                describe_binary_products(record, fields)
+                citation_matches = [row for row in citations[uuid] if any(
+                    (field["source"], field["tree"], field["version"]) ==
+                    (row["source"], row["tree"], row["version"]) and
+                    any(file["blob"] == row["blob"] and file["path"] == row["path"]
+                        for file in field.get("citations", [])) for field in fields)]
+                if citation_matches:
+                    record["citation_metadata"] = citation_matches
+            checks = [row for row in release_ci.get(uuid, []) if matches_release(record, row, latest_only=False)]
+            if checks:
+                record["upstream_ci"] = checks
+                counts["upstream_ci_observed"] += any(row["status"] == "observed" for row in checks)
+            add_example(record, examples)
+            add_community_links(record, community)
+            history = [entry for entry in source_history[uuid] if entry["name"] == record["name"]
+                       and project_location(entry) == project_location(record)
+                       and (entry["kind"] != "publisher_alternate_origin"
+                            or matches_release(record, entry, latest_only=False))]
+            if history:
+                record["source_history"] = history
+            if uuid in downstream:
+                record["downstream_references"] = downstream[uuid]
+            counts["reviewed_description"] += "description_evidence" in record
+            if uuid in authorities:
+                shipped[uuid] = record
+            else:
+                target.write(json.dumps(record, ensure_ascii=False) + "\n")
+            known.add(uuid)
+            counts["registered"] += 1
+        for directory in args.directories:
+            for path in sorted(directory.glob("*.json")):
+                record = json.loads(path.read_text())
+                counts[record["status"]] += 1
+                if record["status"] != "verified":
+                    continue
+                uuid = record["uuid"]
+                if uuid in authorities:
+                    authority = authorities[uuid]
+                    repository = record["repository"]
+                    subdir = record["subdir"]
+                    bundled_path = (authority["source_file"].rsplit("/", 1)[0]
+                                    if authority["provenance_type"] == "julia_release_bundled_stdlib" else None)
+                    if (source_key(repository), subdir) != (source_key(authority["repository"]), bundled_path):
+                        forge = record.get("forge") or {}
+                        revision = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid")
+                        evidence = {key: record[key] for key in ("name", "repository", "subdir", "module_oid")
+                                    if key in record}
+                        evidence.update(revision=revision, discovered_via=directory.name, status="verified_project")
+                        copies[uuid][(source_key(repository), subdir or "", revision or "", directory.name)] = evidence
+                    continue
+                if uuid in known:
+                    continue
+                discoveries[uuid].append((directory.name, record))
+        for row in reviewed_projects:
+            if row["status"] == "verified" and row["uuid"] not in known:
+                discoveries[row["uuid"]].append(("reviewed_local_code", row))
+        for uuid, claims in sorted(discoveries.items()):
+            record, location_count, origins, filtered = resolve_discovery(claims, fixture_exclusions)
+            counts["filtered_fixture_locations"] += len(filtered)
+            if not record:
+                reason = "environment_only_uuids" if all(row.get("disposition") == "repository_benchmark_environment"
+                                                         for row in filtered) else "fixture_only_uuids"
+                counts[reason] += 1
+                tombstones[uuid] = filtered
+                continue
+            if uuid in historical:
+                # Only a single, independently confirmed project can replace a fixture-only authority.
+                if location_count != 1:
+                    continue
+                record = {**record, "historical_registrations": historical[uuid]}
+            relationships = matching_relationships(origins, source_relationships[uuid])
+            selected, authority = reviewed_descendant(claims, origins, relationships) if location_count > 1 else (None, None)
+            if selected:
+                record = {**record, **selected}
+                counts["reviewed_source_authority"] += 1
+            if location_count > 1 and not selected:
+                counts["unresolved_origins"] += 1
+                record = {"uuid": uuid, "name": record["name"], "registrations": [], "repository": None,
+                          "subdir": None, "source_authority": {"status": "unresolved", "claims": origins,
+                                                             "excluded_locations": filtered}}
+                if relationships:
+                    record["source_authority"]["relationships"] = relationships
+            else:
+                counts["single_discovery_origin"] += not selected
+                record["readme"] = readme_reference(record)
+                record.pop("evidence", None)
+                project = record["project"]
+                record["project"] = {key: project[key] for key in
+                                     ("version", "deps", "weakdeps", "extensions", "compat") if key in project}
+                for evidence in unregistered_projects[uuid]:
+                    if (project_location(evidence) == project_location(record) and
+                            evidence["revision"] == project_revision(record) and
+                            evidence.get("name", record["name"]) == record["name"] and
+                            (not record.get("module_oid") or evidence["module"]["blob"] == record["module_oid"])):
+                        record["project_declarations"] = evidence
+                        break
+                links = publication_links.get(source_key(record["repository"]), [])
+                if links and not record["subdir"]:
+                    record["publications"] = sorted(set(links))
+                add_labels(record, labels.get(uuid, {}))
+                add_topics(record, reviewed_topics.get(uuid, []))
+                add_topics(record, newly_reviewed_topics[uuid])
+                add_description(record, reviews)
+                add_documentation(record, documentation[uuid])
+                add_community_links(record, community)
+                counts["reviewed_description"] += "description_evidence" in record
+                if authority:
+                    record["source_authority"] = {"status": authority["selection"], "claims": origins,
+                                                  "relationships": [authority], "excluded_locations": filtered}
+                elif filtered:
+                    record["source_authority"] = {"status": "single_remaining_location", "claims": origins,
+                                                  "excluded_locations": filtered}
+            counts["unregistered"] += 1
+            known.add(uuid)
+            target.write(json.dumps(record, ensure_ascii=False) + "\n")
+        for uuid, authority in authorities.items():
+            record = shipped.get(uuid, {"uuid": uuid, "registrations": []})
+            evidence = [row for _, row in sorted(copies[uuid].items())]
+            project = next((row for row in stdlib_projects[uuid]
+                            if row["sha256"] == authority["project_sha256"] and row["revision"] == authority["repo_revision"]
+                            and row["julia_version"] == authority["julia_version"]), None)
+            if project:
+                source = authority["source"].replace("/tree/", "/blob/", 1) + "/Project.toml"
+                record["project_declarations"] = {**project, "source": source}
+            counts["standard_library"] += 1
+            counts["stdlib_without_registration"] += not record["registrations"]
+            apply_stdlib(record, authority, evidence)
+            if uuid in downstream:
+                record["downstream_references"] = downstream[uuid]
+            for entry in shipped_topics[uuid]:
+                record["labels"] = [label for label in entry["labels"]
+                                    if (label["revision"], label["julia_version"]) ==
+                                    (authority["repo_revision"], authority["julia_version"])]
+            add_shipped_review(record, authority, shipped_reviews[uuid], example_receipt, example_lines)
+            add_tar_roundtrip(record, authority, tar_receipt, tar_recipe)
+            target.write(json.dumps(record, ensure_ascii=False) + "\n")
+    for uuid, history in historical.items():
+        if uuid not in known and uuid not in authorities:
+            tombstones.setdefault(uuid, []).extend(history)
+            counts["fixture_registry_only_uuids"] += 1
+    partial.replace(args.output)
+    if args.fixture_tombstones:
+        args.fixture_tombstones.write_text(json.dumps(tombstones, sort_keys=True) + "\n")
+    print(json.dumps(counts, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

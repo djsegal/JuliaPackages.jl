@@ -1,57 +1,56 @@
 module JuliaPackages
 
-  using Pkg
-  using Revise
-  using ProgressMeter
+using CSV
+using DataFrames
+using JSON
 
-  using StatsBase
-  using DataFrames
-  using DataStructures
+export general_db, decibans_db, packages_db, trending_db, catalog, package_labels, snapshot_manifest
 
-  using CSV
-  using HTTP
-  using JSON
+const DATA = joinpath(@__DIR__, "..", "data")
+const GENERAL_DEPENDENCIES = (:shallow_depending, :deep_depending, :shallow_dependents, :deep_dependents)
 
-  using Gumbo
-  using Cascadia
-  using AbstractTrees
+function snapshot(name)
+    coalesce.(CSV.read(joinpath(DATA, name * ".csv"), DataFrame), "")
+end
 
-  using Dates
-  using Languages
-  using TextAnalysis
+function general_snapshot()
+    table = snapshot("general")
+    for name in GENERAL_DEPENDENCIES
+        table[!, name] = map(table[!, name]) do value
+            entries = match(r"\[(.*)\]", value)
+            entries === nothing ? String[] : split(replace(entries[1], "'" => ""), r"\s*,\s*"; keepempty=false)
+        end
+    end
+    return table
+end
 
-  using MLJ
-  using XGBoost
-  using MultivariateStats
-  using Glob
+const general_db = general_snapshot()
+const decibans_db = snapshot("decibans")
+const packages_db = snapshot("packages")
+const trending_db = snapshot("trending")
 
-  using InlineStrings
-  using VersionParsing
-  using RegistryTools: Compress
+"""
+    catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl"))
 
-  using OpenAI
+Stream JSON Lines from a snapshot path or readable IO. For a compressed
+snapshot or delta, pass a decompressed stream. Delta records carry the
+published `op` and `uuid` fields, including deletions.
+"""
+catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl")) =
+    (JSON.parse(line) for line in eachline(source))
 
-  export general_db, decibans_db
-  export packages_db, trending_db
+"""
+    package_labels(path=joinpath(DATA, "labels.jsonl"))
 
-  include("scrape_general_packages.jl")
-  include("scrape_decibans_packages.jl")
-  include("scrape_trending_packages.jl")
+Return a lazy iterator of evidence-backed package label records.
+"""
+package_labels(path=joinpath(DATA, "labels.jsonl")) = catalog(path)
 
-  include("init.jl")
+"""
+    snapshot_manifest(path)
 
-  include("package_paths.jl")
-  include("combine_datasets.jl")
-
-  include("custom_text.jl")
-  include("custom_make_url.jl")
-  include("custom_get_database.jl")
-
-  include("hit_repo_api.jl")
-  include("hit_readme_api.jl")
-  include("hit_search_api.jl")
-
-  include("categorize_packages.jl")
-  include("categorize_prompt.jl")
+Read the schema version, archive checksum, and optional delta provenance for a retained snapshot.
+"""
+snapshot_manifest(path) = JSON.parsefile(path)
 
 end

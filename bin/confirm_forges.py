@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Verify bounded cached public forge leads at one immutable commit."""
+import argparse
+from base64 import b64decode
+from collections import Counter
+from email.utils import parsedate_to_datetime
+from hashlib import sha1, sha256
+import json
+from pathlib import Path
+import re
+import time
+import tomllib
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+from uuid import UUID
+
+from confirm_project_sources import confirm
+from discover_links import forge_url
+
+HOSTS = {"gitlab": "gitlab.com", "codeberg": "codeberg.org"}
+RECHECK = 7 * 86400
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def save(path, payload):
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(payload, sort_keys=True) + "\n")
+    partial.replace(path)
+
+
+def retry_at(error, now):
+    delay = error.headers.get("Retry-After", "")
+    try:
+        retry = now + int(delay) if delay.isdecimal() else parsedate_to_datetime(delay).timestamp()
+    except (ValueError, OverflowError):
+        retry = now + 1800
+    reset = error.headers.get("RateLimit-Reset", "")
+    return max(now + 2, retry, int(reset) if reset.isdecimal() else 0)
+
+
+def request_json(url, limit=1_000_000):
+    time.sleep(2)
+    with OPENER.open(Request(url, headers={"User-Agent": "JuliaPackages catalog discovery"}), timeout=15) as result:
+        body = result.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("response_size_limit")
+        return json.loads(body), result.headers
+
+
+GITLAB_PROJECTS = "https://gitlab.com/api/v4/projects"
+LANGUAGE_QUERY = {"visibility": "public", "with_programming_language": "Julia",
+                  "pagination": "keyset", "order_by": "id", "sort": "asc", "per_page": "50"}
+
+
+def next_cursor(url, last_id):
+    parts = urlsplit(url)
+    query = parse_qs(parts.query, strict_parsing=True)
+    expected = {key: [value] for key, value in LANGUAGE_QUERY.items()}
+    server_defaults = {"imported", "include_hidden", "membership", "owned", "repository_checksum_failed",
+                       "simple", "starred", "statistics", "wiki_checksum_failed", "with_custom_attributes",
+                       "with_issues_enabled", "with_merge_requests_enabled"}
+    for key in server_defaults:
+        if query.get(key) == ["false"]:
+            query.pop(key)
+    if query.get("page") == ["1"]:
+        query.pop("page")
+    if url.split("?", 1)[0] != GITLAB_PROJECTS or parts.fragment or query != {**expected, "id_after": [str(last_id)]}:
+        raise ValueError("GitLab keyset cursor changed query or did not match the final project ID")
+    return last_id
+
+
+def gitlab_language(discovery, pages=2):
+    state_path = discovery / "gitlab.language-state"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    now = time.time()
+    for path in (discovery / "gitlab.retry", discovery / "gitlab.verify-retry"):
+        if path.exists() and float(path.read_text()) > now:
+            return {"status": "backoff", "retry_at": float(path.read_text()), **state}
+    after = state.get("after", 0)
+    if state.get("caught_up_at") and now - state.get("scan_started_at", 0) >= RECHECK:
+        after = 0
+    start = state.get("scan_started_at", now) if after else now
+    next_link = state.get("next_url") if after else None
+    if next_link:
+        next_cursor(next_link, after)
+    for _ in range(pages):
+        cursor = {"id_after": after} if after else {}
+        try:
+            rows, headers = request_json(next_link or GITLAB_PROJECTS + "?" + urlencode({**LANGUAGE_QUERY, **cursor}), 4_000_000)
+        except HTTPError as error:
+            if error.code == 429:
+                retry = retry_at(error, time.time())
+                save(discovery / "gitlab.retry", retry)
+                return {"status": "http_429", "retry_at": retry, **state}
+            raise
+        ids = [row["id"] for row in rows]
+        if any(type(value) is not int or value <= after for value in ids) or ids != sorted(set(ids)):
+            raise ValueError("Non-increasing GitLab language page")
+        links = re.findall(r'<([^>]+)>;\s*rel="next"', headers.get("Link", ""))
+        if len(links) > 1 or links and not ids:
+            raise ValueError("Invalid next link on GitLab language page")
+        if links:
+            next_cursor(links[0], ids[-1])
+        elif len(ids) >= int(LANGUAGE_QUERY["per_page"]):
+            raise ValueError("Full GitLab language page without a verified next cursor")
+        if ids:
+            save(discovery / f"gitlab-language-{ids[0]}-{ids[-1]}.json", rows)
+            after = ids[-1]
+        next_link = links[0] if links else None
+        state = {"after": after, "scan_started_at": start, "caught_up_at": None if links else now,
+                 "next_url": next_link}
+        save(state_path, state)
+        if not links:
+            break
+    return {"status": "caught_up" if state["caught_up_at"] else "page_budget", **state}
+
+
+def candidate_rows(forge, discovery):
+    host = HOSTS[forge]
+    candidates = {}
+    for path in sorted(discovery.glob(f"{forge}-*.json"), key=lambda path: path.stat().st_mtime_ns):
+        payload = json.loads(path.read_text())
+        rows = payload if forge == "gitlab" else payload["data"]
+        for row in rows:
+            origin = forge_url(row.get("web_url") or row["html_url"])
+            if origin and urlsplit(origin).hostname == host:
+                candidates[origin] = {**row, "observed_via": path.stem}
+    links = discovery / "linked-repositories.json"
+    if links.is_file():
+        for origin, sources in json.loads(links.read_text()).items():
+            if forge_url(origin) == origin and urlsplit(origin).hostname == host:
+                candidates.setdefault(origin, {})["linked_sources"] = sources
+    return candidates
+
+
+def build_record(forge, repository, remote):
+    slug = urlsplit(repository).path[1:]
+    if forge == "gitlab":
+        project = quote(slug, safe="")
+        endpoint = f"https://gitlab.com/api/v4/projects/{project}/repository"
+        head, _ = request_json(endpoint + "/commits/HEAD")
+        revision = head["id"]
+    else:
+        endpoint = f"https://codeberg.org/api/v1/repos/{quote(slug, safe='/')}"
+        heads, _ = request_json(endpoint + "/commits?limit=1")
+        revision = heads[0]["sha"]
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("invalid_commit")
+    result = {"candidate": repository, "revision": revision}
+
+    def blob(path):
+        url = (f"{endpoint}/files/{quote(path, safe='')}?ref={revision}" if forge == "gitlab"
+               else f"{endpoint}/contents/{quote(path, safe='/')}?ref={revision}")
+        try:
+            payload, _ = request_json(url)
+        except HTTPError as error:
+            if error.code == 404:
+                raise FileNotFoundError(path) from error
+            raise
+        body = b64decode("".join(payload["content"].split()), validate=True)
+        oid = sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
+        if not 0 < len(body) <= 500_000 or oid != payload["blob_id" if forge == "gitlab" else "sha"]:
+            raise ValueError("blob_proof_mismatch")
+        if forge == "gitlab" and payload["commit_id"] != revision:
+            raise ValueError("commit_proof_mismatch")
+        return oid, body
+
+    for path in ("JuliaProject.toml", "Project.toml"):
+        try:
+            project_blob, body = blob(path)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        return dict(result, status="missing_root_project")
+    fields = tomllib.loads(body.decode())
+    name = fields.get("name")
+    raw_uuid = fields.get("uuid")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) or not isinstance(raw_uuid, str):
+        workspace = fields.get("workspace")
+        members = workspace.get("projects") if isinstance(workspace, dict) else None
+        if isinstance(members, list) and members:
+            return dict(result, status="workspace_pending", project_path=path, project_blob=project_blob,
+                        declared_workspace_members=members[:20])
+        return dict(result, status="invalid_package_identity")
+    if not UUID(raw_uuid).int or str(UUID(raw_uuid)) != raw_uuid:
+        return dict(result, status="invalid_package_identity")
+    record = dict(result, uuid=fields["uuid"], name=name, repository=repository, subdir=None)
+    status, proof = confirm(record, revision, "", path, project_blob, body, blob, "verified_pinned_forge_blobs")
+    if not proof:
+        return dict(result, status=status)
+    return dict(record, status="verified", project=fields, registrations=[], project_declarations=proof,
+                module_oid=proof["module"]["blob"], discovery_sources=remote.get("linked_sources", []),
+                forge={"url": repository, "nameWithOwner": slug, "description": remote.get("description"),
+                       "isPrivate": False, "isArchived": remote.get("archived"), "createdAt": remote.get("created_at"),
+                       "updatedAt": remote.get("last_activity_at", remote.get("updated_at")),
+                       "defaultBranchRef": {"target": {"oid": revision}}})
+
+
+def run(forge, discovery, cache, catalog, limit):
+    cache.mkdir(parents=True, exist_ok=True)
+    state_path = discovery / f"{forge}.verify-retry"
+    now = time.time()
+    retry = float(state_path.read_text()) if state_path.exists() else 0
+    known_origins, known_uuids = set(), set()
+    with catalog.open() as stream:
+        for record in map(json.loads, stream):
+            known_uuids.add(record["uuid"])
+            if repository := record.get("repository"):
+                known_origins.add(repository.removesuffix(".git").casefold())
+    counts = Counter()
+    queue = []
+    for origin, row in candidate_rows(forge, discovery).items():
+        counts["candidate"] += 1
+        if origin.casefold() in known_origins or origin.casefold().startswith("https://gitlab.com/unofficialjuliamirror/"):
+            counts["duplicate_origin_or_replica"] += 1
+            continue
+        target = cache / f'{sha256(origin.encode()).hexdigest()}.json'
+        if target.is_file():
+            last = json.loads(target.read_text())
+            counts[last["status"]] += 1
+            if last["status"] in {"verified", "duplicate_uuid"} or now - target.stat().st_mtime < RECHECK:
+                continue
+        queue.append((target.stat().st_mtime if target.exists() else 0, origin, row, target))
+    queue.sort(key=lambda item: (item[0], not item[2].get("linked_sources"),
+                                 not item[1].lower().endswith(".jl"), item[1].casefold()))
+    attempted = 0
+    small_names = [entry for entry in queue if entry[2].get("linked_sources") or entry[1].lower().endswith(".jl")]
+    other_names = [entry for entry in queue if not entry[2].get("linked_sources") and not entry[1].lower().endswith(".jl")]
+    priority = small_names[:limit - limit // 4]
+    secondary = other_names[:limit - len(priority)]
+    batch = priority + secondary + small_names[len(priority):limit - len(secondary)]
+    if now >= retry:
+        for _, origin, row, target in batch:
+            if time.time() - now >= 120:
+                break
+            try:
+                record = build_record(forge, origin, row)
+            except HTTPError as error:
+                if error.code == 429:
+                    retry = retry_at(error, time.time())
+                    save(state_path, retry)
+                    counts["http_429"] += 1
+                    break
+                record = {"candidate": origin, "status": f"http_{error.code}"}
+                if error.code in {401, 403}:
+                    retry = time.time() + 86400
+                    save(state_path, retry)
+                    counts[record["status"]] += 1
+                    break
+            except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+                record = {"candidate": origin, "status": "unavailable", "reason": type(error).__name__}
+            if record["status"] == "verified":
+                if record["uuid"] in known_uuids:
+                    record["status"] = "duplicate_uuid"
+                else:
+                    known_uuids.add(record["uuid"])
+            if target.is_file():
+                counts[json.loads(target.read_text())["status"]] -= 1
+            counts[record["status"]] += 1
+            save(target, record)
+            attempted += 1
+    counts["pending"] = len(queue) - attempted
+    return {"counts": dict(counts), "attempted": attempted, "retry_at": retry if retry > now else None}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("forge", choices=HOSTS)
+    parser.add_argument("discovery", type=Path)
+    parser.add_argument("cache", type=Path)
+    parser.add_argument("catalog", type=Path)
+    parser.add_argument("--limit", type=int, default=8, choices=range(1, 21), metavar="1-20")
+    args = parser.parse_args()
+    print(json.dumps(run(args.forge, args.discovery, args.cache, args.catalog, args.limit), sort_keys=True))
