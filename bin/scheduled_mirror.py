@@ -9,8 +9,8 @@ import subprocess
 import sys
 import time
 
-from github_catalog import repositories
-from mirror_repositories import repository_urls
+from github_catalog import github_repo, repositories
+from mirror_repositories import UNKNOWN_BATCH, UNKNOWN_QUOTA, repository_urls
 from storage_guard import FLOOR
 
 
@@ -40,7 +40,8 @@ def main():
         same_inventory = prior.get("inventory", "registry-v3.jsonl") == str(census.relative_to(root))
         if prior.get("state") == "complete" and same_inventory:
             if args.check_only:
-                print(json.dumps({**prior, "remaining_budget_bytes": 0, "free_bytes": shutil.disk_usage(root).free},
+                print(json.dumps({**prior, "remaining_budget_bytes": 0, "free_bytes": shutil.disk_usage(root).free,
+                                  "measured_at": time.time()},
                                  sort_keys=True))
             return
         if (same_inventory and prior.get("state") in {"partial", "run_paused"}
@@ -59,21 +60,40 @@ def main():
         else:
             repos = {row["nameWithOwner"].lower(): row for name, row in observations.items() if name in wanted and row}
             reported = sum((row.get("diskUsage") or 0) * 1024 for row in repos.values())
-            estimate = max(reported * 2, 1)
             mirror = root / "repos"
-            # A clone can rename its partial directory while du walks the mirror.
-            # Count finished directories here. Disk free space already includes partial clones.
-            allocated = int(subprocess.check_output(["du", "-sk", "-I", "*.partial.git", str(mirror)]).split()[0]) * 1024 if mirror.is_dir() else 0
-            remaining = max(estimate - allocated, 1)
+            pending = {url for url in set(repository_urls(census))
+                       if not (mirror / (sha256(url.encode()).hexdigest() + ".git")).is_dir()}
+            if first_pass_finished:
+                sizes = {url: row["diskUsage"] * 2048 for url in pending
+                         if (name := github_repo(url)) and (row := observations.get(name))
+                         and row["nameWithOwner"].lower() == name and row.get("diskUsage")}
+                unknown = len(pending) - len(sizes)
+                remaining = sum(sizes.values()) + min(unknown, UNKNOWN_BATCH) * UNKNOWN_QUOTA
+            else:
+                # The bootstrap inventory still uses the measured whole-mirror allowance.
+                allocated = int(subprocess.check_output(
+                    ["du", "-sk", "-I", "*.partial.git", str(mirror)]).split()[0]) * 1024 if mirror.is_dir() else 0
+                remaining = max(reported * 2 - allocated, 1)
             free = shutil.disk_usage(root).free
             report = {
                 "state": "eligible" if remaining <= free - FLOOR else "waiting_for_disk_headroom",
                 "reported_github_bytes": reported, "remaining_budget_bytes": remaining, "free_bytes": free,
+                "github_origin_count": len(wanted),
                 "github_unavailable": sum(observations[name] is None for name in wanted),
+                "github_redirect_size_hints": sum(bool(observations[name] and
+                    observations[name]["nameWithOwner"].lower() != name) for name in wanted),
             }
-            if report["state"] == "eligible" and not args.check_only:
+            if not pending:
+                report.update(state="complete", repositories_remaining=0)
+            if first_pass_finished:
+                report.update(known_pending=len(sizes), unknown_pending=unknown)
+            if report["state"] == "eligible" and not args.check_only and pending:
                 command = [sys.executable, str(Path(__file__).with_name("mirror_repositories.py")),
                            str(root), str(census), "--remaining-bytes", str(remaining)]
+                if first_pass_finished:
+                    plan = root / "maintenance/registered-mirror-sizes.json"
+                    save_receipt(plan, sizes)
+                    command.extend(["--pending-sizes", str(plan)])
                 report["attempted_at"] = time.time()
                 report["inventory"] = str(census.relative_to(root))
                 report["first_pass_finished"] = first_pass_finished
@@ -93,6 +113,7 @@ def main():
                 first_pass_finished = first_pass_finished or result.returncode == 0
 
     report["inventory"] = str(census.relative_to(root))
+    report["measured_at"] = time.time()
     report["first_pass_finished"] = first_pass_finished
     if not args.check_only:
         save_receipt(receipt, report)

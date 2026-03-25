@@ -2,17 +2,29 @@
 """Merge verified forge projects into a registered package snapshot."""
 import argparse
 from collections import Counter, defaultdict
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
 from binary_artifacts import normalize_platforms, registry_label
-from recover_release_trees import ARCHIVE_LIMIT_OUTCOMES, archive_path
-from reviewed_intake import SCOPE_MANIFEST, add_topics, bare_fields, match_license_files, staged_paths, staged_rows
+from check_manual_links import observed_manuals
+from github_catalog import github_repo, matching_metadata
+from pkgeval_feed import RUN_ROOT, STATUSES, read_bounded as read_pkgeval, read_report, report_url
+from recover_release_trees import (ARCHIVE_LIMIT_OUTCOMES, exact_archive_project, git_object, open_archive,
+                                   receipt_archive_path, receipt_limit)
+from reviewed_intake import (CODEBERG, EMSE, GITHUB, HEX40, PROJECT_FILES, SCOPE_MANIFEST, add_topics, bare_fields,
+                             match_license_files, release_coordinate, reviewed_bare_project, reviewed_discovery, reviewed_archived_origin,
+                             reviewed_project_conflict, reviewed_readme_locator, reviewed_source_scope, staged_paths, staged_rows,
+                             wrapped_software_authority)
 from runtime_projection import observations as runtime_observations
 from registry_census import apply_registry_authority, fixture_registries, reviewed_origins, verified_public_origin
+
+CHECKPOINTS = Path(__file__).resolve().parents[1] / "docs/evidence"
+SELECTED_ASSERTION = CHECKPOINTS / "1377zzh/selected-assertion.json"
+PUBLISHER_SUITES = tuple(CHECKPOINTS / f"{checkpoint}/upstream-test.json"
+                         for checkpoint in ("1377zzg", "1377zzi", "1377zzj", "1377zzk", "1377zzl", "1377zzp", "1377zzt"))
 
 GENERAL = "23338594-aafe-5451-b93e-139f81909106"
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -22,10 +34,17 @@ FIXTURE_EXCLUSIONS = DATA / "fixture-exclusions.json"
 PROJECT_INPUTS = (DATA / "stdlib-project-declarations.jsonl", DATA / "unregistered-project-declarations.jsonl")
 PROJECT_SCOPE_REVIEWS = DATA / "project-scope-reviews.json"
 SOURCE_RELATIONSHIPS = DATA / "source_relationships.jsonl"
+SHARED_PURPOSE_REVIEWS = DATA / "shared-purpose-reviews.json"
 REVIEWED_SOURCE_HISTORY = DATA.parent / "docs/evidence/1377y/source-history.jsonl"
 ALTERNATE_SOURCE_HISTORY = DATA.parent / "docs/evidence/1377zc/source-history.jsonl"
+PUBLISHER_MIGRATIONS = CHECKPOINTS / "1377zzu/publisher-migrations.jsonl"
+EDITORIAL_V = CHECKPOINTS / "1377zzv"
+EDITORIAL_W = CHECKPOINTS / "1377zzw"
+EDITORIAL_X = CHECKPOINTS / "1377zzx"
+STABLE_RNG_RUNTIME = CHECKPOINTS / "1377zzu/stable-rng-runtime.json"
 REVIEWED_LABELS = DATA.parent / "docs/evidence/1377y/reviewed-labels.jsonl"
 DOCUMENTATION_INPUT = DATA / "readme-documentation.jsonl"
+PUBLISHER_MANUALS = DATA.parent / "docs/evidence/1377zzf/publisher-manuals.jsonl"
 CITATION_INPUT = DATA / "citation-metadata.jsonl"
 ADVISORY_INPUT = DATA / "advisories-pilot.jsonl"
 STDLIB_LABEL_INPUT = DATA / "stdlib-labels.jsonl"
@@ -33,6 +52,11 @@ STDLIB_PURPOSE = DATA / "stdlib-purpose.jsonl"
 STDLIB_EXAMPLE_INPUTS = (DATA / "stdlib-example-receipt.json", DATA / "stdlib-examples.jl")
 TAR_EXAMPLE_INPUTS = (DATA / "tar-roundtrip.json", DATA / "tar-roundtrip.jl")
 RELEASE_PURPOSE_INPUT = DATA / "release-purpose-reviews.jsonl"
+REGISTRY_SOURCE_CHECKS = DATA.parent / "docs/evidence/1377zq/registry-source-checks.json"
+PARTIAL_REGISTRY = DATA.parent / "docs/evidence/1377zr/emmt-registry-exception.json"
+REGISTRY_REDIRECTS = PARTIAL_REGISTRY.with_name("registry-origin-redirects.jsonl")
+ACADEMIC_REGISTRY = PARTIAL_REGISTRY.with_name("academic-registry.json")
+README_SOURCE_REVIEWS = DATA.parent / "docs/evidence/1377zn/readme-source-reviews.jsonl"
 
 
 def add_pkgeval(record, report, origin):
@@ -40,17 +64,28 @@ def add_pkgeval(record, report, origin):
     if not general:
         return
     observation = report.get(general["name"])
-    if not observation or observation["status"] not in {"test", "fail", "skip", "crash", "kill"}:
+    if not observation or observation["status"] not in STATUSES:
         return
     version = observation.get("version")
     release = general.get("versions", {}).get(version, {})
     tree = release.get("git-tree-sha1")
-    if version != record.get("latest_version") or not tree or release.get("yanked"):
+    if not tree or release.get("yanked"):
         return
-    record["pkgeval"] = {**origin, "registry": GENERAL, "uuid": record["uuid"], "tree": tree,
-                         "version": version, "status": observation["status"], "reason": observation.get("reason"),
-                         "duration_seconds": observation.get("duration"),
-                         "log": origin["logs"] + quote(general["name"], safe="") + ".log"}
+    entry = {**origin, "registry": GENERAL, "uuid": record["uuid"], "tree": tree,
+             "version": version, "status": observation["status"], "reason": observation.get("reason"),
+             "duration_seconds": observation.get("duration"),
+             "match_basis": "general_registry_name_and_version", "reported_name": general["name"],
+             "log": origin["logs"] + quote(general["name"], safe="") + ".log"}
+    conflict = next((row for row in record.get("release_identity_conflicts", [])
+                     if release_coordinate(row) == release_coordinate(entry)), None)
+    if conflict:
+        entry["publisher_identity_conflict"] = {
+            key: conflict[key] for key in ("status", "declared_uuid", "project_blob") if key in conflict
+        }
+    if version == record.get("latest_version"):
+        record["pkgeval"] = entry
+    else:
+        record["historical_pkgeval"] = [entry]
 
 
 def readme_reference(record):
@@ -85,6 +120,74 @@ def project_location(record):
 
 def project_revision(record):
     return (((record.get("forge") or {}).get("defaultBranchRef") or {}).get("target") or {}).get("oid")
+
+
+def publisher_project(record, declarations):
+    result = {key: value for key, value in record.items() if key != "evidence"}
+    result["forge"] = dict(record["forge"])
+    result["readme"] = readme_reference(result)
+    if usage := result.pop("manifest_dependency", None):
+        result["manifest_dependency"] = {**usage, "source": result["discovery_sources"][0]}
+    result["project"] = {key: value for key, value in record["project"].items()
+                         if key in {"version", "deps", "weakdeps", "extensions", "compat"}}
+    for evidence in declarations:
+        if (project_location(evidence) == project_location(record) and
+                evidence["revision"] == project_revision(record) and
+                evidence.get("name", record["name"]) == record["name"] and
+                (not record.get("module_oid") or evidence["module"]["blob"] == record["module_oid"])):
+            result["project_declarations"] = evidence
+            break
+    return result
+
+
+def add_archived_origins(record, candidates):
+    matches = [row for row in candidates if row["name"] == record["name"]]
+    if matches:
+        record["archived_origins"] = [
+            row for row in matches
+            if row["relationship"] != "shared_registered_publisher_history"
+            or (record["registrations"] and source_key(row["primary_repository"]) == source_key(record["repository"]))
+        ]
+
+
+def retain_discovered_publishers(record, claims, exclusions, declarations, reviews):
+    _, _, origins, filtered = resolve_discovery(claims, exclusions)
+    if not origins:
+        return
+    approved = {(project_location(origin), origin["name"], origin["revision"], origin["module_blob"], origin["feed"])
+                for origin in origins}
+    by_location = defaultdict(list)
+    for feed, claim in claims:
+        location = project_location(claim)
+        if (location, claim["name"], project_revision(claim), claim.get("module_oid"), feed) in approved:
+            by_location[location].append((feed, claim))
+    observations = []
+    for location, variants in sorted(by_location.items()):
+        publisher, _, _, _ = resolve_discovery(variants, {})
+        revision = project_revision(publisher)
+        if not re.fullmatch(r"[a-f0-9]{40}", revision or ""):
+            continue
+        observation = publisher_project(publisher, declarations)
+        observation["registrations"] = []
+        add_description(observation, reviews)
+        same_package = (location == project_location(record) and
+                        (publisher["uuid"], publisher["name"]) == (record["uuid"], record["name"]))
+        forge_origin = source_key((record.get("forge") or {}).get("url"))
+        current = same_package and forge_origin in ("", location[0]) and project_revision(record) in (None, revision)
+        fields = ("readme", "module_oid", "project", "project_blob", "project_declarations", "forge")
+        observations.append({key: observation[key] for key in
+                             (*fields, "uuid", "name", "repository", "subdir", "description_evidence")
+                             if observation.get(key) is not None} |
+                            {"revision": revision, "scope": "current_publisher" if current else "discovery_origin"})
+        if current:
+            record.update({key: observation[key] for key in fields if key != "forge" and observation.get(key) is not None
+                           and record.get(key) is None})
+            forge = {**observation["forge"], **(record.get("forge") or {})}
+            forge["defaultBranchRef"] = observation["forge"]["defaultBranchRef"]
+            record["forge"] = forge
+    if observations:
+        record["publisher_observations"] = observations
+        record["publisher_discovery"] = {"claims": origins, "excluded_locations": filtered}
 
 
 def matching_relationships(origins, reviews):
@@ -134,8 +237,18 @@ def resolve_discovery(claims, exclusions):
     for feed, record in claims:
         location = project_location(record)
         fixture = exclusions.get((record["uuid"], location, record["name"]))
+        reviewed_fixture = False
+        if fixture and fixture.get("status") == "new_uuid_scope_review":
+            reviewed_fixture = reviewed_scope_matches(record, fixture)
+            if not reviewed_fixture and record.get("module_oid") is None:
+                # A metadata feed can omit the module supplied by a verified claim
+                # for the same immutable publisher project.
+                reviewed_fixture = (reviewed_scope_matches({**record, "module_oid": fixture["module_blob"]}, fixture)
+                                    and any(project_location(other) == location
+                                            and (other["uuid"], other["name"]) == (record["uuid"], record["name"])
+                                            and reviewed_scope_matches(other, fixture) for _, other in claims))
         if fixture and (
-            reviewed_scope_matches(record, fixture) if fixture.get("status") == "new_uuid_scope_review" else
+            reviewed_fixture if fixture.get("status") == "new_uuid_scope_review" else
             any(exact_fixture(record, root, fixture) for root in roots[location[0], fixture["revision"]])
             if "root" in fixture else
             fixture["revision"] == project_revision(record) or fixture["module_blob"] == record.get("module_oid")
@@ -158,16 +271,77 @@ def resolve_discovery(claims, exclusions):
     return selected, len(locations), sources, list(filtered.values())
 
 
+def matching_claim_readmes(claims, origins):
+    def key(record, revision, module):
+        return (*project_location(record), record["name"], revision, module)
+
+    identities = {(row["name"], row["module_blob"]) for row in origins}
+    if len(identities) != 1:
+        return None
+    _, module = next(iter(identities))
+    if not re.fullmatch(r"[a-f0-9]{40}", module or ""):
+        return None
+    keys = {key(row, row["revision"], row["module_blob"]) for row in origins}
+    readmes = {}
+    for _, row in claims:
+        revision = project_revision(row)
+        locator = key(row, revision, row.get("module_oid"))
+        raw = (row.get("forge") or {}).get("readme") or {}
+        text = raw.get("text")
+        if (locator not in keys or row["subdir"] or not isinstance(text, str) or not text
+                or not re.fullmatch(r"[a-f0-9]{40}", revision or "")
+                or not project_location(row)[0].startswith("https://github.com/")):
+            continue
+        data = text.encode("utf-8")
+        blob = sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        if len(data) > 150_000 or blob != raw.get("oid"):
+            continue
+        proof = (blob, f'{row["repository"].rstrip("/").removesuffix(".git")}/blob/{revision}/README.md')
+        readmes.setdefault(locator, set()).add(proof)
+    if readmes.keys() != keys:
+        return None
+    proofs = set().union(*readmes.values())
+    blobs = {blob for blob, _ in proofs}
+    if len(blobs) == 1:
+        return {"module_blob": module, "readme_blob": blobs.pop(), "readmes": sorted({url for _, url in proofs})}
+
+
+def add_shared_purpose(record, shared, review):
+    if not review or review["name"] != record["name"]:
+        return
+    sources = [entry["url"] for entry in review["all_public_locators"]]
+    lines = review["lines"]
+    expected = sorted(f"{url}#L{lines[0]}-L{lines[-1]}" for url in shared["readmes"])
+    if (sorted(sources) != expected or review["readme_blob"] != shared["readme_blob"]
+            or review["module_blob"] != shared["module_blob"]):
+        return
+    evidence = {"method": "reviewed_shared_readme", "sources": sources, "lines": lines,
+                "blob": shared["readme_blob"], "module_blob": shared["module_blob"],
+                "scope": review["evidence_scope"]}
+    record["description_evidence"] = {**evidence, "excerpt": review["description"]}
+    record["labels"] = [{**label, **evidence, "confidence": "high"} for label in review["labels"]]
+    record["review"] = {"state": "reviewed", **evidence}
+
+
 def reviewed_descendant(claims, origins, relationships):
     # A new location or revision reopens review instead of inheriting this selection.
     for relation in relationships:
         if relation.get("selection") == "reviewed_primary_origin":
+            scoped = {project_location(row): row for row in relation["locations"] if "module_blob" in row}
+            if scoped and any(
+                row.get("module_oid") not in (None, scoped[project_location(row)]["module_blob"])
+                or row.get("project_blob") not in (None, scoped[project_location(row)]["project_blob"])
+                for _, row in claims if project_location(row) in scoped
+            ):
+                continue
             primary = relation["primary"]
             matching = [row for _, row in claims if project_location(row) == project_location(primary)
                         and project_revision(row) == primary["revision"] and row["name"] == primary["name"]]
             verified = max(matching, key=lambda row: bool(row.get("module_oid")), default=None)
             if verified and all(row.get("module_oid") in (None, primary["module_blob"]) and
-                                row.get("project_blob") in (None, relation["project_blob"]) for row in matching):
+                                row.get("project_blob") in (None, relation["project_blob"]) and
+                                (not scoped or ((row.get("forge") or {}).get("readme") or {}).get("oid")
+                                 in (None, relation["readme_blob"])) for row in matching):
                 return {**verified, "module_oid": primary["module_blob"]}, relation
         if relation.get("selection") != "reviewed_active_descendant":
             continue
@@ -252,13 +426,63 @@ def apply_stdlib(record, authority, copies):
     return record
 
 
-def add_description(record, reviews):
+def add_description(record, reviews, archives=None, store=None, purpose=()):
     if record.get("subdir") and record.get("forge"):
         record["forge"] = {**record["forge"], "description_scope": "repository"}
     for evidence in reversed(reviews.get(record["uuid"], [])):
         apply_description(record, evidence)
         if record.get("description_evidence"):
             break
+    if not record.get("description_evidence") and archives and store:
+        purpose_summaries = [dict(row, excerpt=row["summary"]) for row in purpose if row.get("summary")]
+        recover_description(record, [*purpose_summaries, *reviews.get(record["uuid"], ())], archives, store)
+
+
+def recover_description(record, reviews, archives, store):
+    """Recheck a past review against the selected archive before carrying its wording."""
+    selected = selected_registration(record)
+    if not selected or record.get("stdlib"):
+        return
+    uuid, name, version = record["uuid"], record["name"], record["latest_version"]
+    registry = selected["registry"]["uuid"]
+    tree = selected["versions"][version]["git-tree-sha1"]
+    prior = next((row for row in reversed(reviews)
+                  if (row.get("method") == "reviewed_exact_release_self_description" or row.get("summary"))
+                  and row.get("name") == name and row.get("uuid", uuid) == uuid
+                  and row["registry"] == registry and row["version"] != version
+                  and attributable_release(record, row, latest_only=False)
+                  and HEX40.fullmatch(row.get("blob") or "")), None)
+    if not prior:
+        return
+    record["description_review_status"] = {
+        "state": "earlier_release_only", "selected_version": version, "selected_tree": tree, "review": prior,
+    }
+    receipt = next((row for row in archives if release_coordinate(row) == (registry, version, tree)
+                    and row["status"] == "verified_exact_tree"), None)
+    if not receipt or not attributable_release(record, receipt):
+        return
+    path = receipt_archive_path(store, receipt)
+    checksum = receipt["archive_sha256"]
+    project = exact_archive_project((path, checksum), tree, receipt_limit(receipt)) if path else None
+    if not project or (project["uuid"], project["name"], project["project_version"]) != (uuid, name, version):
+        return
+    with open_archive(path.read_bytes()) as files:
+        member = next((member for member in files if member.isfile()
+                       and member.name.removeprefix("./") == prior["path"] and member.size <= 150_000), None)
+        if not member:
+            return
+        body = files.extractfile(member).read()
+    if git_object(b"blob", body).hex() != prior["blob"]:
+        return
+    original = prior.get("original_review", prior)
+    fields = {key: receipt[key] for key in ("archive_sha256", "source", "observed_at") if key in receipt}
+    unchanged_review = {key: prior[key] for key in ("name", "path", "lines", "blob", "excerpt", "registry")}
+    apply_description(record, {**unchanged_review, **fields, "uuid": uuid, "tree": tree, "version": version,
+                               "method": "reviewed_exact_release_self_description",
+                               "project_blob": project["project_blob"], "sha256": sha256(body).hexdigest(),
+                               "original_review": original, "source_recheck": "identical_git_blob"})
+    if record.get("description_evidence"):
+        record["description_review_status"]["state"] = "current_identical_blob"
 
 
 def apply_description(record, evidence):
@@ -267,23 +491,42 @@ def apply_description(record, evidence):
         return
     readme = record.get("readme") or {}
     if "tree" in evidence:
-        current = ("name" not in evidence or evidence["name"] == record["name"]) and matches_release(record, evidence)
+        current = ("name" not in evidence or evidence["name"] == record["name"]) and attributable_release(record, evidence)
         if evidence.get("method") in {"reviewed_exact_release_self_description", "reviewed_legacy_release_self_description"}:
             selected = selected_registration(record)
             current = current and selected and evidence["registry"] == selected["registry"]["uuid"]
-    elif evidence.get("method") == "reviewed_package_documentation":
+    elif evidence.get("method") in {"reviewed_package_documentation", "reviewed_project_self_description",
+                                    "reviewed_package_module_description"}:
         repository, subdir = project_location(record)
         commit = project_revision(record)
         path = evidence["path"]
         prefix = subdir + "/" if subdir else ""
-        browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else "/blob/"
+        browse = "/-/blob/" if repository.startswith("https://gitlab.com/") or EMSE.fullmatch(record["repository"] or "") else "/blob/"
+        project = evidence["method"] == "reviewed_project_self_description"
+        module = evidence["method"] == "reviewed_package_module_description"
+        if module and CODEBERG.fullmatch(repository):
+            browse = "/src/commit/"
         origin, marker, locator = evidence["source"].partition(browse)
+        allowed = {"Project.toml", "JuliaProject.toml"} if project else {"docs/src/index.md", "docs/index.md"}
+        if module:
+            allowed = {f"src/{record['name']}.jl"}
         current = (
             evidence["name"] == record["name"] and project_location(evidence) == (repository, subdir)
             and commit == evidence["commit"] and re.fullmatch(r"[a-f0-9]{40}", commit or "")
             and re.fullmatch(r"[a-f0-9]{40}", evidence["blob"])
-            and path.startswith(prefix) and path.removeprefix(prefix) in {"docs/src/index.md", "docs/index.md"}
+            and path.startswith(prefix) and path.removeprefix(prefix) in allowed
             and marker and source_key(origin) == repository and locator == f"{commit}/{quote(path, safe='/')}"
+            and (not project or (not record.get("stdlib") and
+                                 record.get("module_oid") == evidence["module_blob"]))
+            and (not module or (
+                not record["registrations"] and not record.get("stdlib") and evidence["uuid"] == record["uuid"]
+                and re.fullmatch(r"[a-f0-9]{40}", evidence["project_blob"])
+                and (record.get("project_blob") or (record.get("project_declarations") or {}).get("project_blob"))
+                == evidence["project_blob"]
+                and record.get("module_oid") == evidence["blob"]
+                and (record.get("project") or {}).get("version") == evidence["version"]
+                and re.fullmatch(r"[a-f0-9]{64}", evidence["sha256"])
+            ))
         )
     elif evidence.get("method") == "declared_generated_gap_wrapper":
         wrapped = evidence["wrapped_project"]
@@ -313,24 +556,37 @@ def by_uuid(path):
     return rows
 
 
-def add_documentation(record, documentation):
+def add_documentation(record, documentation, observed=None):
     readme = record.get("readme") or {}
     matches = []
-    for row in documentation:
+    for row in (*documentation, *([observed] if observed else [])):
+        if row is observed and any(item["role"] == "manual" for item in matches):
+            continue
         target = urlsplit(row["url"])
         if target.scheme != "https" or not target.hostname or target.username is not None:
             continue
         if row.get("publication_scope") == "observed_upstream_manual":
+            if record.get("readme_source_conflict"):
+                continue
             if row["name"] != record["name"] or project_location(row) != project_location(record):
                 continue
-        if "package_revision" in row:
+        if row.get("publication_scope") in {"observed_publisher_inventory", "observed_release_manual_link"}:
+            source = (f"urn:git:tree:{row['tree']}" if row["publication_scope"] == "observed_release_manual_link"
+                      else f"https://storage.julialang.net/package/{record['uuid']}/{row['tree']}")
+            if (row["name"] != record["name"] or not attributable_release(record, row)
+                    or row["source"] != source):
+                continue
+        elif "package_revision" in row:
             # Reviewed subproject declaration and docs are pinned to the same current Git commit.
             if row["package_revision"] != project_revision(record):
                 continue
         elif (row["source"], row["revision"]) != (readme.get("source"), readme.get("oid")):
             continue
-        if not any(item["url"] == row["url"] for item in matches):
+        present = next((index for index, item in enumerate(matches) if item["url"].rstrip("/") == row["url"].rstrip("/")), None)
+        if present is None:
             matches.append(row)
+        elif row.get("publication_scope") == "observed_publisher_inventory":
+            matches[present] = {**row, "other_attribution": matches[present]}
     if matches:
         record["documentation_evidence"] = matches
 
@@ -340,10 +596,24 @@ def add_labels(record, review):
     readme = record.get("readme") or {}
     source = readme.get("source"), readme.get("oid")
     accepted = []
+    conflict = record.get("readme_source_conflict")
     for label in record.get("labels", []):
+        if label["method"] == "readme_review":
+            source_url = label.get("source") or ""
+            origin, _, suffix = source_url.replace("/-/blob/", "/blob/", 1).partition("/blob/")
+            repository, subdir = project_location(record)
+            _, _, path = suffix.partition("/")
+            if source_key(origin) != repository or (subdir and not path.startswith(subdir + "/")):
+                continue
+        if conflict:
+            publisher = conflict["publisher_readme"]
+            if label.get("revision") in (publisher["commit"], publisher["blob"]) or (
+                    isinstance(label.get("source"), str) and label["source"].startswith(publisher["source"] + "#")):
+                continue
         if label["method"] == "registry_structure" and label["subcategory"] == "Binary artifacts":
             continue
-        if label["method"] in {"reviewed_package_purpose_1377h", "reviewed_package_purpose_1377q", "reviewed_package_purpose_1377w"} and (label["source"], label["revision"]) != source:
+        if label["method"] in {"reviewed_package_purpose_1377h", "reviewed_package_purpose_1377q",
+                               "reviewed_package_purpose_1377w", "reviewed_package_purpose_1377zl"} and (label["source"], label["revision"]) != source:
             continue
         if label["method"] == "reviewed_package_purpose_1377v" and (label["source"], label["revision"]) != source:
             origin, _, location = label["source"].partition("/blob/")
@@ -365,8 +635,9 @@ def add_labels(record, review):
 def describe_binary_products(record, fields):
     if record.get("description_evidence") or ((record.get("forge") or {}).get("description") or "").strip():
         return
-    field = next((row for row in fields if row["registry"] == GENERAL
-                  and row["version"] == record.get("latest_version")
+    selected = selected_registration(record)
+    field = next((row for row in fields if selected and row["registry"] == selected["registry"]["uuid"]
+                  and attributable_release(record, row)
                   and row.get("binary_artifacts", {}).get("common_products")), None)
     if not field:
         return
@@ -380,16 +651,98 @@ def describe_binary_products(record, fields):
     }
 
 
-def matches_release(record, evidence, *, latest_only=True):
+def matches_release(record, evidence, *, latest_only=True, historical=False):
     if latest_only and evidence["version"] != record.get("latest_version"):
         return False
-    for registration in record["registrations"]:
+    registrations = record["registrations"]
+    if historical:
+        registrations = registrations + record.get("historical_registrations", [])
+    for registration in registrations:
         release = registration.get("versions", {}).get(evidence["version"], {})
         if (registration["registry"]["uuid"] == evidence["registry"]
-                and release.get("git-tree-sha1") == evidence["tree"] and not release.get("yanked")):
+                and release.get("git-tree-sha1") == evidence["tree"] and (historical or not release.get("yanked"))):
             return True
     return False
 
+
+def attributable_release(record, row, *, latest_only=True):
+    return matches_release(record, row, latest_only=latest_only) and all(
+        release_coordinate(conflict) != release_coordinate(row) for conflict in record.get("release_identity_conflicts", ())
+    )
+
+
+def add_release_identity_conflicts(record, reviewed, old_review, fields):
+    old = (old_review or {}).get("release_project_conflict")
+    conflicts = {}
+    if old:
+        conflicts[old["registry"], old["release"], old["tree"]] = {
+            "registry": old["registry"], "version": old["release"], "tree": old["tree"],
+            "uuid": record["uuid"], "status": "different_declared_uuid",
+            "declared_uuid": old["project_uuid"], "declared_name": old.get("project_name"),
+        }
+    for field in fields:
+        identity = field.get("project_identity", {})
+        if identity.get("status") == "different_declared_uuid":
+            conflicts[release_coordinate(field)] = reviewed_project_conflict({**field, **identity})
+    for row in reviewed:
+        conflicts[release_coordinate(row)] = row
+    exact = [row for row in conflicts.values() if matches_release(record, row, latest_only=False, historical=True)]
+    if exact:
+        record["release_identity_conflicts"] = exact
+
+
+def add_publisher_alias(record, reviews, *, observed_forge=None, observed_readme=None):
+    for row in reviews:
+        project = row["publisher_project"]
+        repository, commit = row["source_repository"], row["commit"]
+        readme = record.get("readme") or observed_readme or {}
+        if (row["registered_name"] == record["name"] and row["publisher_name"] != record["name"]
+                and not record["subdir"] and GITHUB.fullmatch(repository) and HEX40.fullmatch(commit)
+                and project["uuid"] == record["uuid"] and project["name"] == row["publisher_name"]
+                and project["path"] in PROJECT_FILES and HEX40.fullmatch(project["blob"])
+                and project["source"] == f'{repository}/blob/{commit}/{project["path"]}'
+                and (readme.get("source"), readme.get("oid"), readme.get("revision"))
+                == (row["publisher_readme"]["source"], row["publisher_readme"]["blob"], commit)):
+            record["publisher_alias"] = {"name": project["name"], "project": project,
+                                         "commit": commit, "readme": row["publisher_readme"]}
+            if observed_forge and matching_metadata(github_repo(repository), observed_forge):
+                record["forge"], record["readme"] = observed_forge, readme
+            return
+
+
+
+def apply_readme_source_review(record, review, reviewed_bodies, *, observed_readme=None):
+    """Treat the publisher checkout and the older registry identity as separate observations."""
+    if not review or record["name"] != review["name"] or project_location(record) != project_location(review["catalog_scope"]):
+        return False
+    current = record.get("readme") or observed_readme or {}
+    publisher = review["publisher_readme"]
+    project = review["publisher_project"]
+    if (project["uuid"] == record["uuid"] or
+            (current.get("source"), current.get("revision"), current.get("oid")) !=
+            (publisher["source"], publisher["commit"], publisher["blob"])):
+        return False
+
+    record.pop("readme", None)
+    # The forge lookup describes the observed checkout, which declares another identity.
+    record["forge"] = {}
+    observation = {"status": "different_publisher_uuid", "catalog_scope": review["catalog_scope"],
+                   "publisher_readme": publisher, "publisher_project": project,
+                   "readme_disposition": "suppressed"}
+    record["readme_source_conflict"] = observation
+
+    archive_project = review.get("release_project_conflict")
+    if archive_project and matches_release(record, dict(archive_project, version=archive_project["release"])):
+        observation["release_project_conflict"] = archive_project
+    replacement = review.get("release_readme")
+    if replacement and attributable_release(record, replacement):
+        selected = selected_registration(record)
+        if selected["registry"]["uuid"] == replacement["registry"]:
+            filename = f'{record["uuid"]}-{replacement["registry"]}-{replacement["tree"]}.json'
+            if reviewed_bodies.get(filename) == review["release_readme_sha256"]:
+                record["readme"] = replacement
+                observation.update(readme_disposition="checked_release", release_identity=review["release_identity"])
+    return True
 
 def selected_registration(record):
     version = record.get("latest_version")
@@ -416,24 +769,37 @@ def add_legacy_binary(record, decisions):
 
 
 def add_release_purpose(record, decisions):
+    if not decisions:
+        return
     labels = list(record.get("labels", []))
     pairs = {(label["category"], label["subcategory"]) for label in labels
              if label.get("method") != "declared_purpose_rule"}
     selected = selected_registration(record)
+    if not selected:
+        return
+    decisions = sorted(decisions, key=lambda row: row["version"] != record.get("latest_version"))
     for decision in decisions:
-        if not selected or decision["registry"] != selected["registry"]["uuid"] or not matches_release(record, decision):
+        if decision["registry"] != selected["registry"]["uuid"] or not attributable_release(record, decision, latest_only=False):
             continue
-        if not any(subcategory != "Binary artifacts" for _, subcategory in pairs):
+        current = decision["version"] == record["latest_version"]
+        # A reviewed purpose can still describe the package when its scoped README is unchanged.
+        if not current and (decision.get("name") != record.get("name") or decision.get("path") != "README.md" or
+                not HEX40.fullmatch(decision.get("blob") or "") or
+                decision["blob"] != (record.get("readme") or {}).get("oid")):
+            continue
+        if "authority" in decision:
+            wrapped_software_authority(decision)
+        if current and not any(subcategory != "Binary artifacts" for _, subcategory in pairs):
             record["review"] = {**decision, "state": "reviewed" if decision["labels"] else "insufficient_evidence"}
         for label in decision["labels"]:
             pair = label["category"], label["subcategory"]
-            if pair not in pairs:
+            if pair not in pairs or "authority" in decision:
                 labels.append({**label, "confidence": "high", "method": "reviewed_release_purpose",
                                "source": decision["source"], "revision": decision["tree"], "evidence": decision})
                 pairs.add(pair)
         record["labels"] = labels
         summary = decision.get("summary")
-        if summary and not record.get("description_evidence") and (record.get("subdir") or not ((record.get("forge") or {}).get("description") or "").strip()):
+        if current and summary and not record.get("description_evidence") and (record.get("subdir") or not ((record.get("forge") or {}).get("description") or "").strip()):
             record["description_evidence"] = {key: decision[key] for key in ("tree", "version", "registry", "source", "path", "blob", "lines")}
             record["description_evidence"]["excerpt"] = summary
 
@@ -453,11 +819,12 @@ def exact_archive_observations(directory):
         return results
     fields = ("registry", "version", "tree", "source", "observed_at", "source_observed_at",
               "status", "archive_sha256", "archive_bytes", "archive_codec", "archive_tar_bytes", "acquisition", "package_server_outcome",
+              "swhid", "staged_archive_sha256", "package_server_observation", "publisher_scope", "custody_bound",
               "mirror_error", "mirror_outcome", "next_retry_at", "retry_exhausted")
     return {
         uuid: [{key: row[key] for key in fields if key in row} for row in receipts
                if row["status"] in ARCHIVE_LIMIT_OUTCOMES | {"http_404"} or
-               (row["status"] == "verified_exact_tree" and archive_path(directory.parent, row["tree"], row.get("archive_codec", "gzip")).is_file())]
+               (row["status"] == "verified_exact_tree" and receipt_archive_path(directory.parent, row))]
         for uuid, receipts in results.items()
     }
 
@@ -491,9 +858,11 @@ def restore_reviewed_origin(record, reviews):
 
 
 def add_example(record, examples):
-    evidence = examples.get(record["uuid"])
-    if evidence and matches_release(record, evidence):
-        record["documented_example"] = evidence
+    for evidence in examples.get(record["uuid"], ()):
+        if attributable_release(record, evidence):
+            record["documented_example"] = evidence
+        elif attributable_release(record, evidence, latest_only=False):
+            record.setdefault("historical_documented_examples", []).append(evidence)
 
 
 def add_shipped_review(record, authority, reviews, example_receipt, example_source):
@@ -543,10 +912,32 @@ def add_tar_roundtrip(record, authority, example, code):
 
 
 def add_community_links(record, community):
-    rows = [link for link in community.get(record["uuid"], [])
-            if source_key(link["repository"]) == source_key(record["repository"])]
+    rows = {}
+    for index, link in enumerate(community.get(record["uuid"], [])):
+        if source_key(link["repository"]) != source_key(record["repository"]):
+            continue
+        url = link["url"]
+        topic = re.fullmatch(r"https://discourse\.julialang\.org/t/(?:(?P<slug>[\w-]+)/)?(?P<id>[0-9]+)/?", url)
+        key = ("discourse_topic", topic["id"]) if topic else ("observation", index)
+        prior = rows.get(key)
+        if prior is None or (topic and topic["slug"] and re.fullmatch(
+                r"https://discourse\.julialang\.org/t/[0-9]+/?", prior["url"])):
+            rows[key] = link
     if rows:
-        record["community_links"] = rows
+        record["community_links"] = list(rows.values())
+
+
+def add_download_observation(record, observation, counts, daily, trend=None, trend_counts=None):
+    uuid = record["uuid"]
+    if uuid not in counts:
+        return
+    result = {**observation, "successful_user_requests": counts[uuid]}
+    if uuid in daily:
+        result["daily_counts"] = daily[uuid]
+    if trend_counts and uuid in trend_counts:
+        recent, previous = trend_counts[uuid]
+        result["trend"] = {**trend, "requests": recent, "previous_requests": previous, "increase": recent - previous}
+    record["downloads"] = result
 
 
 def downstream_references(path, registry, release_fields):
@@ -579,6 +970,59 @@ def downstream_references(path, registry, release_fields):
     return downstream
 
 
+def add_execution_evidence(record, references, assertion, suite, fields):
+    if assertion and assertion["status"] == "verified":
+        dependency = assertion["dependency"]
+        request = assertion["request"]
+        source = assertion["test_source"]
+        if (record["uuid"] == dependency["uuid"]
+                and matches_release(record, dict(dependency, registry=request["registry_uuid"]), latest_only=False)
+                and any(
+                    reference["uuid"] == request["uuid"] and reference["registry"] == request["registry_uuid"]
+                    and reference["version"] == request["version"] and reference["tree"] == request["tree"]
+                    and reference["dependency"]["uuid"] == dependency["uuid"]
+                    and reference["symbol"] == assertion["symbol"]
+                    and (reference["path"], reference["line"], reference["blob"]) ==
+                        (source["path"], source["assertion_line"], source["blob"])
+                    for reference in references)):
+            record["downstream_assertions"] = [assertion]
+    if suite and record["uuid"] == suite["request"]["uuid"]:
+        request, test = suite["request"], suite["test"]
+        release = dict(request, registry=request["registry_uuid"])
+        if (test["status"] == "verified" and matches_release(record, release, latest_only=False)
+                and any(entry.get("archive_sha256") == request["archive_sha256"]
+                        and release_coordinate(entry) == release_coordinate(release)
+                        for entry in record.get("release_observations", ()))
+                and any(release_coordinate(entry) == release_coordinate(release)
+                        and entry.get("project", {}).get("blob") == request["project_blob"]
+                        and entry.get("test_entry", {}).get("path") == test["test_entry"]["path"]
+                        and ("blob" not in test["test_entry"] or entry["test_entry"].get("blob") == test["test_entry"]["blob"])
+                        for entry in fields)):
+            record["publisher_test_observations"] = [{
+                **{key: release[key] for key in ("registry", "version", "tree")},
+                "scope": "publisher_test_entrypoint",
+                "status": test["status"],
+                "receipt_sha256": suite["sha256"],
+                "test_entry": test["test_entry"],
+                "test_manifest_sha256": test.get("resolved_manifest_sha256"),
+                **({"execution_environment": test["execution_environment"]} if "execution_environment" in test else {}),
+            }]
+
+
+def add_publisher_source_tests(record, receipt):
+    if not receipt or record["registrations"] or record.get("stdlib") or record.get("source_authority", {}).get("status") == "unresolved":
+        return
+    description = record.get("description_evidence") or {}
+    project = record.get("project") or {}
+    if ((record["uuid"], record["name"], project_location(record), project_revision(record), project.get("version"),
+         description.get("project_blob"), record.get("module_oid"), description.get("sha256")) ==
+        (receipt["uuid"], receipt["name"], project_location(receipt), receipt["commit"], receipt["version"],
+         receipt["project_blob"], receipt["module_blob"], receipt["module_sha256"])
+            and all(key not in description or description[key] == receipt.get(coordinate)
+                    for key, coordinate in (("publisher_tree", "tree"), ("archive_sha256", "archive_sha256")))):
+        record["publisher_source_tests"] = receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("registry", type=Path)
@@ -587,6 +1031,7 @@ def main():
     parser.add_argument("--github-metadata", type=Path)
     parser.add_argument("--github-readmes", type=Path)
     parser.add_argument("--release-readmes", type=Path)
+    parser.add_argument("--reviewed-release-readmes", type=Path)
     parser.add_argument("--release-ci", type=Path)
     parser.add_argument("--release-fields", type=Path)
     parser.add_argument("--runtime-root", type=Path)
@@ -612,9 +1057,17 @@ def main():
     args = parser.parse_args()
     known = set()
     counts = Counter()
+    shared_reviews = {row["uuid"]: row for row in json.loads(SHARED_PURPOSE_REVIEWS.read_text())["records"]}
     authorities = stdlib_authorities()
     recovered_sources = {row["uuid"]: row for row in json.loads(RECOVERED_REGISTRY_SOURCES.read_text())}
     origin_reviews = reviewed_origins()
+    registry_source_checks = {row["uuid"]: row for row in json.loads(REGISTRY_SOURCE_CHECKS.read_text())["cases"]}
+    redirect_reviews = by_uuid(REGISTRY_REDIRECTS)
+    partial_registry = json.loads(PARTIAL_REGISTRY.read_text())
+    academic_registry = json.loads(ACADEMIC_REGISTRY.read_text())
+    historical_observations = {row["uuid"]: {**row, **{key: partial_registry[key] for key in (
+        "registry", "archive_sha256", "strict_status", "commit")}}
+        for row in partial_registry["observations"] if row["repository"]}
     shipped = {}
     copies = defaultdict(dict)
     discoveries = defaultdict(list)
@@ -629,13 +1082,33 @@ def main():
     if ALTERNATE_SOURCE_HISTORY.is_file():
         for uuid, entries in by_uuid(ALTERNATE_SOURCE_HISTORY).items():
             source_history[uuid].extend(entries)
+    for path in (PUBLISHER_MIGRATIONS, EDITORIAL_V / "publisher-evolution.jsonl"):
+        if path.is_file():
+            for uuid, entries in by_uuid(path).items():
+                source_history[uuid].extend(entries)
+    cross_runtime = json.loads(STABLE_RNG_RUNTIME.read_text())
+    source_tests = defaultdict(list)
+    for directory in (EDITORIAL_V, EDITORIAL_X):
+        if (path := directory / "publisher-source-tests.jsonl").is_file():
+            for uuid, entries in by_uuid(path).items():
+                source_tests[uuid].extend(entries)
     newly_reviewed_topics = by_uuid(REVIEWED_LABELS)
+    publisher_readmes = staged_rows(args.reviewed_root, "publisher_readmes") if args.reviewed_root else {}
     for row in reviewed_projects:
         if row["status"] in {"application_environment", "internal_test_infrastructure"}:
             fixture_exclusions[row["uuid"], project_location(row), row["name"]] = row["scope_review"]
     stdlib_projects, unregistered_projects = map(by_uuid, PROJECT_INPUTS)
     documentation = by_uuid(DOCUMENTATION_INPUT)
+    if (path := EDITORIAL_V / "publisher-manuals.jsonl").is_file():
+        for uuid, entries in by_uuid(path).items():
+            documentation[uuid].extend(entries)
+    for uuid, manuals in by_uuid(PUBLISHER_MANUALS).items():
+        documentation[uuid].extend(manuals)
+    manuals = observed_manuals(args.runtime_root) if args.runtime_root else {}
     citations = by_uuid(CITATION_INPUT)
+    if (path := EDITORIAL_X / "citation-metadata.jsonl").is_file():
+        for uuid, entries in by_uuid(path).items():
+            citations[uuid].extend(entries)
     advisories = by_uuid(ADVISORY_INPUT)
     official = json.loads(args.advisory_feed.read_text()) if args.advisory_feed else {}
     official_packages = official.pop("packages", {})
@@ -656,15 +1129,42 @@ def main():
             for line in stream:
                 row = json.loads(line)
                 reviews[row.pop("uuid")].append(row)
+    for path in (EDITORIAL_V / "release-descriptions.jsonl", EDITORIAL_V / "publisher-descriptions.jsonl",
+                 EDITORIAL_W / "release-descriptions.jsonl", EDITORIAL_W / "publisher-descriptions.jsonl",
+                 EDITORIAL_X / "release-descriptions.jsonl"):
+        if path.is_file():
+            for uuid, entries in by_uuid(path).items():
+                if path == EDITORIAL_W / "publisher-descriptions.jsonl":
+                    entries = [dict(entry, uuid=uuid) for entry in entries]
+                reviews[uuid].extend(entries)
     reviewed_fields, reviewed_topics, reviewed_licenses, reviewed_release_purpose, legacy_binary = {}, {}, {}, {}, {}
+    readme_locators, source_reviews = {}, {}
+    reviewed_conflicts, matched_projects, publisher_aliases = {}, {}, {}
     release_topics = {}
+    related_discoveries = {}
+    archived_origins = {}
     if args.reviewed_root:
         reviewed_fields = staged_rows(args.reviewed_root, "fields")
+        for uuid, entries in staged_rows(args.reviewed_root, "publisher_manuals").items():
+            documentation[uuid].extend(entries)
         reviewed_topics = staged_rows(args.reviewed_root, "topics")
+        reviewed_conflicts = {uuid: [reviewed_project_conflict(row) for row in rows]
+                              for uuid, rows in staged_rows(args.reviewed_root, "release_identity_conflicts").items()}
+        matched_projects = {uuid: [reviewed_bare_project(row) for row in rows]
+                            for uuid, rows in staged_rows(args.reviewed_root, "matched_bare_projects").items()}
+        publisher_aliases = staged_rows(args.reviewed_root, "publisher_aliases")
+        for uuid, rows in staged_rows(args.reviewed_root, "discovery_projects").items():
+            discoveries[uuid].extend(("reviewed_public_project", reviewed_discovery(row)) for row in rows)
+        archived_origins = {uuid: [reviewed_archived_origin(row) for row in rows]
+                            for uuid, rows in staged_rows(args.reviewed_root, "archived_origins").items()}
+        related_discoveries = {uuid: [reviewed_discovery(row) for row in rows]
+                               for uuid, rows in staged_rows(args.reviewed_root, "related_discovery_projects").items()}
         if all(path.is_file() for path in staged_paths(args.reviewed_root, "licenses")):
             reviewed_licenses = staged_rows(args.reviewed_root, "licenses")
         if all(path.is_file() for path in staged_paths(args.reviewed_root, "release_purpose")):
             reviewed_release_purpose = staged_rows(args.reviewed_root, "release_purpose")
+        readme_locators = staged_rows(args.reviewed_root, "reviewed_readme_locators")
+        source_reviews = staged_rows(args.reviewed_root, "release_source_reviews")
         for uuid, entries in staged_rows(args.reviewed_root, "descriptions").items():
             reviews[uuid] = entries + reviews[uuid]
         if all(path.is_file() for path in staged_paths(args.reviewed_root, "release_descriptions")):
@@ -682,12 +1182,12 @@ def main():
             for entries in staged_rows(args.reviewed_root, "scope_reviews").values():
                 for proof in entries:
                     fixture_exclusions[proof["uuid"], project_location(proof), proof["name"]] = proof
-    examples = {}
+    examples = defaultdict(list)
     if args.documented_examples.is_file():
         with args.documented_examples.open() as stream:
             for line in stream:
                 row = json.loads(line)
-                examples[row.pop("uuid")] = row
+                examples[row.pop("uuid")].append(row)
     community = {}
     if args.community_links.is_file():
         with args.community_links.open() as stream:
@@ -710,6 +1210,9 @@ def main():
         for path in sorted(args.release_readmes.glob("*.json")):
             row = json.loads(path.read_text())
             release_readmes.setdefault(row["uuid"], []).append({key: value for key, value in row.items() if key != "text"})
+    readme_reviews = {uuid: rows[0] for uuid, rows in by_uuid(README_SOURCE_REVIEWS).items()}
+    reviewed_bodies = {path.name: sha256(path.read_bytes()).hexdigest()
+                       for path in args.reviewed_release_readmes.glob("*.json")} if args.reviewed_release_readmes else {}
     release_ci = release_observations(args.release_ci)
     runtime = runtime_observations(args.runtime_root, args.registry_generation) if args.runtime_root else {}
     release_fields = release_observations(args.release_fields)
@@ -717,21 +1220,26 @@ def main():
         normalize_platforms(release_fields, args.runtime_root)
     archive_receipts = exact_archive_observations(args.release_receipts)
     downstream = downstream_references(args.downstream_references, args.registry, release_fields)
+    assertion = json.loads(SELECTED_ASSERTION.read_text()) if SELECTED_ASSERTION.is_file() else None
+    suites = {suite["request"]["uuid"]: suite
+              for path in PUBLISHER_SUITES if path.is_file()
+              for suite in [json.loads(path.read_text())]}
     downloads = json.loads(args.downloads.read_text()) if args.downloads else {}
     download_counts = downloads.pop("counts", {})
     trend = downloads.pop("trend", {})
     trend_counts = downloads.pop("trend_counts", {})
+    daily_counts = downloads.pop("daily_counts", {})
     tests, pkgeval_origin = {}, {}
     if args.pkgeval:
-        raw = args.pkgeval.read_bytes()
-        report = json.loads(raw)
+        raw = read_pkgeval(args.pkgeval)
+        report = read_report(raw)
         run = report["run"]
         tests = report["tests"]
         pkgeval_origin = {
-            "source": f"https://pkgeval.s3.us-east-2.amazonaws.com/runs/{run}/report/daily.json",
+            "source": report_url(run), "run": run,
             "report_sha256": sha256(raw).hexdigest(),
             "date": report["date"], "julia_build": report["build"], "platform": None,
-            "logs": f"https://pkgeval.s3.us-east-2.amazonaws.com/runs/{run}/logs/primary/",
+            "logs": f"{RUN_ROOT}/{run}/logs/primary/",
         }
     latest = {}
     if args.build_queue:
@@ -746,18 +1254,22 @@ def main():
             builds[row["uuid"], row["version"]] = row
     labels = {}
     release_purpose = by_uuid(RELEASE_PURPOSE_INPUT)
+    for directory in (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X):
+        if (path := directory / "release-purpose.jsonl").is_file():
+            for uuid, entries in by_uuid(path).items():
+                release_purpose[uuid].extend(entries)
     if args.labels:
         with args.labels.open() as stream:
             for line in stream:
                 row = json.loads(line)
                 labels[row["uuid"]] = {key: row[key] for key in ("labels", "review") if key in row}
-    publication_links = {}
+    publication_links = defaultdict(set)
     publication_aliases = {}
     if args.publication_links and args.publication_links.is_file():
-        publication_links = {
-            source_key(url): [link for link in links if link.startswith(("https://doi.org/", "https://zenodo.org/records/"))]
-            for url, links in json.loads(args.publication_links.read_text()).items()
-        }
+        for url, links in json.loads(args.publication_links.read_text()).items():
+            publication_links[source_key(url)].update(
+                link for link in links if link.startswith(("https://doi.org/", "https://zenodo.org/records/"))
+                and not link.startswith("https://doi.org/10.21105/jcon."))
         for directory in args.directories:
             if directory.name not in {"sourcehut-projects", "bitbucket-projects"}:
                 continue
@@ -766,6 +1278,32 @@ def main():
                 if observation["status"] == "verified":
                     links = publication_links.get(source_key(observation["repository"]), [])
                     publication_aliases.setdefault(observation["uuid"], set()).update(links)
+
+    for directory in args.directories:
+        for path in sorted(directory.glob("*.json")):
+            record = json.loads(path.read_text())
+            counts[record["status"]] += 1
+            if record["status"] != "verified":
+                continue
+            uuid = record["uuid"]
+            if uuid in authorities:
+                authority = authorities[uuid]
+                repository = record["repository"]
+                subdir = record["subdir"]
+                bundled_path = (authority["source_file"].rsplit("/", 1)[0]
+                                if authority["provenance_type"] == "julia_release_bundled_stdlib" else None)
+                if (source_key(repository), subdir) != (source_key(authority["repository"]), bundled_path):
+                    forge = record.get("forge") or {}
+                    revision = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid")
+                    evidence = {key: record[key] for key in ("name", "repository", "subdir", "module_oid")
+                                if key in record}
+                    evidence.update(revision=revision, discovered_via=directory.name, status="verified_project")
+                    copies[uuid][(source_key(repository), subdir or "", revision or "", directory.name)] = evidence
+                continue
+            discoveries[uuid].append((directory.name, record))
+    for row in reviewed_projects:
+        if row["status"] == "verified":
+            discoveries[row["uuid"]].append(("reviewed_local_code", row))
 
     partial = args.output.with_suffix(".partial")
     with partial.open("w") as target, args.registry.open() as stream:
@@ -776,6 +1314,11 @@ def main():
                 historical[uuid] = history
             if not record["registrations"]:
                 continue
+            for registration in record["registrations"]:
+                registry = registration["registry"]
+                if (registry["uuid"], registry["sha256"]) == (academic_registry["uuid"], academic_registry["sha256"]):
+                    install = academic_registry["install_registry"]
+                    registry.update(url=install["url"], publisher_install=install)
             archive_observations = [row for row in archive_receipts.get(uuid, ())
                                     if matches_release(record, row, latest_only=False)]
             if archive_observations:
@@ -783,14 +1326,31 @@ def main():
             add_recovered_registry_source(record, recovered_sources.get(uuid))
             restore_reviewed_origin(record, origin_reviews)
             normalized = source_key(record["repository"])
+            redirects = [row for row in redirect_reviews[uuid] if row["name"] == record["name"] and any(
+                (row["registry"], row["registry_archive_sha256"], source_key(row["declared_repository"]), row["subdir"]) ==
+                (claim["registry"]["uuid"], claim["registry"]["sha256"], source_key(claim["repository"]), claim["subdir"])
+                for claim in record["registrations"])]
+            if redirects:
+                record["registry_origin_redirects"] = redirects
+            source_check = registry_source_checks.get(uuid)
+            if (source_check and source_check["name"] == record["name"] and
+                    (source_key(source_check["repo"]), source_check["subdir"] or "") == project_location(record) and
+                    any(entry["registry"]["uuid"] == source_check["registry"] for entry in record["registrations"])):
+                record["registry_source_observation"] = source_check
+            different_publisher = (record.get("registry_source_observation") or {}).get("status") == "current_project_differs"
             name = normalized.removeprefix("https://github.com/")
-            if name in github:
-                record["forge"] = github[name]
-            forge = github.get(name) or {}
-            canonical = forge.get("nameWithOwner", name).lower()
-            revision = (forge.get("defaultBranchRef") or {}).get("target", {}).get("oid")
-            if not record["subdir"] and (canonical, revision) in readmes:
-                record["readme"] = readmes[canonical, revision]
+            observed_forge = github.get(name) or {}
+            canonical = observed_forge.get("nameWithOwner", name).lower()
+            observed_forge = github.get(canonical) or observed_forge
+            revision = (observed_forge.get("defaultBranchRef") or {}).get("target", {}).get("oid")
+            observed_readme = readmes.get((canonical, revision)) if not record["subdir"] else None
+            if not different_publisher and matching_metadata(name, observed_forge):
+                record["forge"] = observed_forge
+                if observed_readme:
+                    record["readme"] = observed_readme
+            if uuid not in authorities and discoveries[uuid] and not different_publisher:
+                retain_discovered_publishers(record, discoveries[uuid], fixture_exclusions,
+                                             unregistered_projects[uuid], reviews)
             if uuid in latest:
                 record["latest_version"] = latest[uuid]
                 if (uuid, latest[uuid]) in builds:
@@ -819,39 +1379,58 @@ def main():
                            if matches_release(record, dict(row, version=version, registry=pilot["registry"]), latest_only=False)}
                 if matched:
                     record["advisory_pilot"] = {**pilot, "releases": matched}
-            if not record.get("readme"):
-                fallback = next((row for row in release_readmes.get(uuid, []) if matches_release(record, row)), None)
+            add_release_identity_conflicts(record, reviewed_conflicts.get(uuid, ()), readme_reviews.get(uuid),
+                                           release_fields.get(uuid, ()))
+            for row in readme_locators.get(uuid, ()):
+                if row["name"] != record["name"] or not attributable_release(record, row, latest_only=False):
+                    continue
+                origin = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
+                if reviewed_readme_locator(row, origin["repository"], origin.get("subdir")):
+                    record.setdefault("reviewed_readme_locators", []).append(row)
+            for row in source_reviews.get(uuid, ()):
+                if row["name"] != record["name"] or not attributable_release(record, row, latest_only=False):
+                    continue
+                origin = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
+                if reviewed_source_scope(row, origin["repository"], origin.get("subdir")):
+                    record.setdefault("release_source_reviews", []).append(row)
+            if not different_publisher:
+                add_publisher_alias(record, publisher_aliases.get(uuid, ()),
+                                    observed_forge=observed_forge, observed_readme=observed_readme)
+            readme_conflict = apply_readme_source_review(record, readme_reviews.get(uuid), reviewed_bodies,
+                                                         observed_readme=observed_readme)
+            if readme_conflict:
+                counts["publisher_readme_conflict"] += 1
+                counts["checked_conflict_release_readme"] += "readme" in record
+            elif not record.get("readme"):
+                fallback = next((row for row in release_readmes.get(uuid, []) if attributable_release(record, row)), None)
                 if fallback:
                     record["readme"] = fallback
                     counts["release_readme"] += 1
-            if uuid in download_counts:
-                record["downloads"] = {**downloads, "successful_user_requests": download_counts[uuid]}
-            if uuid in trend_counts:
-                recent, previous = trend_counts[uuid]
-                record["downloads"]["trend"] = {**trend, "requests": recent, "previous_requests": previous,
-                                                 "increase": recent - previous}
+            add_download_observation(record, downloads, download_counts, daily_counts, trend, trend_counts)
             add_pkgeval(record, tests, pkgeval_origin)
             counts["pkgeval_latest"] += "pkgeval" in record
             links = set(publication_links.get(normalized, [])) | publication_aliases.get(uuid, set())
-            if links and not record["subdir"]:
+            if links and not record["subdir"] and not readme_conflict and not different_publisher:
                 record["publications"] = sorted(links)
             add_labels(record, labels.get(uuid, {}))
             add_topics(record, reviewed_topics.get(uuid, []))
             add_topics(record, newly_reviewed_topics[uuid])
-            add_description(record, reviews)
-            if uuid in release_purpose:
-                add_release_purpose(record, release_purpose[uuid])
-            if uuid in reviewed_release_purpose:
-                add_release_purpose(record, [row for row in reviewed_release_purpose[uuid] if row["name"] == record["name"]])
-            if uuid in release_topics:
-                add_release_purpose(record, [row for row in release_topics[uuid] if row["name"] == record["name"]])
+            purposes = [
+                *release_purpose.get(uuid, ()),
+                *(row for row in reviewed_release_purpose.get(uuid, ()) if row["name"] == record["name"]),
+                *(row for row in release_topics.get(uuid, ()) if row["name"] == record["name"]),
+            ]
+            add_description(record, reviews, archive_observations,
+                            args.release_receipts.parent if args.release_receipts else None, purposes)
+            add_release_purpose(record, purposes)
             if uuid in legacy_binary:
                 add_legacy_binary(record, legacy_binary[uuid])
-            add_documentation(record, documentation[uuid])
+            readme = record.get("readme") or {}
+            add_documentation(record, documentation[uuid], manuals.get((uuid, readme.get("source"), readme.get("oid"))))
             fields = [row for row in release_fields.get(uuid, []) if matches_release(record, row, latest_only=False)]
             bare = []
             for row in reviewed_fields.get(uuid, []):
-                if row["name"] != record["name"] or not matches_release(record, row):
+                if row["name"] != record["name"] or not attributable_release(record, row, latest_only=False):
                     continue
                 registration = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
                 if (source_key(registration["repository"]), registration.get("subdir")) == (source_key(row["repository"]), row["subdir"]):
@@ -861,11 +1440,26 @@ def main():
                 record["bare_release_fields"] = bare
             existing = {tuple(row[key] for key in ("registry", "version", "tree")) for row in fields}
             fields.extend(row for row in bare if tuple(row[key] for key in ("registry", "version", "tree")) not in existing)
+            for row in matched_projects.get(uuid, ()):
+                if not attributable_release(record, row, latest_only=False):
+                    continue
+                registration = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
+                origin = registration["repository"] or (registration.get("verified_public_origin") or {}).get("repository")
+                if source_key(origin) != source_key(row["source"]):
+                    continue
+                existing_field = next((field for field in fields if release_coordinate(field) == release_coordinate(row)), None)
+                if existing_field is None:
+                    fields.append(row)
+                elif not existing_field.get("project") and not existing_field.get("project_identity"):
+                    existing_field["project"] = {**row["project"], "verification": row["verification"]}
+                else:
+                    continue
+                counts["reviewed_matched_bare_project"] += 1
             if uuid in reviewed_licenses:
                 counts["license_text_matches"] += match_license_files(bare, fields, reviewed_licenses[uuid])
             if fields:
                 record["release_fields"] = fields
-                app_names = sorted({app["executable"].lower() for field in fields if matches_release(record, field)
+                app_names = sorted({app["executable"].lower() for field in fields if attributable_release(record, field)
                                     for app in field.get("pkg_apps", {}).get("executables", [])})
                 if app_names:
                     record["pkg_app_names"] = app_names
@@ -873,8 +1467,15 @@ def main():
                 citation_matches = [row for row in citations[uuid] if any(
                     (field["source"], field["tree"], field["version"]) ==
                     (row["source"], row["tree"], row["version"]) and
+                    (not row.get("registry") or field["registry"] == row["registry"]) and
+                    (not row.get("project_blob") or (field.get("project") or {}).get("blob") == row["project_blob"]) and
                     any(file["blob"] == row["blob"] and file["path"] == row["path"]
-                        for file in field.get("citations", [])) for field in fields)]
+                        for file in field.get("citations", [])) for field in fields)
+                    and (not row.get("archive_sha256") or any(
+                        archive["status"] == "verified_exact_tree"
+                        and release_coordinate(archive) == release_coordinate(row)
+                        and archive["archive_sha256"] == row["archive_sha256"]
+                        for archive in record.get("release_observations", ())))]
                 if citation_matches:
                     record["citation_metadata"] = citation_matches
             checks = [row for row in release_ci.get(uuid, []) if matches_release(record, row, latest_only=False)]
@@ -885,12 +1486,18 @@ def main():
             add_community_links(record, community)
             history = [entry for entry in source_history[uuid] if entry["name"] == record["name"]
                        and project_location(entry) == project_location(record)
-                       and (entry["kind"] != "publisher_alternate_origin"
-                            or matches_release(record, entry, latest_only=False))]
+                       and (entry["kind"] != "publisher_alternate_origin" or matches_release(record, entry, latest_only=False))
+                       and (entry["kind"] != "publisher_package_migration" or attributable_release(record, entry, latest_only=False))]
             if history:
                 record["source_history"] = history
             if uuid in downstream:
                 record["downstream_references"] = downstream[uuid]
+            add_execution_evidence(record, downstream.get(uuid, ()), assertion, suites.get(uuid), fields)
+            if uuid == cross_runtime["uuid"] and attributable_release(record, cross_runtime, latest_only=False):
+                record["cross_runtime_test"] = cross_runtime
+            add_archived_origins(record, archived_origins.get(uuid, ()))
+            if (observation := historical_observations.get(uuid)) and observation["name"] == record["name"]:
+                record["historical_registry_observation"] = observation
             counts["reviewed_description"] += "description_evidence" in record
             if uuid in authorities:
                 shipped[uuid] = record
@@ -898,34 +1505,9 @@ def main():
                 target.write(json.dumps(record, ensure_ascii=False) + "\n")
             known.add(uuid)
             counts["registered"] += 1
-        for directory in args.directories:
-            for path in sorted(directory.glob("*.json")):
-                record = json.loads(path.read_text())
-                counts[record["status"]] += 1
-                if record["status"] != "verified":
-                    continue
-                uuid = record["uuid"]
-                if uuid in authorities:
-                    authority = authorities[uuid]
-                    repository = record["repository"]
-                    subdir = record["subdir"]
-                    bundled_path = (authority["source_file"].rsplit("/", 1)[0]
-                                    if authority["provenance_type"] == "julia_release_bundled_stdlib" else None)
-                    if (source_key(repository), subdir) != (source_key(authority["repository"]), bundled_path):
-                        forge = record.get("forge") or {}
-                        revision = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid")
-                        evidence = {key: record[key] for key in ("name", "repository", "subdir", "module_oid")
-                                    if key in record}
-                        evidence.update(revision=revision, discovered_via=directory.name, status="verified_project")
-                        copies[uuid][(source_key(repository), subdir or "", revision or "", directory.name)] = evidence
-                    continue
-                if uuid in known:
-                    continue
-                discoveries[uuid].append((directory.name, record))
-        for row in reviewed_projects:
-            if row["status"] == "verified" and row["uuid"] not in known:
-                discoveries[row["uuid"]].append(("reviewed_local_code", row))
         for uuid, claims in sorted(discoveries.items()):
+            if uuid in known or uuid in authorities:
+                continue
             record, location_count, origins, filtered = resolve_discovery(claims, fixture_exclusions)
             counts["filtered_fixture_locations"] += len(filtered)
             if not record:
@@ -949,31 +1531,56 @@ def main():
                 record = {"uuid": uuid, "name": record["name"], "registrations": [], "repository": None,
                           "subdir": None, "source_authority": {"status": "unresolved", "claims": origins,
                                                              "excluded_locations": filtered}}
+                if consensus := matching_claim_readmes(claims, origins):
+                    record["source_authority"]["shared_readme"] = consensus
+                    add_shared_purpose(record, consensus, shared_reviews.get(uuid))
+                    counts["reviewed_description"] += "description_evidence" in record
                 if relationships:
                     record["source_authority"]["relationships"] = relationships
             else:
                 counts["single_discovery_origin"] += not selected
-                record["readme"] = readme_reference(record)
-                record.pop("evidence", None)
-                project = record["project"]
-                record["project"] = {key: project[key] for key in
-                                     ("version", "deps", "weakdeps", "extensions", "compat") if key in project}
-                for evidence in unregistered_projects[uuid]:
-                    if (project_location(evidence) == project_location(record) and
-                            evidence["revision"] == project_revision(record) and
-                            evidence.get("name", record["name"]) == record["name"] and
-                            (not record.get("module_oid") or evidence["module"]["blob"] == record["module_oid"])):
-                        record["project_declarations"] = evidence
-                        break
+                record = publisher_project(record, unregistered_projects[uuid])
+                if not record.get("readme"):
+                    for row in publisher_readmes.get(uuid, ()):
+                        repository = record["repository"]
+                        revision = project_revision(record)
+                        prefix = quote(record["subdir"], safe="/") + "/" if record["subdir"] else ""
+                        project_blob = (record.get("project_declarations") or {}).get("project_blob")
+                        browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else None
+                        if repository.startswith("https://codeberg.org/") and row.get("tree") == record.get("tree") and row.get("tree"):
+                            browse = "/src/commit/"
+                        if ((row["name"], row["repository"], row["subdir"], row["revision"], row["module_oid"], row["project_blob"])
+                                == (record["name"], repository, record["subdir"], revision, record.get("module_oid"), project_blob)
+                                and record.get("module_oid") and browse
+                                and row["status"] == "observed" and re.fullmatch(r"[a-f0-9]{40}", row["oid"])
+                                and row["source"] == f"{repository}{browse}{revision}/{prefix}README.md"):
+                            record["readme"] = {key: row[key] for key in ("source", "oid", "revision", "status", "tree")
+                                                if key in row}
+                            break
+                related = [(row["repository"], row) for row in related_discoveries.get(uuid, ())
+                           if row["name"] == record["name"] and row["observed_with"] == record["repository"]
+                           and row["repository"] != record["repository"]]
+                if related:
+                    retain_discovered_publishers(record, related, {}, unregistered_projects[uuid], reviews)
+                    for observation in record.get("publisher_observations", []):
+                        proof = next(row["relationship_evidence"] for origin, row in related if origin == observation["repository"])
+                        observation["relationship_evidence"] = proof
                 links = publication_links.get(source_key(record["repository"]), [])
                 if links and not record["subdir"]:
                     record["publications"] = sorted(set(links))
                 add_labels(record, labels.get(uuid, {}))
+                add_description(record, reviews)
+                description = record.get("description_evidence") or {}
+                if description.get("method") == "reviewed_package_module_description" and description.get("labels"):
+                    add_topics(record, [dict(description, module=True, labels=[
+                        dict(label, confidence="high", method=description["method"], source=description["source"],
+                             revision=description["blob"]) for label in description["labels"]])])
                 add_topics(record, reviewed_topics.get(uuid, []))
                 add_topics(record, newly_reviewed_topics[uuid])
-                add_description(record, reviews)
-                add_documentation(record, documentation[uuid])
+                readme = record.get("readme") or {}
+                add_documentation(record, documentation[uuid], manuals.get((uuid, readme.get("source"), readme.get("oid"))))
                 add_community_links(record, community)
+                add_download_observation(record, downloads, download_counts, daily_counts)
                 counts["reviewed_description"] += "description_evidence" in record
                 if authority:
                     record["source_authority"] = {"status": authority["selection"], "claims": origins,
@@ -981,6 +1588,9 @@ def main():
                 elif filtered:
                     record["source_authority"] = {"status": "single_remaining_location", "claims": origins,
                                                   "excluded_locations": filtered}
+            add_archived_origins(record, archived_origins.get(uuid, ()))
+            for proof in source_tests.get(uuid, ()):
+                add_publisher_source_tests(record, dict(proof, uuid=uuid))
             counts["unregistered"] += 1
             known.add(uuid)
             target.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -996,6 +1606,7 @@ def main():
             counts["standard_library"] += 1
             counts["stdlib_without_registration"] += not record["registrations"]
             apply_stdlib(record, authority, evidence)
+            add_community_links(record, community)
             if uuid in downstream:
                 record["downstream_references"] = downstream[uuid]
             for entry in shipped_topics[uuid]:

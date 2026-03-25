@@ -16,7 +16,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Requ
 from uuid import UUID
 
 from confirm_project_sources import confirm
-from discover_links import forge_url
+from discover_links import exact_forge_root, forge_url
 
 HOSTS = {"gitlab": "gitlab.com", "codeberg": "codeberg.org"}
 RECHECK = 7 * 86400
@@ -79,9 +79,10 @@ def next_cursor(url, last_id):
 
 def gitlab_language(discovery, pages=2):
     state_path = discovery / "gitlab.language-state"
+    transport_retry = discovery / "gitlab.language-retry"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     now = time.time()
-    for path in (discovery / "gitlab.retry", discovery / "gitlab.verify-retry"):
+    for path in (discovery / "gitlab.retry", discovery / "gitlab.verify-retry", transport_retry):
         if path.exists() and float(path.read_text()) > now:
             return {"status": "backoff", "retry_at": float(path.read_text()), **state}
     after = state.get("after", 0)
@@ -101,6 +102,10 @@ def gitlab_language(discovery, pages=2):
                 save(discovery / "gitlab.retry", retry)
                 return {"status": "http_429", "retry_at": retry, **state}
             raise
+        except (URLError, TimeoutError) as error:
+            retry = time.time() + 1800
+            save(transport_retry, retry)
+            return {"status": "transport_retry", "error": type(error).__name__, "retry_at": retry, **state}
         ids = [row["id"] for row in rows]
         if any(type(value) is not int or value <= after for value in ids) or ids != sorted(set(ids)):
             raise ValueError("Non-increasing GitLab language page")
@@ -123,6 +128,44 @@ def gitlab_language(discovery, pages=2):
     return {"status": "caught_up" if state["caught_up_at"] else "page_budget", **state}
 
 
+
+def archive_origins(discovery):
+    """Refresh one language-filtered page per host daily. Each URL remains a lead."""
+    discovery.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    retry = discovery / "swh-origins.retry"
+    if retry.is_file() and float(retry.read_text()) > now:
+        return
+    for forge, host in HOSTS.items():
+        path = discovery / f"swh-origins-{forge}.json"
+        if path.is_file() and now - path.stat().st_mtime < 86400:
+            continue
+        query = f'origin : "{host}" and language in [Julia] and visited = true and visit_type = [git] and limit = 30'
+        endpoint = "https://archive.softwareheritage.org/api/1/origin/search/"
+        try:
+            rows, headers = request_json(endpoint + quote(query, safe="") + "/?use_ql=true", 384_000)
+            if not isinstance(rows, list) or len(rows) > 30:
+                raise ValueError("archive_page_limit")
+            leads = {}
+            counts = Counter(raw_rows=len(rows))
+            for row in rows:
+                url = row["url"]
+                origin = exact_forge_root(url)
+                if (not origin or urlsplit(origin).hostname != host or row.get("has_visits") is not True
+                        or not re.fullmatch(r"[a-f0-9]{40}", row.get("snapshot_id") or "")):
+                    counts["different_host_or_unverified_origin"] += 1
+                    continue
+                leads[origin] = {key: row.get(key) for key in ("url", "snapshot_id", "last_visit_date")}
+            counts["distinct_origins"] = len(leads)
+            save(path, {"counts": counts, "leads": leads, "provider_total": headers.get("X-Total-Count"),
+                        "provider_has_next_page": bool(headers.get("Link")), "observed_at": now})
+        except (HTTPError, URLError, TimeoutError, ValueError, TypeError, KeyError) as error:
+            status = getattr(error, "code", type(error).__name__)
+            delay = (retry_at(error, now) if status == 429 else now + (86400 if status in {401, 403} else 1800))
+            save(retry, delay)
+            save(discovery / "swh-origins-failure.json", {"status": status, "retry_at": delay, "observed_at": now})
+            break
+
 def candidate_rows(forge, discovery):
     host = HOSTS[forge]
     candidates = {}
@@ -138,11 +181,46 @@ def candidate_rows(forge, discovery):
         for origin, sources in json.loads(links.read_text()).items():
             if forge_url(origin) == origin and urlsplit(origin).hostname == host:
                 candidates.setdefault(origin, {})["linked_sources"] = sources
+    archive = discovery / f"swh-origins-{forge}.json"
+    if archive.is_file():
+        for origin, observation in json.loads(archive.read_text())["leads"].items():
+            if exact_forge_root(origin) == origin and urlsplit(origin).hostname == host:
+                candidates.setdefault(origin, {"archive_origin_lead": observation})
     return candidates
 
 
-def build_record(forge, repository, remote):
+def gitlab_pinned_blobs(slug, revision, paths):
+    query = '{project(fullPath:%s){repository{blobs(paths:%s,ref:%s){nodes{path oid size rawBlob permalinkPath}}}}}' % (
+        json.dumps(slug), json.dumps(paths), json.dumps(revision))
+    payload, _ = request_json("https://gitlab.com/api/graphql?" + urlencode({"query": query}))
+    if payload.get("errors"):
+        raise ValueError("graphql_errors")
+    nodes = payload["data"]["project"]["repository"]["blobs"]["nodes"]
+    if sorted(row["path"] for row in nodes) != sorted(paths):
+        raise ValueError("graphql_missing_blobs")
+    blobs = {}
+    for row in nodes:
+        path = row["path"]
+        body = row["rawBlob"].encode()
+        oid = sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
+        if (not 0 < len(body) == int(row["size"]) <= 500_000 or oid != row["oid"]
+                or row["permalinkPath"] != f"/{slug}/-/blob/{revision}/{path}"):
+            raise ValueError("graphql_blob_proof_mismatch")
+        blobs[path] = oid, body
+    return blobs
+
+
+def build_record(forge, repository, remote, known_paths=None):
     slug = urlsplit(repository).path[1:]
+    archive = remote.get("archive_origin_lead")
+    if archive:
+        project_url = (f"https://gitlab.com/api/v4/projects/{quote(slug, safe='')}" if forge == "gitlab"
+                       else f"https://codeberg.org/api/v1/repos/{quote(slug, safe='/')}")
+        remote, _ = request_json(project_url)
+        if forge_url(remote.get("web_url") or remote["html_url"]) != repository or not (
+            remote.get("visibility") == "public" if forge == "gitlab" else remote.get("private") is False
+        ):
+            return {"candidate": repository, "status": "archive_origin_not_public"}
     if forge == "gitlab":
         project = quote(slug, safe="")
         endpoint = f"https://gitlab.com/api/v4/projects/{project}/repository"
@@ -155,8 +233,28 @@ def build_record(forge, repository, remote):
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("invalid_commit")
     result = {"candidate": repository, "revision": revision}
+    project_paths = ("JuliaProject.toml", "Project.toml")
+    pinned_blobs = {}
+    if forge == "gitlab" and known_paths:
+        if known_paths["revision"] == revision and known_paths["path"] in project_paths:
+            path = known_paths["path"]
+            try:
+                pinned_blobs = gitlab_pinned_blobs(slug, revision, [path, known_paths["module"]["path"]])
+            except HTTPError as error:
+                if error.code in {401, 403, 429}:
+                    raise
+                result["graphql"] = f"http_{error.code}_rest_fallback"
+            except (URLError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                result["graphql"] = f"{type(error).__name__}_rest_fallback"
+            else:
+                project_paths = (path,)
+                result["graphql"] = "verified_pinned_blobs"
+        else:
+            result["graphql"] = "pinned_paths_unavailable"
 
     def blob(path):
+        if path in pinned_blobs:
+            return pinned_blobs[path]
         url = (f"{endpoint}/files/{quote(path, safe='')}?ref={revision}" if forge == "gitlab"
                else f"{endpoint}/contents/{quote(path, safe='/')}?ref={revision}")
         try:
@@ -173,7 +271,7 @@ def build_record(forge, repository, remote):
             raise ValueError("commit_proof_mismatch")
         return oid, body
 
-    for path in ("JuliaProject.toml", "Project.toml"):
+    for path in project_paths:
         try:
             project_blob, body = blob(path)
             break
@@ -197,6 +295,8 @@ def build_record(forge, repository, remote):
     status, proof = confirm(record, revision, "", path, project_blob, body, blob, "verified_pinned_forge_blobs")
     if not proof:
         return dict(result, status=status)
+    if archive:
+        record["archive_origin_lead"] = archive
     return dict(record, status="verified", project=fields, registrations=[], project_declarations=proof,
                 module_oid=proof["module"]["blob"], discovery_sources=remote.get("linked_sources", []),
                 forge={"url": repository, "nameWithOwner": slug, "description": remote.get("description"),
@@ -216,10 +316,17 @@ def run(forge, discovery, cache, catalog, limit):
             known_uuids.add(record["uuid"])
             if repository := record.get("repository"):
                 known_origins.add(repository.removesuffix(".git").casefold())
+    archive_cooldowns = [discovery / f"{forge}.retry", discovery / f"{forge}.language-retry"]
+    archive_allowed = all(not path.is_file() or float(path.read_text()) <= now for path in archive_cooldowns)
     counts = Counter()
     queue = []
     for origin, row in candidate_rows(forge, discovery).items():
         counts["candidate"] += 1
+        if row.get("archive_origin_lead"):
+            counts["archive_origin_lead"] += 1
+            if not archive_allowed:
+                counts["archive_origin_backoff"] += 1
+                continue
         if origin.casefold() in known_origins or origin.casefold().startswith("https://gitlab.com/unofficialjuliamirror/"):
             counts["duplicate_origin_or_replica"] += 1
             continue
@@ -239,7 +346,13 @@ def run(forge, discovery, cache, catalog, limit):
     secondary = other_names[:limit - len(priority)]
     batch = priority + secondary + small_names[len(priority):limit - len(secondary)]
     if now >= retry:
+        archive_attempts = 0
         for _, origin, row, target in batch:
+            if row.get("archive_origin_lead"):
+                if archive_attempts >= 2:
+                    continue
+                archive_attempts += 1
+                counts["archive_origin_attempts"] += 1
             if time.time() - now >= 120:
                 break
             try:
@@ -263,6 +376,8 @@ def run(forge, discovery, cache, catalog, limit):
                     record["status"] = "duplicate_uuid"
                 else:
                     known_uuids.add(record["uuid"])
+            if row.get("archive_origin_lead"):
+                counts["archive_origin_" + record["status"]] += 1
             if target.is_file():
                 counts[json.loads(target.read_text())["status"]] -= 1
             counts[record["status"]] += 1

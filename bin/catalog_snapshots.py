@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Retain content-addressed catalog snapshots and UUID changes on Sandia."""
 import argparse
+from collections import defaultdict
 from datetime import datetime, timezone
 import gzip
 from hashlib import file_digest, sha256
@@ -72,7 +73,7 @@ def runtime_milestones(package):
                    "status": result["status"], "result": result}
 
 
-def dated_observations(archive, root):
+def dated_observations(archive, root, *, per_package=False):
     seen_repositories = set()
     activity = root / "repository-activity"
     for uuid, line in records(archive):
@@ -90,9 +91,10 @@ def dated_observations(archive, root):
             if not repository:
                 continue
             repository = repository.rstrip("/").removesuffix(".git")
-            if repository in seen_repositories:
+            identity = (uuid, repository) if per_package else repository
+            if identity in seen_repositories:
                 continue
-            seen_repositories.add(repository)
+            seen_repositories.add(identity)
             path = activity / (sha256(repository.encode()).hexdigest() + ".json")
             if not path.is_file():
                 continue
@@ -122,29 +124,155 @@ def registry_transitions(before, after, observed_at):
                 tree = release.get("git-tree-sha1", "")
                 if not re.fullmatch(r"[a-f0-9]{40}", tree):
                     continue
-                if version not in older:
-                    kind = "registry_addition"
-                elif release.get("yanked") and not older[version].get("yanked"):
-                    kind = "registry_yank"
-                else:
-                    continue
-                yield {"kind": kind, "uuid": uuid, "name": package["name"], "version": version,
+                kinds = []
+                if version not in older or older[version].get("git-tree-sha1") != tree:
+                    kinds.append("registry_addition")
+                if version in older and release.get("yanked") and not older[version].get("yanked"):
+                    kinds.append("registry_yank")
+                for kind in kinds:
+                    yield {"kind": kind, "uuid": uuid, "name": package["name"], "version": version,
                        "registry": registry_uuid, "registry_name": registry.get("name", "General" if registry_uuid == GENERAL else registry_uuid),
                        "tree": tree, "observed_at": observed_at, "registry_before": previous_revision,
                        "registry_after": registry["sha256"],
                        "source": f"https://storage.julialang.net/package/{uuid}/{tree}"}
 
 
-def historical_registry_transitions(root, current):
+def registry_history(root, current):
     ready = current / "ready"
     if not ready.is_file():
-        return
+        return []
     at = ready.stat().st_mtime
-    retained = sorted((path.stat().st_mtime, path.parent) for path in
-                      (root / "registry-current").glob("*/ready") if path.stat().st_mtime <= at)[-4:]
-    for (_, before), (observed, after) in zip(retained, retained[1:]):
-        yield from registry_transitions(before / "registry.jsonl", after / "registry.jsonl",
-                                        datetime.fromtimestamp(observed, timezone.utc).isoformat())
+    return sorted((path.stat().st_mtime, path.parent / "registry.jsonl") for path in
+                  (root / "registry-current").glob("*/ready") if path.stat().st_mtime <= at)[-6:]
+
+
+def addition_coordinate(row):
+    return tuple(row[key] for key in ("registry", "uuid", "version", "tree"))
+
+
+def reconcile_additions(rows, history):
+    """Fold only ranges whose endpoint belongs to the same witnessed presence run."""
+    coords = {addition_coordinate(row) for row in rows}
+    states = defaultdict(list)
+    wanted = {key[1] for key in coords}
+    seen = set()
+    for _, archive in history:
+        present = defaultdict(set)
+        revisions = {}
+        registered = set()
+        for uuid, line in records(archive):
+            for entry in json.loads(line).get("registrations", []):
+                registry = entry["registry"]
+                authority = registry["uuid"]
+                revisions[authority] = registry["sha256"]
+                registered.add(uuid)
+                if uuid not in wanted:
+                    continue
+                for version, release in entry["versions"].items():
+                    coord = authority, uuid, version, release.get("git-tree-sha1")
+                    if coord in coords:
+                        present[authority].add(coord)
+        first = (registered - seen) if seen else set()
+        for authority in states.keys() | revisions.keys():
+            track = states[authority]
+            revision = revisions.get(authority)
+            if not track or track[-1][0] != revision:
+                track.append((revision, present[authority], first))
+        seen.update(registered)
+
+    groups = defaultdict(list)
+    for row in rows:
+        key = addition_coordinate(row)
+        track = states[key[0]]
+        revisions = [revision for revision, _, _ in track]
+        pair = row["registry_before"], row["registry_after"]
+        if all(revisions.count(revision) == 1 for revision in pair):
+            before, after = map(revisions.index, pair)
+            if (before < after and None not in revisions[before:after + 1]
+                    and key not in track[before][1] and key in track[after][1]):
+                start = after
+                while start > before + 1 and key in track[start - 1][1]:
+                    start -= 1
+                pair = revisions[start - 1], revisions[start]
+        groups[key, pair].append(row)
+
+    for (key, pair), group in groups.items():
+        adjacent = [row for row in group if (row["registry_before"], row["registry_after"]) == pair]
+        if not adjacent:
+            yield from group
+            continue
+        event = min(adjacent, key=lambda row: row["observed_at"]).copy()
+        transitions = {(row["registry_before"], row["registry_after"]): row
+                       for row in sorted(
+                           (item for row in group for item in row.get("registry_transitions", [row])),
+                           key=lambda row: row["observed_at"], reverse=True)}
+        if len(transitions) > 1:
+            event["registry_transitions"] = [
+                {field: row[field] for field in ("registry_before", "registry_after", "observed_at")}
+                for row in sorted(transitions.values(), key=lambda row: row["observed_at"])
+            ]
+        if any(left[0] == pair[0] and right[0] == pair[1] and key in right[1] and key[1] in right[2]
+               for left, right in zip(states[key[0]], states[key[0]][1:])):
+            event["first_observed_registration"] = True
+        yield event
+
+
+def observation_key(row):
+    return tuple(row.get(key) for key in ("kind", "uuid", "version", "tree", "revision", "registry", "method",
+                                         "registry_before", "registry_after", "phase", "receipt_sha256"))
+
+
+def recent_observations(rows, limit):
+    return nlargest(limit, {observation_key(row): row for row in reversed(rows)}.values(),
+                    key=lambda row: (row["observed_at"], row["uuid"], row.get("receipt_sha256", "")))
+
+
+def retain_package_feeds(partial, previous, releases, observations, additions=None):
+    shards = defaultdict(dict)
+    prior_shards = {}
+
+    def history(uuid):
+        return shards[uuid[:3]].setdefault(uuid, {"releases": [], "observations": []})
+
+    for event in releases:
+        history(event["uuid"])["releases"].append(event)
+    for event in observations:
+        history(event["uuid"])["observations"].append(event)
+    if previous:
+        for shard in (previous / "package-feeds").glob("*.json"):
+            body = shard.read_bytes()
+            prior_shards[shard.stem] = (shard, sha256(body).hexdigest())
+            for uuid, feed in json.loads(body).items():
+                for kind, events in feed.items():
+                    history(uuid)[kind].extend(events)
+
+    directory = partial / "package-feeds"
+    directory.mkdir(exist_ok=True)
+    checksums = {}
+    for prefix, shard in sorted(shards.items()):
+        for feed in shard.values():
+            feed["releases"] = nlargest(40, {row["source"]: row for row in reversed(feed["releases"])}.values(),
+                                        key=lambda row: (row["published_at"], row["source"]))
+            by_kind = defaultdict(list)
+            events = feed["observations"]
+            if additions:
+                events = [additions.get(observation_key(event), event) for event in events]
+            for event in events:
+                by_kind[event["kind"]].append(event)
+            feed["observations"] = sorted((row for group in by_kind.values() for row in recent_observations(group, 25)),
+                                          key=lambda row: row["observed_at"], reverse=True)
+        path = directory / f"{prefix}.json"
+        body = (json.dumps(shard, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        checksum = sha256(body).hexdigest()
+        prior_path, prior_checksum = prior_shards.get(prefix, (None, None))
+        if not path.exists() and checksum == prior_checksum:
+            os.link(prior_path, path)
+        elif not path.exists() or digest(path) != checksum:
+            replacement = path.with_suffix(".tmp")
+            replacement.write_bytes(body)
+            replacement.replace(path)
+        checksums[prefix] = checksum
+    return checksums
 
 
 def retain(source, root, previous=None, registry_generation=None):
@@ -192,23 +320,37 @@ def retain(source, root, previous=None, registry_generation=None):
 
     observed_at = datetime.now(timezone.utc).isoformat()
     grouped = {"release": [], "mirror": [], "registry_addition": [], "registry_yank": [], "runtime_observation": []}
-    for event in dated_observations(retained, root):
+    package_events = list(dated_observations(retained, root, per_package=True))
+    mirrors = set()
+    for event in package_events:
+        if event["kind"] == "mirror":
+            if event["source"] in mirrors:
+                continue
+            mirrors.add(event["source"])
         grouped[event["kind"]].append(event)
+    additions = {}
     if prior_archive and prior_archive.is_file() and previous != checksum:
         prior_observations = prior_archive.with_name("observations.json")
         if prior_observations.is_file():
             for event in json.loads(prior_observations.read_text()):
                 if event["kind"] in {"registry_addition", "registry_yank"}:
                     grouped[event["kind"]].append(event)
-        if registry_generation:
-            for event in historical_registry_transitions(root, registry_generation):
+        history = registry_history(root, registry_generation) if registry_generation else []
+        for (_, before), (stamp, after) in zip(history, history[1:]):
+            for event in registry_transitions(before, after, datetime.fromtimestamp(stamp, timezone.utc).isoformat()):
                 grouped[event["kind"]].append(event)
         for event in registry_transitions(prior_archive, retained, observed_at):
             grouped[event["kind"]].append(event)
-    observations = [event for group in grouped.values() for event in nlargest(
-        25, list({tuple(row.get(key) for key in ("uuid", "version", "tree", "revision", "registry", "method",
-                                                "registry_before", "registry_after", "phase", "receipt_sha256")): row for row in reversed(group)}.values()),
-        key=lambda row: (row["observed_at"], row["uuid"], row.get("receipt_sha256", "")))]
+        if history:
+            raw_additions = grouped["registry_addition"]
+            grouped["registry_addition"] = list(reconcile_additions(raw_additions, history))
+            by_transition = {
+                (addition_coordinate(event), row["registry_before"], row["registry_after"]): event
+                for event in grouped["registry_addition"] for row in event.get("registry_transitions", [event])
+            }
+            additions = {observation_key(event): by_transition[addition_coordinate(event), event["registry_before"], event["registry_after"]]
+                         for event in raw_additions}
+    observations = [event for group in grouped.values() for event in recent_observations(group, 25)]
     evidence_path = partial / "observations.json"
     evidence_path.write_text(json.dumps(observations, ensure_ascii=False) + "\n")
     document = {"schema_version": 1, "snapshot": checksum, "packages": count, "delta": delta,
@@ -216,8 +358,16 @@ def retain(source, root, previous=None, registry_generation=None):
                 "observed_at": observed_at}
     if registry_generation:
         document["registry_generation"] = registry_generation.name
+    publisher_events = list(dated_releases(retained))
+    package_events.extend(grouped["registry_addition"])
+    package_events.extend(grouped["registry_yank"])
+    document["package_feeds"] = retain_package_feeds(partial, prior_archive.parent if prior_archive else None,
+                                                    publisher_events, package_events, additions)
     (partial / "manifest.json").write_text(json.dumps(document, sort_keys=True) + "\n")
-    releases = nlargest(40, dated_releases(retained), key=lambda row: (row["published_at"], row["uuid"]))
+    compact = {key: value for key, value in document.items() if key != "package_feeds"}
+    compact["package_feed_shards"] = len(document["package_feeds"])
+    (partial / "manifest-compact.json").write_text(json.dumps(compact, sort_keys=True) + "\n")
+    releases = nlargest(40, publisher_events, key=lambda row: (row["published_at"], row["uuid"]))
     (partial / "changes.json").write_text(json.dumps(releases, ensure_ascii=False) + "\n")
     partial.rename(destination)
     return checksum

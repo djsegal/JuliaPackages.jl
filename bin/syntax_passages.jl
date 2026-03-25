@@ -23,13 +23,22 @@ function emit_span(tag, node, source_node, file, name)
     println(file, '\t', tag, '\t', line, '\t', first(range)-1, '\t', last(range), '\t', name)
 end
 
-function walk(node, file, counts)
+function walk(node, file, counts, top_level=false)
     k = kind(node)
     if k in (K"string", K"cmdstring", K"quote")
         emit_span(k == K"quote" ? "quoted_expression" : "string_literal", node, node, file, "")
         return
     end
-    if k == K"function" && numchildren(node) > 0
+    if k == K"module" && top_level && numchildren(node) > 0
+        body = last(children(node))
+        if kind(body) == K"block" && numchildren(body) > 0
+            for statement in children(body)
+                kind(statement) == K"public" || continue
+                emit_span("public", statement, statement, file, "")
+                counts[] += 1
+            end
+        end
+    elseif k == K"function" && numchildren(node) > 0
         signature = first(children(node))
         if (name = signature_name(signature)) !== nothing && !occursin(r"[\r\n\t]", name)
             emit_span("function", node, signature, file, name)
@@ -44,7 +53,7 @@ function walk(node, file, counts)
     end
     if numchildren(node) > 0
         for child in children(node)
-            walk(child, file, counts)
+            walk(child, file, counts, top_level && k == K"toplevel")
         end
     end
 end
@@ -54,7 +63,7 @@ function parse_file(file)
     ncodeunits(text) <= 200_000 || throw(ArgumentError("File exceeds the syntax proof cap"))
     root = parseall(SyntaxNode, text; filename=file)
     count = Ref(0)
-    walk(root, file, count)
+    walk(root, file, count, true)
     return count[]
 end
 

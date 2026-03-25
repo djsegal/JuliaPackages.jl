@@ -5,25 +5,54 @@ from hashlib import file_digest
 import json
 from pathlib import Path, PurePosixPath
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 MANIFEST = Path(__file__).resolve().parents[1] / "docs/evidence/1377x/staged-inputs.json"
 RELEASE_MANIFEST = MANIFEST.parents[1] / "1377z/staged-inputs.json"
 DISCOVERY_MANIFEST = MANIFEST.parents[1] / "1377za/staged-inputs.json"
 SCOPE_MANIFEST = MANIFEST.parents[1] / "1377zb/staged-inputs.json"
 ARCHIVE_MANIFEST = MANIFEST.parents[1] / "1377zc/staged-inputs.json"
-EDITORIAL_MANIFESTS = [MANIFEST.parents[1] / f"{lane}/staged-inputs.json" for lane in ("1377zd", "1377ze", "1377zf")]
-RELEASE_GROUPS = ("licenses", "release_purpose")
-DISCOVERY_GROUPS = ("release_descriptions", "legacy_binary", "local_topics")
+EDITORIAL_MANIFESTS = [MANIFEST.parents[1] / f"{lane}/staged-inputs.json"
+                       for lane in ("1377zd", "1377ze", "1377zf", "1377zg", "1377zh", "1377zi", "1377zj", "1377zk", "1377zn", "1377zo", "1377zp", "1377zq", "1377zr", "1377zs", "1377zt", "1377zu", "1377zv", "1377zwa", "1377zx", "1377zy", "1377zz")]
+IDENTITY_GROUPS = ("release_identity_conflicts", "matched_bare_projects", "publisher_aliases", "discovery_projects", "related_discovery_projects", "archived_origins")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zza/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzb/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzc/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzd/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zze/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzf/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzg/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzh/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzi/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzn/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzo/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzp/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzq/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzr/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzs/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzt/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzu/staged-inputs.json")
+RELEASE_GROUPS = ("licenses", "release_purpose", "reviewed_readme_locators", "release_source_reviews")
+DISCOVERY_GROUPS = ("release_descriptions", "legacy_binary", "local_topics", "publisher_readmes")
 SCOPE_GROUPS = ("scope_reviews", "release_topics", "release_summaries")
 HEX40 = re.compile(r"[a-f0-9]{40}")
+HEX64 = re.compile(r"[a-f0-9]{64}")
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+PROJECT_FILES = {"Project.toml", "JuliaProject.toml"}
+RELEASE = ("registry", "version", "tree")
 GITHUB = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+GITLAB = re.compile(r"https://gitlab\.com/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+
+CODEBERG = re.compile(r"https://codeberg\.org/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
+
+# Institutional imports are reviewed individually. General forge discovery remains unchanged.
+EMSE = re.compile(r"https://gitlab\.emse\.fr/pierrat/[A-Za-z0-9_-]+\.jl")
 
 
 def staged_paths(root, group):
     manifest = (SCOPE_MANIFEST if group in SCOPE_GROUPS else DISCOVERY_MANIFEST if group in DISCOVERY_GROUPS
                 else RELEASE_MANIFEST if group in RELEASE_GROUPS else MANIFEST)
-    entries = json.loads(manifest.read_text())[group]
+    entries = json.loads(manifest.read_text()).get(group, {})
     if group in ("release_topics", "release_summaries") and ARCHIVE_MANIFEST.is_file():
         entries.update(json.loads(ARCHIVE_MANIFEST.read_text())[group])
     for editorial in EDITORIAL_MANIFESTS:
@@ -47,6 +76,124 @@ def staged_rows(root, group):
                 row = json.loads(line)
                 rows[row["uuid"]].append(row)
     return rows
+
+
+def release_coordinate(row):
+    return tuple(row.get(key) for key in RELEASE)
+
+
+def wrapped_software_authority(row):
+    authority = row["authority"]
+    url = urlsplit(authority["source"])
+    if not (row["name"].endswith("_jll") and authority["scope"] == "wrapped_upstream_software"
+            and url.scheme == "https" and url.hostname and not url.username and not url.password
+            and row["path"] == "README.md" and HEX40.fullmatch(row["blob"])
+            and authority["basis"] and row["rationale"]):
+        raise ValueError("Invalid reviewed wrapped software authority")
+
+
+def reviewed_readme_locator(row, repository, subdir):
+    origin = repository.rstrip("/").removesuffix(".git") if repository else ""
+    return (not subdir and GITHUB.fullmatch(origin) and GITHUB.fullmatch(row["repository"])
+            and row["repository"].lower().removesuffix(".git") == origin.lower()
+            and HEX40.fullmatch(row["commit"]) and HEX40.fullmatch(row["blob"])
+            and row["path"] == "README.md" and row["verification_status"] == "public_file_matches"
+            and row["source"] == f'{row["repository"]}/blob/{row["commit"]}/README.md')
+
+
+def reviewed_source_scope(row, repository, subdir):
+    if row["status"] in {"module_stub", "dynamic_only", "no_readable_static_source"}:
+        return HEX64.fullmatch(row["archive_sha256"]) and HEX40.fullmatch(row["project_blob"])
+    origin = (repository or "").rstrip("/").removesuffix(".git")
+    if row["status"] != "verified_sparse_git_objects" or subdir or not GITHUB.fullmatch(origin):
+        return False
+    base = origin.replace("https://github.com/", "https://api.github.com/repos/", 1)
+    return HEX40.fullmatch(row["project_blob"]) and row["files"] and all(
+        file["source_scope"] == "verified_public_git_tree_blob"
+        and HEX40.fullmatch(file["blob"]) and file["observed_bytes"] > 0
+        and file["source"].lower() == f'{base}/git/blobs/{file["blob"]}'.lower()
+        for file in row["files"])
+
+
+def reviewed_project_conflict(row):
+    if not (row["status"] == "different_declared_uuid"
+            and all(UUID.fullmatch(row[key]) for key in ("uuid", "registry", "declared_uuid"))
+            and row["uuid"] != row["declared_uuid"]
+            and re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", row["version"])
+            and HEX40.fullmatch(row["tree"]) and HEX40.fullmatch(row["project_blob"])
+            and HEX64.fullmatch(row["archive_sha256"]) and row["project_path"] in PROJECT_FILES):
+        raise ValueError("Invalid reviewed archive Project identity conflict")
+    return {key: row[key] for key in (*RELEASE, "uuid", "archive_sha256", "declared_uuid",
+                                     "declared_name", "project_path", "project_blob", "status")}
+
+
+def reviewed_bare_project(row):
+    project = row["project"]
+    if not (row["verification"] == "exact_bare_git_tree" and UUID.fullmatch(row["uuid"])
+            and UUID.fullmatch(row["registry"]) and HEX40.fullmatch(row["tree"])
+            and re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", row["version"])
+            and (GITHUB.fullmatch(row["source"]) or GITLAB.fullmatch(row["source"])) and project["path"] in PROJECT_FILES
+            and HEX40.fullmatch(project["blob"])
+            and all(isinstance(project[key], dict) for key in ("compat", "deps", "weakdeps", "extensions") if key in project)):
+        raise ValueError("Invalid reviewed bare Project fields")
+    return row
+
+
+def reviewed_discovery(row):
+    forge = row["forge"]
+    project = row["project"]
+    repository = row["repository"]
+    cross_forge = CODEBERG.fullmatch(repository) or GITLAB.fullmatch(repository)
+    if not (row["status"] == "verified" and row["registrations"] == [] and forge["isPrivate"] is False
+            and (GITHUB.fullmatch(repository) or EMSE.fullmatch(repository) or cross_forge)
+            and UUID.fullmatch(row["uuid"])
+            and (project["uuid"], project["name"]) == (row["uuid"], row["name"])
+            and all(HEX40.fullmatch(blob) for blob in (row["project_blob"], row["module_oid"],
+                    forge["defaultBranchRef"]["target"]["oid"]))):
+        raise ValueError("Invalid reviewed discovery Project identity")
+    if cross_forge:
+        revision = forge["defaultBranchRef"]["target"]["oid"]
+        declaration = row["project_declarations"]
+        browse = "/src/commit/" if CODEBERG.fullmatch(repository) else "/-/blob/"
+        method = ("verified_archive_pinned_blobs_at_live_publisher_head" if CODEBERG.fullmatch(repository)
+                  else "verified_exact_shallow_current_publisher_tree")
+        if not (re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", row["name"])
+                and all(part not in {".", ".."} for part in repository.split("/")[3:])
+                and row["subdir"] is None and forge["url"] == repository
+                and row["revision"] == revision == declaration["revision"]
+                and HEX40.fullmatch(row["tree"]) and HEX64.fullmatch(declaration["sha256"])
+                and (declaration["uuid"], declaration["name"], declaration["repository"], declaration["subdir"])
+                == (row["uuid"], row["name"], repository, None)
+                and declaration["scope"] == "verified_repository_commit" and declaration["verification"] == method
+                and declaration["project_blob"] == row["project_blob"]
+                and declaration["path"] in PROJECT_FILES
+                and declaration["module"]["blob"] == row["module_oid"]
+                and declaration["module"]["path"] == f'src/{row["name"]}.jl'
+                and declaration["source"] == f'{repository}{browse}{revision}/{declaration["path"]}'):
+            raise ValueError("Invalid reviewed cross-forge source")
+    if EMSE.fullmatch(row["repository"]):
+        revision = forge["defaultBranchRef"]["target"]["oid"]
+        declaration = row["project_declarations"]
+        if not (row["subdir"] is None and forge["url"] == row["repository"]
+                and declaration["revision"] == revision and declaration["project_blob"] == row["project_blob"]
+                and declaration["module"]["blob"] == row["module_oid"]
+                and declaration["source"] == f'{row["repository"]}/-/blob/{revision}/Project.toml'
+                and declaration["module"]["path"] == f'src/{row["name"]}.jl'):
+            raise ValueError("Invalid reviewed institutional GitLab source")
+    return row
+
+
+def reviewed_archived_origin(row):
+    if not (UUID.fullmatch(row["uuid"]) and CODEBERG.fullmatch(row["repository"])
+            and all(part not in {".", ".."} for part in row["repository"].split("/")[3:])
+            and all(HEX40.fullmatch(row[key]) for key in ("snapshot", "revision", "tree", "project_blob", "module_oid"))
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?", row["observed_visit_at"])
+            and row["relationship"] in {"same_observed_publisher_head", "shared_registered_publisher_history",
+                                         "current_publisher_unavailable"}
+            and (row["primary_repository"] == row["repository"] if row["relationship"] != "shared_registered_publisher_history"
+                 else bool(GITHUB.fullmatch(row["primary_repository"])))):
+        raise ValueError("Invalid archived origin observation")
+    return row
 
 
 def bare_fields(row):
@@ -121,6 +268,11 @@ def add_topics(record, reviewed):
             continue
         for label in row["labels"]:
             pair = label["category"], label["subcategory"]
-            if pair not in pairs and (label["source"], label["revision"]) == (readme.get("source"), readme.get("oid")):
+            source = label["source"], label["revision"]
+            description = record.get("description_evidence") or {}
+            checked_docs = label["method"] in {"reviewed_package_documentation", "reviewed_package_module_description"} and (
+                label["method"] == description.get("method") and
+                source == (description.get("source"), description.get("blob")))
+            if pair not in pairs and (source == (readme.get("source"), readme.get("oid")) or checked_docs):
                 record.setdefault("labels", []).append(label)
                 pairs.add(pair)

@@ -16,8 +16,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
-from compose_catalog import project_location
-from label_queue import evidence_index
 from storage_guard import STOP_AT
 
 
@@ -25,6 +23,7 @@ LINK = re.compile(r"https://[A-Za-z0-9.-]+\.github\.io/[A-Za-z0-9_.%~/-]+", re.I
 HINT = re.compile(r"\b(documentation|docs?|manual|user guide|tutorial|stable|dev)\b", re.I)
 ORIGIN = re.compile(r"https://github\.com/([a-z0-9-]+)/([a-z0-9_.-]+)")
 CHANNEL = re.compile(r"stable|latest|dev|master|main|v?\d+\.\d+(?:\.\d+)?")
+LEDGER = Path("maintenance/manual-validation.jsonl")
 
 
 def in_scope(url, host, project):
@@ -48,7 +47,7 @@ def manual_scope(row):
             project = unquote(endpoint.path).strip("/").lower().split("/")[0]
             if project:
                 return host, project
-    origin = ORIGIN.fullmatch(row["repository"])
+    origin = ORIGIN.fullmatch(row["repository"].lower().rstrip("/").removesuffix(".git"))
     if not origin:
         raise ValueError("outside_package_scope")
     owner, project = origin.groups()
@@ -87,6 +86,8 @@ class Title(HTMLParser):
 
 
 def candidates(row, readmes):
+    from compose_catalog import project_location
+
     if row.get("stdlib") or (row.get("source_authority") or {}).get("status") == "unresolved":
         return
     repository, subdir = project_location(row)
@@ -145,7 +146,52 @@ def check(row):
         return {**result, "status": "unavailable", "detail": str(error)}
 
 
+def observed_manuals(root):
+    """Keep the last confirmed entry point at each exact README and URL."""
+    entries = {}
+    path = root / LEDGER
+    if not path.is_file():
+        return entries
+    with path.open() as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                break  # The validator may be appending its next receipt.
+            row = json.loads(line)
+            if row["status"] != "identity_observed" or row.get("http_status") != 200:
+                continue
+            if not (re.fullmatch(r"[a-f0-9]{64}", row.get("response_sha256", "")) and
+                    0 < row.get("response_bytes", 0) <= 260_000 and row.get("title") and
+                    row.get("observed_at") and row.get("attribution_line", 0) > 0):
+                continue
+            original, resolved = row["url"], row["resolved_url"]
+            try:
+                host, project = manual_scope(row)
+                if not all(in_scope(url, host, project) for url in (original, resolved)):
+                    continue
+            except ValueError:
+                continue
+            parts = unquote(urlsplit(resolved).path).lower().strip("/").split("/")
+            if project is not None:
+                parts = parts[1:]
+            channel = parts.pop(0) if parts and CHANNEL.fullmatch(parts[0]) else "root"
+            if parts not in ([], [""], ["index.html"]):
+                continue
+            key = row["uuid"], row["source"], row["revision"]
+            entries.setdefault(key, {})[original.lower()] = {
+                **{field: row[field] for field in ("name", "repository", "subdir", "source", "revision",
+                    "attribution_line", "observed_at", "title", "response_sha256", "response_bytes", "catalog_snapshot")},
+                "status": row["status"], "url": resolved, "channel": channel, "role": "manual",
+                "original_readme_link": original, "publication_scope": "observed_upstream_manual",
+                "version_context": f"{channel} documentation channel", "deployed_release": None,
+            }
+    return {key: sorted(choices.values(), key=lambda row: (
+        {"stable": 0, "root": 1, "latest": 2}.get(row["channel"], 3), row["url"], row["observed_at"]))[0]
+            for key, choices in entries.items()}
+
+
 def run(root, limit):
+    from label_queue import evidence_index
+
     maintenance = root / "maintenance"
     if shutil.disk_usage(root).free < STOP_AT:
         return
@@ -162,19 +208,23 @@ def run(root, limit):
             if file_digest(stream, "sha256").hexdigest() != revision:
                 raise ValueError("Catalog snapshot checksum differs")
         readmes, _ = evidence_index(root / "raw")
-        ledger = maintenance / "manual-validation.jsonl"
+        ledger = root / LEDGER
         prior = {}
+        host_retries = {}
         if ledger.is_file():
             with ledger.open() as stream:
                 for row in map(json.loads, stream):
                     prior[row["uuid"], row["revision"], row["url"].lower()] = row
+                    if row["status"] in {"http_429", "http_503"}:
+                        host = urlsplit(row["url"]).hostname
+                        host_retries[host] = max(host_retries.get(host, 0), row["next_check"])
         now = time()
         queue = {}
         with gzip.open(archive, "rt") as source:
             for package in map(json.loads, source):
                 manuals = {row["url"].rstrip("/"): row for row in package.get("documentation_evidence", [])
                            if row["role"] == "manual"}
-                reviewed = (dict(row, uuid=package["uuid"], channel=row["version_context"]) for row in manuals.values()
+                reviewed = (dict(row, uuid=package["uuid"], channel=row.get("channel", row["version_context"])) for row in manuals.values()
                             if row.get("publication_scope") == "observed_upstream_manual" and row.get("response_sha256"))
                 for candidate in (*reviewed, *candidates(package, readmes)):
                     published = manuals.get(candidate["url"].rstrip("/"))
@@ -191,7 +241,8 @@ def run(root, limit):
         outcomes = Counter()
         with ledger.open("a") as out:
             for _, row in sorted(queue.values()):
-                if row["uuid"] in seen:
+                host = urlsplit(row["url"]).hostname
+                if row["uuid"] in seen or time() < host_retries.get(host, 0):
                     continue
                 seen.add(row["uuid"])
                 outcome = check(row)
@@ -203,7 +254,9 @@ def run(root, limit):
                 next_check = time() + max(days * 86400, delay)
                 out.write(json.dumps({**row, **outcome, "catalog_snapshot": revision, "next_check": next_check}) + "\n")
                 out.flush()
-                if len(seen) == limit or status in {"http_429", "http_503"}:
+                if status in {"http_429", "http_503"}:
+                    host_retries[host] = next_check
+                if len(seen) == limit:
                     break
                 sleep(0.65)
         print(json.dumps({"catalog_snapshot": revision, "due_links": len(queue), "outcomes": outcomes}))

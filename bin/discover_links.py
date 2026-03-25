@@ -84,6 +84,46 @@ def joss(cache, refresh=False):
             print("JOSS result window exceeded 100 pages.")
 
 
+def exact_forge_root(url):
+    repo = forge_url(url)
+    if repo and url.rstrip("/").removesuffix(".git").casefold() == repo.casefold():
+        return repo
+
+
+def juliacon_proceedings(cache, refresh=False):
+    for page in range(1, 13):
+        url = f"https://proceedings.juliacon.org/papers/published.json?page={page}"
+        payload = cache_json(cache / f"jcon-published-{page}.json", lambda: json.loads(fetch(url)),
+                             max_age=PUBLICATION_FRESHNESS if refresh else None)
+        for item in payload:
+            doi = item.get("doi") or ""
+            if item.get("published_at") and re.fullmatch(r"10\.21105/jcon\.\d{5}", doi):
+                if repo := exact_forge_root(item.get("software_repository") or ""):
+                    yield repo, f"https://doi.org/{doi}"
+        if len(payload) < 10:
+            return
+    print("JuliaCon Proceedings result window exceeded 12 pages.")
+
+
+def juliacon_schedule(cache, refresh=False):
+    for event in ("juliacon2024", "juliacon-2025", "juliacon-2026"):
+        base = f"https://pretalx.com/{event}/"
+        url = base + "schedule/export/schedule.json"
+        payload = cache_json(cache / f"{event}-schedule.json", lambda: json.loads(fetch(url)),
+                             max_age=PUBLICATION_FRESHNESS if refresh else None)
+        for day in payload["schedule"]["conference"]["days"]:
+            for room in day["rooms"].values():
+                for talk in room:
+                    if not (locator := talk.get("url", "")).startswith(base + "talk/"):
+                        continue
+                    links = [item["url"] for item in talk.get("links", []) if item.get("url")]
+                    text = "\n".join(talk.get(field) or "" for field in ("description", "abstract"))
+                    links.extend(re.findall(r'https://[^\s<>()\[\]"`]+', text))
+                    for link in links:
+                        if repo := exact_forge_root(link.rstrip(".,;:")):
+                            yield repo, locator
+
+
 def zenodo(cache, refresh=False):
     query = '(keywords:julia OR keywords:"Julia language") AND resource_type.type:software'
     url = "https://zenodo.org/api/records?" + urlencode({"q": query, "size": 25})
@@ -246,8 +286,9 @@ def main(root, refresh=False):
     sources = {repo: set(locators) for repo, locators in previous.items()}
     status = {}
     source_clocks = {sourcehut: "sourcehut-*-*.json", zenodo: "zenodo-julia-1.json", joss: "joss-julia-1.json",
-                     discourse: "discourse-announcement-page-0.json"}
-    for collect in (sourcehut, zenodo, joss, discourse):
+                     discourse: "discourse-announcement-page-0.json",
+                     juliacon_proceedings: "jcon-published-1.json", juliacon_schedule: "juliacon*-schedule.json"}
+    for collect in source_clocks:
         seen = set()
         try:
             for repo, source in collect(cache, refresh):

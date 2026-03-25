@@ -20,10 +20,13 @@ from census_capsule import JOB_DISK_LIMIT, SOURCE_BUDGET
 from confirm_project_sources import inspect
 from github_catalog import github_repo
 from mirror_repositories import repository_urls
+from reviewed_intake import UUID
 from storage_guard import STOP_AT, run_guarded
 
 
-def alternate_origin(url):
+def alternate_origin(url, *, explicit=False):
+    if explicit and re.fullmatch(r"https://codeberg\.org/[A-Za-z0-9_][\w.-]*/[A-Za-z0-9_][\w.-]*", url):
+        return "codeberg", url + ".git"
     if re.fullmatch(r"https://gitlab\.com/(?:[A-Za-z0-9_][\w.-]*/)+[A-Za-z0-9_][\w.-]*", url):
         return "gitlab", url + ".git"
     if re.fullmatch(r"https://git\.sr\.ht/~[A-Za-z0-9_][\w.-]*/[A-Za-z0-9_][\w.-]*", url):
@@ -36,7 +39,11 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--per-band", type=int, default=3, choices=range(1, 13), metavar="1-12")
     parser.add_argument("--large-sample", action="store_true", help="Pick one history above 32 through 128 MiB.")
+    parser.add_argument("--uuid", action="append", default=[], help="Admit up to twelve exact catalog UUIDs.")
     args = parser.parse_args()
+    if args.uuid and (args.large_sample or len(args.uuid) > 12
+                      or any(not UUID.fullmatch(uuid) for uuid in args.uuid)):
+        parser.error("Pass up to twelve catalog UUIDs for the normal size bands")
     root = args.root
     build_reserve = SOURCE_BUDGET + JOB_DISK_LIMIT
     revision = (root / "catalog.sha256").read_text().split()[0]
@@ -51,7 +58,7 @@ def main():
     registered_urls = set(repository_urls(census))
     registered = {github_repo(url) for url in registered_urls}
     cohorts = {band: [] for band in ((0, 31), (32, 511), (512, 2048), (2049, 8192), (8193, 32768))}
-    alternate_cohorts = {"gitlab": [], "sourcehut": []}
+    alternate_cohorts = {"gitlab": [], "sourcehut": [], "codeberg": []}
     large_band = (32769, 131072)
     if args.large_sample:
         cohorts = {large_band: []}
@@ -59,24 +66,31 @@ def main():
     eligibility = Counter()
     with gzip.open(source, "rt") as catalog:
         for row in map(json.loads, catalog):
+            if args.uuid and row["uuid"] not in args.uuid:
+                continue
             forge = row.get("forge") or {}
             origin = github_repo(row.get("repository"))
             url = forge.get("url") or ""
             commit = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid", "")
             size = forge.get("diskUsage")
             repository = (row.get("repository") or "").rstrip("/").removesuffix(".git")
-            provider, clone = alternate_origin(repository)
+            provider, clone = alternate_origin(repository, explicit=bool(args.uuid))
+            project = row.get("project_declarations") or {}
             if (not args.large_sample and provider and not row["registrations"] and row.get("status") == "verified"
                     and not row.get("source_authority") and repository not in registered_urls and repository not in seen):
-                if (provider == "gitlab" and forge.get("isPrivate") is False
+                if (provider in {"gitlab", "codeberg"} and forge.get("isPrivate") is False
                         and url.removesuffix(".git") == repository and re.fullmatch(r"[a-f0-9]{40}", commit)
+                        and (provider != "codeberg" or (project.get("revision") == commit
+                             and re.fullmatch(r"[a-f0-9]{40}", project.get("project_blob") or "")
+                             and re.fullmatch(r"[a-f0-9]{40}", row.get("module_oid") or "")))
                         or provider == "sourcehut" and re.fullmatch(r"[a-f0-9]{64}", row.get("project_sha256") or "")):
                     seen.add(repository)
                     alternate_cohorts[provider].append({
                         "uuid": row["uuid"], "name": row["name"], "url": repository, "repository": repository,
                         "subdir": row.get("subdir"), "clone_url": clone, "provider": provider,
                         "reported_kib": None, "budget_kib": 65_536, "commit": commit,
-                        "module_oid": row.get("module_oid"), "project_sha256": row.get("project_sha256"),
+                        "module_oid": row.get("module_oid"), "project_sha256": row.get("project_sha256") or project.get("sha256"),
+                        "project_blob": row.get("project_blob") or project.get("project_blob"),
                     })
             if not row["registrations"] and row.get("status") == "verified" and origin and origin not in registered:
                 if not isinstance(size, int):
@@ -95,9 +109,8 @@ def main():
             for (lower, upper), choices in cohorts.items():
                 if lower <= size <= upper:
                     pick = {"uuid": row["uuid"], "url": url, "reported_kib": size, "commit": commit,
-                            "budget_kib": max(128, 2 * size)}
-                    if args.large_sample:
-                        project = row.get("project_declarations") or {}
+                            "budget_kib": max(256 if args.uuid else 128, 2 * size)}
+                    if args.large_sample or args.uuid:
                         pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
                                     module_oid=row["module_oid"],
                                     project_sha256=row.get("project_sha256") or project.get("sha256"),
@@ -134,7 +147,7 @@ def main():
                 stamp = previous["observed_at"]
                 retries[identity] += result["status"] in {"timeout", "job_quota"}
                 if identity not in attempts or attempts[identity][0] < stamp:
-                    attempts[identity] = (stamp, result["status"])
+                    attempts[identity] = (stamp, result["status"], result.get("budget_kib", 0))
 
         def available(row):
             key = sha256(row["url"].encode()).hexdigest()
@@ -142,7 +155,9 @@ def main():
                 return False
             attempt = attempts.get((row["url"], row["commit"]))
             if attempt:
-                stamp, outcome = attempt
+                stamp, outcome, prior_budget = attempt
+                if args.uuid and outcome == "job_quota" and prior_budget < row["budget_kib"] and retries[row["url"], row["commit"]] < 2:
+                    return True
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(stamp)
                 due = age.total_seconds() >= 86400 and retries[row["url"], row["commit"]] < 2
                 if due and outcome == "job_quota" and row.get("provider") == "sourcehut":
@@ -157,7 +172,7 @@ def main():
         for choices in cohorts.values():
             ordered = sorted(choices, key=lambda row: sha256(row["uuid"].encode()).hexdigest())
             queues.append(iter(row for row in ordered if available(row)))
-        limit = 1 if args.large_sample else args.per_band * len(queues)
+        limit = len(args.uuid) if args.uuid else (1 if args.large_sample else args.per_band * len(queues))
         while queues and len(picks) < limit:
             for queue in queues[:]:
                 row = next(queue, None)
@@ -213,7 +228,7 @@ def main():
                 return partial.exists() and allocated_bytes(partial) > row["budget_kib"] * 1024
             status = run_guarded(git + ["clone", "--bare", "--quiet", row.get("clone_url", row["url"]), str(partial)],
                                  root, 90, log=stream, env=git_env, reserve_bytes=reserve,
-                                 quota_check=over_budget if provider or args.large_sample else None)
+                                 quota_check=over_budget if provider or args.large_sample or args.uuid else None)
             if status == "verified":
                 status = run_guarded(git + ["-C", str(partial), "fsck", "--no-dangling"], root, 90,
                                      log=stream, env=git_env, reserve_bytes=reserve)
@@ -225,7 +240,7 @@ def main():
                 check = subprocess.run(git + ["-C", str(partial), "cat-file", "-e", commit + "^{commit}"],
                                        stderr=stream, env=git_env, timeout=10)
                 status = "verified" if check.returncode == 0 else "missing_catalog_commit"
-                if status == "verified" and (provider or args.large_sample):
+                if status == "verified" and (provider or args.large_sample or args.uuid):
                     try:
                         prefix = row["subdir"] + "/" if row["subdir"] else ""
                         outcome, proof = inspect(row, partial, commit, prefix)
@@ -236,7 +251,7 @@ def main():
                         status = "pinned_project_proof_mismatch"
                     if status == "verified":
                         row = {**row, "queued_commit": row["commit"], "commit": commit}
-                        if args.large_sample:
+                        if args.large_sample or args.uuid:
                             row["scope_proof"] = proof
             allocated = int(subprocess.check_output(["du", "-sk", str(partial)]).split()[0]) * 1024 if partial.exists() else 0
             if status == "verified":

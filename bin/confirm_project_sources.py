@@ -17,8 +17,31 @@ from urllib.request import Request, urlopen
 
 from compose_catalog import project_revision
 from registry_census import public_url
+from reviewed_intake import CODEBERG, EMSE
 
 HASH = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+LINE_TRIVIA = rb"(?:[ \t]*(?:\#(?!\=)[^\r\n]*)?\r?\n)*"
+STATIC_INCLUDE = re.compile(
+    LINE_TRIVIA + rb'[ \t]*Base\.include\(@__MODULE__,[ \t]*"([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.jl)"\)[ \t]*'
+    + rb"(?:\r?\n" + LINE_TRIVIA + rb")?"
+)
+
+
+def static_module_target(body, module_path, name, blob):
+    """Verify one literal source-relative shim without evaluating Julia."""
+    shim = STATIC_INCLUDE.fullmatch(body)
+    if not shim:
+        return None
+    target = posixpath.join(posixpath.dirname(module_path), shim[1].decode())
+    try:
+        oid, source = blob(target)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    # Accept a leading module docstring, with no interpolation or escaped delimiters.
+    prefix = LINE_TRIVIA + rb'(?:[ \t]*"""(?:(?!""")[^$\\])*"""[ \t]*\r?\n' + LINE_TRIVIA + rb")?"
+    if not re.match(prefix + rb"[ \t]*(?:baremodule|module)[ \t]+" + re.escape(name.encode()) + rb"(?=[ \t]*(?:\r?\n|\#|$))", source):
+        return None
+    return {"path": target, "blob": oid, "sha256": sha256(source).hexdigest()}
 
 
 def inspect(row, mirror, revision, prefix):
@@ -59,17 +82,25 @@ def confirm(row, revision, prefix, path, project_blob, body, blob, method):
         return "missing_module", None
     if row.get("module_oid") and row["module_oid"] != module_blob:
         return "module_blob_mismatch", None
-    if not re.search(rb"^\s*(?:baremodule|module)\s+" + row["name"].encode() + rb"\b", module, re.M):
-        return "module_declaration_mismatch", None
+    module_evidence = {"blob": module_blob, "path": module_path}
+    if not re.search(rb"^\s*(?:baremodule|module)\s+" + re.escape(row["name"].encode()) + rb"\b", module, re.M):
+        target = static_module_target(module, module_path, row["name"], blob)
+        if not target:
+            return "module_declaration_mismatch", None
+        module_evidence["static_include"] = target
     repository = row["repository"]
-    browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else "/blob/"
+    browse = "/blob/"
+    if repository.startswith("https://gitlab.com/") or EMSE.fullmatch(repository):
+        browse = "/-/blob/"
+    elif CODEBERG.fullmatch(repository.removesuffix(".git")):
+        browse = "/src/commit/"
     return "confirmed", {
         **{key: fields[key] for key in ("version", "deps", "weakdeps", "extensions", "compat") if key in fields},
         "uuid": row["uuid"], "name": row["name"], "repository": repository, "subdir": row.get("subdir"),
         "revision": revision, "scope": "verified_repository_commit", "verification": method,
         "path": path, "project_blob": project_blob, "sha256": sha256(body).hexdigest(),
         "source": repository.removesuffix(".git") + browse + revision + "/" + quote(path),
-        "module": {"blob": module_blob, "path": module_path},
+        "module": module_evidence,
         "observed_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -117,16 +148,23 @@ def repository_path(base, declared):
     return "/".join(parts)
 
 
-def inspect_local_sources(mirror, revision, repository, project_path, limit=80):
+def inspect_local_sources(mirror, revision, repository, project_path, limit=80, *, exclude_support=False):
     """Prove same-commit path targets and leave reusable-package review to intake."""
     if (repository_path("", project_path) != project_path
             or posixpath.basename(project_path) not in {"Project.toml", "JuliaProject.toml"}):
         raise ValueError("Expected a package-local project path")
     blob = pinned_blob_reader(mirror, revision, repository, limit)
+    return local_source_projects(blob, revision, repository, project_path, limit, "verified_bare_mirror", exclude_support=exclude_support)
+
+
+def local_source_projects(blob, revision, repository, project_path, limit, method, *, exclude_support=False):
     project_oid, body = blob(project_path)
     project = tomllib.loads(body.decode("utf-8-sig"))
-    dependencies = {**project.get("weakdeps", {}), **project.get("deps", {})}
+    dependencies = {key: value for group in ("weakdeps", "deps")
+                    if isinstance(project.get(group), dict) for key, value in project[group].items()}
     sources = project.get("sources", {})
+    if not isinstance(sources, dict):
+        return {"counts": Counter(), "proofs": []}
     outcomes = Counter()
     proofs = []
     declarations = [(name, source["path"]) for name, source in sources.items()
@@ -136,6 +174,9 @@ def inspect_local_sources(mirror, revision, repository, project_path, limit=80):
         target = repository_path(posixpath.dirname(project_path), declared)
         if target is None:
             outcomes["unsafe_path"] += 1
+            continue
+        if exclude_support and any(part.casefold() in WORKSPACE_SUPPORT for part in target.split("/")):
+            outcomes["excluded_support_project"] += 1
             continue
         uuid = dependencies.get(name)
         try:
@@ -164,7 +205,7 @@ def inspect_local_sources(mirror, revision, repository, project_path, limit=80):
             continue
         row = dict(uuid=uuid, name=name, repository=repository, subdir=target or None)
         try:
-            status, evidence = confirm(row, revision, prefix, path, oid, contents, blob, "verified_bare_mirror")
+            status, evidence = confirm(row, revision, prefix, path, oid, contents, blob, method)
         except (UnicodeError, ValueError):
             outcomes["invalid_target"] += 1
             continue
@@ -179,6 +220,10 @@ def inspect_local_sources(mirror, revision, repository, project_path, limit=80):
 def inspect_workspace(mirror, revision, repository, limit=80):
     """Follow explicit workspace members in one Git tree, with a fixed global visit limit."""
     blob = pinned_blob_reader(mirror, revision, repository, limit)
+    return workspace_projects(blob, revision, repository, limit, "verified_bare_mirror")
+
+
+def workspace_projects(blob, revision, repository, limit, method):
     queue = deque([("", None)])
     visited = {""}
     proofs = []
@@ -193,8 +238,14 @@ def inspect_workspace(mirror, revision, repository, limit=80):
                 break
             except FileNotFoundError:
                 continue
+            except ValueError:
+                body = b""
+                break
         else:
             outcomes["missing_project"] += 1
+            continue
+        if not body:
+            outcomes["invalid_project"] += 1
             continue
 
         try:
@@ -235,7 +286,11 @@ def inspect_workspace(mirror, revision, repository, limit=80):
             outcomes["workspace_environment"] += 1
             continue
         row = dict(name=name, uuid=uuid, repository=repository, subdir=subdir)
-        status, evidence = confirm(row, revision, prefix, path, oid, body, blob, "verified_bare_mirror")
+        try:
+            status, evidence = confirm(row, revision, prefix, path, oid, body, blob, method)
+        except (UnicodeError, ValueError):
+            outcomes["invalid_target"] += 1
+            continue
         outcomes[status] += 1
         if evidence:
             evidence.update(scope="verified_workspace_commit", workspace_parent=parent)

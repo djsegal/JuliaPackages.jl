@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import gzip
 import fcntl
 import io
@@ -18,31 +20,143 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from binary_artifacts import WRAPPERS, registry_label, source_evidence
 from confirm_github import verify_modules
-from confirm_project_sources import inspect_local_sources, inspect_workspace
-from compose_catalog import (GENERAL, add_description, add_documentation, add_example, add_legacy_binary, add_pkgeval, add_recovered_registry_source, add_release_purpose,
-                             apply_stdlib, downstream_references, project_location, resolve_discovery, stdlib_authorities)
-from catalog_snapshots import registry_transitions, retain
+from confirm_project_sources import inspect_local_sources, inspect_workspace, static_module_target
+from compose_catalog import (GENERAL, add_community_links, add_description, add_documentation, add_download_observation, add_example, add_legacy_binary, add_pkgeval, add_recovered_registry_source, add_release_purpose,
+                             apply_readme_source_review, apply_stdlib, downstream_references, project_location, resolve_discovery,
+                             retain_discovered_publishers, stdlib_authorities)
+from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
 from census_capsule import normalized_version, reusable_runtime, runtime_identity
+from census_offline_pilot import stage_archive
+import census_full
 from build_census import build_targets, matching_outcome, receipt_history, receipt_scope, registry_snapshot, terminal_outcome
 from discover import BoundaryRefresh, github_packages, project_page_observation, repository_page_counts, retry_project_leaves
 from discover_links import forge_url
+from discover_registries import update_registry_leads
 from export_labels import declared_labels
 from github_catalog import fetch as github_graphql, github_repo
-from label_queue import changed_review
-from passage_pilot import ARCHIVE_EXTRACTOR_VERSION, prose_units, refresh_passages, text_units
-from check_manual_links import ScopedRedirect, candidates, in_scope, manual_scope
+from label_queue import changed_review, review_eligible
+from passage_pilot import ARCHIVE_EXTRACTOR_VERSION, extract_archive, prose_units, refresh_passages, text_units
+from check_manual_links import LEDGER, ScopedRedirect, candidates, in_scope, manual_scope, observed_manuals
 from registry_census import apply_registry_authority, public_url
-from recover_release_trees import archive_tree, cache_oversize_app_declarations, cache_readme, cache_release_fields, failures, fetch
+from recover_release_trees import (REVIEWED_LOCAL_CUSTODY, archive_tree, cache_oversize_app_declarations, cache_readme,
+                                   cache_release_fields, failures, fetch, receipt_archive, staged_candidates)
 from advisory_feed import bounds, refresh as refresh_advisories
 from runtime_projection import project
 from reviewed_intake import match_license_files
 import census_general
 import confirm_forges
+import pkgeval_feed
 import refresh_catalog
 import refresh_general
 
 
 class PipelineTest(unittest.TestCase):
+    def test_discourse_topic_aliases_preserve_other_evidence(self):
+        repository = "https://github.com/example/Package.jl"
+        record = {"uuid": "package", "repository": repository}
+        bare = {"repository": repository, "kind": "topic", "url": "https://discourse.julialang.org/t/123"}
+        slug = {**bare, "url": "https://discourse.julialang.org/t/package-announcement/123"}
+        anchored = {**slug, "url": slug["url"] + "#example"}
+        other_topic = {**bare, "url": "https://discourse.julialang.org/t/124"}
+        external = {**bare, "kind": "CRAN", "url": "https://cran.r-project.org/package=Example"}
+        paths = [{**external, "evidence": {"path": path}} for path in ("1_0/Project.toml", "1_10/Project.toml")]
+        add_community_links(record, {"package": [bare, slug, anchored, other_topic, *paths]})
+        self.assertEqual(record["community_links"], [slug, anchored, other_topic, *paths])
+
+    def test_request_refresh_backfills_daily_series_on_not_modified(self):
+        uuid = "11111111-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            raw = root / "raw/pkgserver"
+            raw.mkdir(parents=True)
+            csv = "package_uuid,date,client_type,status,request_count\n"
+            csv += "".join(f"{uuid},{day},{client},{status},{count}\n" for day, client, status, count in [
+                ("2026-12-08", "user", 200, 0), ("2026-12-09", "ci", 200, 200),
+                ("2026-12-09", "user", 404, 100), ("2026-12-10", "user", 200, 3),
+                ("2026-12-10", "user", 302, 2)])
+            compressed = gzip.compress(csv.encode())
+            checksum = sha256(compressed).hexdigest()
+            (raw / f"sha256-{checksum}.csv.gz").write_bytes(compressed)
+            output = root / "downloads.json"
+            output.write_text(json.dumps({"sha256": checksum}))
+            with patch.object(refresh_catalog, "urlopen", side_effect=HTTPError("", 304, "", {}, None)):
+                refresh_catalog.refresh_downloads(root)
+            observation = json.loads(output.read_text())
+            self.assertEqual(observation["counts"], {uuid: 5})
+            self.assertEqual(observation["http_statuses"], [200, 302])
+            self.assertEqual(observation["start"], "2026-11-11")
+            self.assertEqual(observation["end"], "2026-12-10")
+            self.assertEqual(observation["daily_counts"], {uuid: [None] * 27 + [0, None, 5]})
+            self.assertNotIn("trend", observation)
+            verified = {"uuid": uuid}
+            add_download_observation(verified, {"start": observation["start"], "end": observation["end"]},
+                                     observation["counts"], observation["daily_counts"])
+            self.assertEqual(verified["downloads"]["daily_counts"], [None] * 27 + [0, None, 5])
+            self.assertEqual(verified["downloads"]["successful_user_requests"], 5)
+            self.assertNotIn("trend", verified["downloads"])
+
+    def test_registration_keeps_exact_publisher_evidence_and_separate_origins(self):
+        published = {
+            "uuid": "11111111-2222-4333-8444-555555555555", "name": "Example", "subdir": "Example",
+            "repository": "https://github.com/original/Acme", "module_oid": "b" * 40,
+            "project": {"version": "0.2.0"}, "forge": {
+                "defaultBranchRef": {"target": {"oid": "a" * 40}}, "readme": {"text": "Example", "oid": "c" * 40}},
+        }
+        old = {**published, "repository": "https://github.com/archive/Other", "subdir": "Old"}
+        release = {"tree": "d" * 40, "project": {"version": "0.1.0"}}
+        registered = {key: published[key] for key in ("uuid", "name", "subdir", "repository")}
+        registered.update(registrations=[{"versions": {"0.1.0": {"git-tree-sha1": release["tree"]}}}], release_fields=[release])
+        retain_discovered_publishers(registered, [("github", published), ("github", old)], {}, [], {})
+        self.assertEqual(registered["project"]["version"], "0.2.0")
+        self.assertEqual(registered["release_fields"], [release])
+        self.assertIn("/Example/README.md", registered["readme"]["source"])
+        origins = {row["scope"]: row for row in registered["publisher_observations"]}
+        self.assertEqual(origins["discovery_origin"]["repository"], old["repository"])
+        self.assertIn("/Old/README.md", origins["discovery_origin"]["readme"]["source"])
+        self.assertEqual(origins["current_publisher"]["module_oid"], published["module_oid"])
+
+    def test_readme_review_requires_publisher_and_selected_release_proof(self):
+        tree = "a" * 40
+        publisher = {"source": "https://github.com/example/new/blob/commit/README.md",
+                     "commit": "commit", "blob": "foreign"}
+        older = {"uuid": "old-uuid", "name": "Older", "repository": "https://github.com/example/old.git",
+                 "subdir": None, "latest_version": "1.0", "readme": {
+                     "source": publisher["source"], "revision": publisher["commit"], "oid": publisher["blob"]},
+                 "forge": {"description": "Foreign prose"}, "registrations": [{
+                     "registry": {"uuid": GENERAL}, "versions": {"1.0": {"git-tree-sha1": tree}}}]}
+        replacement = {"uuid": older["uuid"], "registry": GENERAL, "version": "1.0", "tree": tree}
+        review = {"name": older["name"], "catalog_scope": {"repository": older["repository"], "subdir": None},
+                  "publisher_readme": publisher, "publisher_project": {"uuid": "other-uuid"},
+                  "release_readme": replacement, "release_readme_sha256": "checked", "release_identity": {}}
+        cache = {f"old-uuid-{GENERAL}-{tree}.json": "checked"}
+        result = deepcopy(older)
+        self.assertTrue(apply_readme_source_review(result, review, cache))
+        self.assertEqual(replacement, result["readme"])
+        self.assertEqual({}, result["forge"])
+        self.assertEqual(older["registrations"], result["registrations"])
+        for changed in ({**older, "subdir": "sub"}, {**older, "uuid": "other-uuid"},
+                        {**older, "readme": {**older["readme"], "oid": "changed"}}):
+            self.assertFalse(apply_readme_source_review(changed, review, cache))
+        for changed, bodies in (({**older, "latest_version": "2.0"}, cache), (deepcopy(older), {})):
+            self.assertTrue(apply_readme_source_review(changed, review, bodies))
+            self.assertNotIn("readme", changed)
+
+    def test_alternate_registry_rotation_carries_over_to_new_generation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pins = ("a" * 64, "b" * 64, "b" * 64)
+            candidates = {"counts": {"direct_dependencies_in_scope": 2},
+                          "representative_candidates": [{"registry": "a"}, {"registry": "b"}]}
+            with patch.object(census_general, "generation", side_effect=pins), \
+                    patch.object(census_general, "build_alternate_preflight", return_value=candidates), \
+                    patch.object(census_general, "julia_count", return_value=0), \
+                    patch.object(census_general, "alternate_run", return_value={"selected": 1}) as run:
+                for _ in pins:
+                    census_general.alternate_round_robin(root, root / "census", 1, False)
+            self.assertEqual(["a", "b", "a"], [call.args[3] for call in run.call_args_list])
+            cursor = root / "census/alternate/round-robin.json"
+            self.assertEqual({"registry_uuid": "a", "pin": pins[-1]}, json.loads(cursor.read_text()))
+
     def test_github_graphql_retries_empty_cli_result(self):
         empty = subprocess.CompletedProcess([], 1, "", "unexpected end of JSON input")
         response = subprocess.CompletedProcess([], 0, '{"data":{"r0":{"isPrivate":false}}}', "")
@@ -54,6 +168,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(normalized_version("1.19"), normalized_version("1.19.0"))
         self.assertNotEqual(normalized_version("1.19"), normalized_version("1.19.1"))
         self.assertNotEqual(normalized_version("1.19"), normalized_version("1.19.0-rc1"))
+        self.assertEqual(normalized_version("v0.3.3"), normalized_version("0.3.3"))
+        self.assertNotEqual(normalized_version("v0.3.3"), normalized_version("0.3.3+1"))
 
     def test_license_match_requires_exact_file_and_preserves_parallel_claims(self):
         release = {"registry": GENERAL, "version": "1.2.3", "tree": "a" * 40}
@@ -146,6 +262,68 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(second_scope["releases"]["1.0.0"]["advisory_ids"], [])
             self.assertIn(f"/blob/{new}/", second_scope["withdrawn"]["JLSEC-2026-1"]["source"])
 
+    def test_full_census_resumes_after_complete_receipts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            packet = root / census_full.READY
+            packet.parent.mkdir(parents=True)
+            rows = [
+                dict(uuid=uuid, registry="registry", version="1", tree="tree",
+                     range_frontier=frontier, direct_and_weak_dependency_count=deps)
+                for uuid, frontier, deps in (("completed", True, 1), ("interrupted", True, 2),
+                                             ("ordinary", False, 0), ("range_only", True, 0))
+            ]
+            raw = json.dumps({"ready": rows}).encode()
+            packet.write_bytes(raw)
+            attempts = root / census_full.FULL_LEDGER / "attempts"
+            (attempts / "finished").mkdir(parents=True)
+            (attempts / "interrupted").mkdir()
+            (attempts / "interrupted/receipt.partial").write_text("interrupted")
+            request = {**rows[0], "registry_uuid": rows[0]["registry"]}
+            (attempts / "finished/receipt.json").write_text(json.dumps({"results": [{"request": request}]}))
+            with patch.object(census_full, "READY_SHA256", sha256(raw).hexdigest()):
+                self.assertEqual(["interrupted", "ordinary"], [r["uuid"] for r in census_full.next_rows(root, 2)])
+                self.assertEqual(["interrupted"], [r["uuid"] for r in census_full.next_rows(root, 8, True, True)])
+            with self.assertRaisesRegex(ValueError, "reviewed pin"):
+                census_full.next_rows(root, 1)
+
+    def test_scheduled_full_tail_consumes_current_queue_with_time_left(self):
+        root = Path("${JULIAPACKAGES_DATA}")
+        for elapsed, returncode, expected in (
+            (255, 0, [["--next", "4"], ["--current", "--next", "4", "--scheduled-tail"], ["--next", "4"]]),
+            (300, 0, [["--next", "4"]]),
+            (255, 75, [["--next", "4"]]),
+        ):
+            with self.subTest(elapsed=elapsed, returncode=returncode), \
+                    patch.object(census_general, "monotonic", return_value=elapsed), \
+                    patch.object(census_general, "generation", return_value="active"), \
+                    patch.object(census_full, "current_admission", return_value={"registry_generation": "active"}), \
+                    patch.object(census_full, "current_ready", return_value=[{"uuid": "untouched"}]), \
+                    patch.object(census_general.subprocess, "run", return_value=subprocess.CompletedProcess([], returncode)) as run, \
+                    redirect_stdout(io.StringIO()):
+                census_general.scheduled_full_tail(root, 0)
+                self.assertEqual(expected, [call.args[0][2:] for call in run.call_args_list])
+
+    def test_archived_origins_preserve_the_original_host_and_remain_leads(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            snapshot = "b" * 40
+            same_origin = [
+                {"url": url, "snapshot_id": snapshot, "has_visits": True, "last_visit_date": "2026-01-01"}
+                for url in ("https://codeberg.org/Owner/Package.jl", "https://codeberg.org/Owner/Package.jl.git",
+                            "https://example.org/codeberg.org/Owner/Package.jl",
+                            "https://codeberg.org/Owner/Package.jl/src/branch/main")
+            ]
+            with patch.object(confirm_forges, "request_json", side_effect=[([], {}), (same_origin, {})]) as fetch:
+                confirm_forges.archive_origins(root)
+                confirm_forges.archive_origins(root)
+            self.assertEqual(fetch.call_count, 2)
+            receipt = json.loads((root / "swh-origins-codeberg.json").read_text())
+            self.assertEqual(receipt["counts"], {"raw_rows": 4, "distinct_origins": 1,
+                                                "different_host_or_unverified_origin": 2})
+            candidates = confirm_forges.candidate_rows("codeberg", root)
+            self.assertEqual(list(candidates), ["https://codeberg.org/Owner/Package.jl"])
+            self.assertIn("archive_origin_lead", next(iter(candidates.values())))
     def test_runtime_projection_tracks_final_manifest_and_generation(self):
         pin, fingerprint, final, resolver = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
         receipt = {"julia": "1.13.5", "julia_revision": "a" * 40, "platform": "arm64 macOS laptop",
@@ -197,6 +375,20 @@ class PipelineTest(unittest.TestCase):
                 confirm_forges.next_cursor(link(42).replace("gitlab.com", "elsewhere.example"), 42)
             with self.assertRaises(ValueError):
                 confirm_forges.next_cursor(link(42), 41)
+
+    def test_gitlab_language_timeout_preserves_cursor_and_backs_off(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            path = cache / "gitlab.language-state"
+            original = json.dumps({"after": 42, "scan_started_at": 1})
+            path.write_text(original)
+            with patch.object(confirm_forges, "request_json", side_effect=TimeoutError) as get:
+                status = confirm_forges.gitlab_language(cache)
+                self.assertEqual((42, "transport_retry"), (status["after"], status["status"]))
+                deferred = confirm_forges.gitlab_language(cache)
+                self.assertEqual((42, "backoff"), (deferred["after"], deferred["status"]))
+                get.assert_called_once()
+            self.assertEqual(original, path.read_text())
 
     def test_forge_verification_progress_is_independent_and_persists_429(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -274,6 +466,44 @@ class PipelineTest(unittest.TestCase):
             ScopedRedirect("owner.github.io", "example.jl").redirect_request(
                 None, None, 302, "", {}, "https://other.example/example.jl/")
 
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ledger = root / LEDGER
+            ledger.parent.mkdir()
+            check = dict(row, status="identity_observed", http_status=200, resolved_url=url,
+                         response_sha256="d" * 64, response_bytes=100, title="Example",
+                         observed_at="2026-12-11T00:00:00+00:00", catalog_snapshot="e" * 64)
+            observations = [check, dict(check, status="http_503", http_status=503),
+                            dict(check, resolved_url=url + "tutorial/"),
+                            dict(check, resolved_url="https://else.github.io/example.jl/stable/")]
+            ledger.write_text("".join(json.dumps(item) + "\n" for item in observations) + '{"partial":')
+            published, = observed_manuals(root).values()
+            self.assertEqual(published["url"], url)
+            self.assertEqual(published["response_sha256"], check["response_sha256"])
+            self.assertIsNone(published["deployed_release"])
+            add_documentation(package, [row], published)
+            self.assertEqual(package["documentation_evidence"], [row])
+            add_documentation(package, [], published)
+            self.assertEqual(package["documentation_evidence"], [published])
+
+    def test_source_only_module_descriptions_require_native_immutable_coordinates(self):
+        commit, project, blob = "a" * 40, "b" * 40, "c" * 40
+        for repository, browse in (("https://codeberg.org/owner/Example.jl", "/src/commit/"),
+                                   ("https://gitlab.com/group/owner/Example.jl", "/-/blob/")):
+            record = dict(uuid="exact", name="Example", repository=repository, subdir=None,
+                          registrations=[], module_oid=blob, project_blob=project, project={"version": "0.1.0"},
+                          forge={"defaultBranchRef": {"target": {"oid": commit}}})
+            review = dict(uuid="exact", name="Example", repository=repository, subdir=None, commit=commit,
+                          version="0.1.0", project_blob=project, blob=blob, sha256="d" * 64,
+                          method="reviewed_package_module_description", path="src/Example.jl",
+                          source=f"{repository}{browse}{commit}/src/Example.jl")
+            for wrong in (dict(uuid="other"), dict(project_blob=blob), dict(blob=project), dict(version="0.2.0"),
+                          dict(source=f"{repository}/blob/{commit}/src/Example.jl")):
+                add_description(record, {"exact": [{**review, **wrong}]})
+                self.assertNotIn("description_evidence", record)
+            add_description(record, {"exact": [review]})
+            self.assertEqual(record["description_evidence"], review)
+
     def test_long_fences_and_named_docstrings_keep_exact_coordinates(self):
         source = ["````jldoctest example", "```", "resample(r; crs=projection)", "````"]
         examples = [row for row in text_units("guide.md", "\n".join(source)) if row[0] == "example"]
@@ -288,6 +518,71 @@ class PipelineTest(unittest.TestCase):
             if span:
                 body = body[span[0]["start_byte"]:span[0]["end_byte"]]
             self.assertEqual(body, excerpt.encode())
+
+    def test_annotated_methods_skip_comments_and_strings(self):
+        source = [
+            '#= comment with a nested #= block',
+            '@inline function commented(x)',
+            '=#',
+            '@generated function still_commented(x)',
+            '=#',
+            'const fake = """',
+            '@inline function in_string(x)',
+            '"""',
+            '"""',
+            'The real function computes a derivative at a single point.',
+            '@generated function doc_example(x)',
+            '"""',
+            '@inline Base.@generated function real_method(x)',
+            '    # @inline commented(x) = x',
+            'end',
+            'Base.@noinline short_method(x) = x',
+            '@unrelated @inline function unknown(x)',
+            'Other.@inline function other(x)',
+            '@inline something(x) == x',
+        ]
+        units = list(text_units("src/Example.jl", "\n".join(source)))
+        self.assertEqual([unit for unit in units if unit[0] == "declaration"], [
+            ("declaration", 13, 13, source[12], "real_method"),
+            ("declaration", 16, 16, source[15], "short_method"),
+        ])
+        self.assertIn(("paragraph", 10, 11, "\n".join(source[9:11]), "real_method"), units)
+
+    def test_multiline_export_keeps_source_lines(self):
+        source = """module RollingFunctions
+export rolling,
+       rollmean, rollmedian, # mean, median
+       rollstd
+rollstats
+export
+    running
+export stop,
+#= comment
+ignore
+=#
+end"""
+        exports = [unit for unit in text_units("src/RollingFunctions.jl", source, entrypoint=True)
+                   if unit[0] == "export"]
+        self.assertEqual(exports, [
+            ("export", 2, 2, "export rolling,", None),
+            ("export", 3, 3, "rollmean, rollmedian,", None),
+            ("export", 4, 4, "rollstd", None),
+            ("export", 7, 7, "running", None),
+            ("export", 8, 8, "export stop,", None),
+        ])
+        self.assertFalse(any(unit[0] == "export" for unit in text_units("other.jl", source)))
+
+    def test_first_purpose_queue_keeps_unreviewed_packages(self):
+        packaging = {"category": "Developer tools", "subcategory": "Binary artifacts", "method": "registry_structure"}
+        inferred = {"category": "Data and I/O", "subcategory": "Streams", "method": "declared_purpose_rule"}
+        confirmed = {**inferred, "method": "reviewed_release_purpose"}
+        unreviewable = {"review": {"state": "insufficient_evidence"}}
+        self.assertTrue(review_eligible(unreviewable))
+        self.assertTrue(review_eligible(unreviewable, changed=True))
+        self.assertTrue(review_eligible({"labels": [packaging, inferred]}))
+        self.assertTrue(review_eligible({"labels": [packaging]}, packaging_only=True))
+        self.assertFalse(review_eligible({"labels": [packaging], **unreviewable}, packaging_only=True))
+        self.assertFalse(review_eligible({"labels": [confirmed]}))
 
     def test_release_uses_preferred_manifest_and_preserves_prior_topic(self):
         uuid = "7876af07-990d-54b4-ab0e-23690620f79a"
@@ -311,6 +606,20 @@ class PipelineTest(unittest.TestCase):
             fields = json.loads(next((root / "raw/release-fields").glob("*.json")).read_text())
             self.assertEqual("JuliaProject.toml", fields["project"]["path"])
             self.assertEqual([{"executable": "preferred"}], fields["pkg_apps"]["executables"])
+            self.assertEqual(("matched_project", uuid, receipt["archive_sha256"]),
+                             tuple(fields["project_identity"][key] for key in ("status", "declared_uuid", "archive_sha256")))
+            other_uuid = "0ea9e519-4b71-545c-a82d-87a78e0d033b"
+            body = f'name = "Example"\nuuid = "{other_uuid}"\n'.encode()
+            with tarfile.open(archive, "w:gz") as source:
+                member = tarfile.TarInfo("Project.toml")
+                member.size = len(body)
+                source.addfile(member, io.BytesIO(body))
+            receipt["archive_sha256"] = sha256(archive.read_bytes()).hexdigest()
+            cache_release_fields(root, receipt)
+            fields = json.loads(next((root / "raw/release-fields").glob("*.json")).read_text())
+            self.assertEqual("different_declared_uuid", fields["project_identity"]["status"])
+            self.assertEqual(other_uuid, fields["project_identity"]["declared_uuid"])
+            self.assertNotIn("project", fields)
         prior_label = {"category": "Developer tools", "subcategory": "Documentation", "source": "existing"}
         new_label = {"category": "Developer tools", "subcategory": "Command-line tools"}
         record = {"latest_version": version, "labels": [prior_label], "review": {"state": "reviewed"},
@@ -320,6 +629,18 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(["Documentation", "Command-line tools"], [label["subcategory"] for label in record["labels"]])
         self.assertEqual(prior_label, record["labels"][0])
         self.assertEqual(tree, record["labels"][1]["revision"])
+
+        older = dict(decision, name="Example", path="README.md", blob="b" * 40)
+        rolled = {**record, "name":"Example", "latest_version":"9.0.0", "labels":[prior_label],
+                  "readme":{"oid":older["blob"]},
+                  "registrations":[{"registry":{"uuid":GENERAL},
+                                    "versions":{version:{"git-tree-sha1":tree},"9.0.0":{"git-tree-sha1":"c" * 40}}}]}
+        changed = {**rolled, "readme":{"oid":"e" * 40}}
+        add_release_purpose(rolled, [older])
+        self.assertEqual(older, rolled["labels"][1]["evidence"])
+        self.assertNotIn("description_evidence", rolled)
+        add_release_purpose(changed, [older])
+        self.assertEqual([prior_label], changed["labels"])
 
     def test_exact_mirror_project_can_supply_app_evidence_without_an_archive(self):
         repository = "https://github.com/owner/Example.jl"
@@ -357,6 +678,28 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual([purpose, "Binary artifacts"], [record["labels"][0], record["labels"][1]["subcategory"]])
         self.assertEqual(proof, record["labels"][1]["evidence"])
         self.assertEqual({"state": "reviewed"}, record["review"])
+
+    def test_stale_confirmation_queue_keeps_positives_and_recent_negatives(self):
+        import os
+        from confirm_github import cache_path, confirmation_queue, save_result
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            now = 15 * 86400
+            locations = {(name, "") for name in ("test/verified", "test/fresh", "test/stale", "test/changed", "test/new")}
+            for name, age, status in (("verified", 10, "verified"), ("fresh", 0, "missing_project"),
+                                      ("stale", 8, "invalid_project"), ("changed", 2, "missing_project")):
+                path = cache_path(cache, f"test/{name}", "")
+                save_result(path, {"status": status})
+                os.utime(path, (now - age * 86400,) * 2)
+            fresh, retry = confirmation_queue(locations, cache, {"test/changed": "1970-01-15T00:00:00Z"}, now)
+            self.assertEqual([row[0] for row in fresh], ["test/new"])
+            self.assertEqual([row[0] for row in retry], ["test/changed", "test/stale"])
+            _, _, path, old = retry[0]
+            save_result(path, {"status": "verified"}, old)
+            history, = (cache / "history").glob("*.json")
+            self.assertEqual(json.loads(history.read_text()), old)
+            self.assertEqual(json.loads(path.read_text()), {"status": "verified"})
 
     def test_workspaces_confirm_nested_packages_and_exclude_support_projects(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -462,6 +805,31 @@ type = "executable"
         label = registry_label({"name": "Demo_jll", "registrations": [registration]})
         self.assertEqual({"LazyJLLWrappers": ["0"]}, label["evidence"]["dependency_ranges"])
 
+    def test_jll_manifest_size_skip_preserves_the_measured_size_for_matched_projects(self):
+        uuid = "7876af07-990d-54b4-ab0e-23690620f79a"
+        project = (f'name = "Demo_jll"\nuuid = "{uuid}"\n[deps]\n'
+                   f'LazyJLLWrappers = "{WRAPPERS["LazyJLLWrappers"]}"\n').encode()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release-trees").mkdir()
+            (root / "raw").mkdir()
+            tree = "a" * 40
+            archive = root / "release-trees" / f"{tree}.tar.gz"
+            with tarfile.open(archive, "w:gz") as source:
+                for path, body in (("Project.toml", project), ("JLL.toml", b"# oversize")):
+                    member = tarfile.TarInfo(path)
+                    member.size = len(body)
+                    source.addfile(member, io.BytesIO(body))
+            receipt = dict(uuid=uuid, name="Demo_jll", registry=GENERAL, version="1.0", tree=tree,
+                           source="https://storage.julialang.net/package/demo", status="verified_exact_tree",
+                           archive_sha256=sha256(archive.read_bytes()).hexdigest())
+            with patch("recover_release_trees.JLL_MANIFEST_LIMIT", 4):
+                cache_release_fields(root, receipt)
+            fields = json.loads(next((root / "raw/release-fields").glob("*.json")).read_text())
+        self.assertNotIn("binary_artifacts", fields)
+        self.assertEqual({"status": "jll_manifest_size_limit", "path": "JLL.toml", "bytes": 10, "limit": 4},
+                         fields["binary_artifact_observation"])
+
     def test_fixture_registry_is_retained_and_never_used_as_production_identity(self):
         fixture = {"registry": {"uuid": "fixture"}, "name": "DemoFixture", "repository": None, "subdir": None}
         genuine = {"registry": {"uuid": GENERAL}, "name": "Demo", "repository": "https://github.com/julia/demo", "subdir": "lib/Demo"}
@@ -544,6 +912,7 @@ type = "executable"
             new[field][0][key] = "changed"
             self.assertIsNone(reusable_runtime(runtime_identity(new, environment), candidate))
         self.assertIsNone(reusable_runtime(runtime_identity(row, {**environment, "julia_revision": "wrong"}), candidate))
+        self.assertIsNone(reusable_runtime(runtime_identity(row, {**environment, "precompile_mode": "pkg_strict_single_worker"}), candidate))
         new = deepcopy(row)
         new["requested_phases"] = ["install", "load"]
         self.assertIsNone(reusable_runtime(runtime_identity(new, environment), candidate))
@@ -613,6 +982,10 @@ type = "executable"
         reviewed = dict(fixture, status="new_uuid_scope_review", project_blob="a" * 40)
         exact = {("shared", project_location(project), "Example"): reviewed}
         self.assertEqual(root, resolve_discovery([("root", root), ("test", project)], exact)[0])
+        metadata_only = ("metadata", dict(project, module_oid=None))
+        self.assertEqual(root, resolve_discovery([metadata_only, ("root", root), ("test", project)], exact)[0])
+        self.assertEqual(metadata_only[1], resolve_discovery([metadata_only], exact)[0])
+        self.assertEqual(alternate, resolve_discovery([metadata_only, ("alt", alternate), ("test", project)], exact)[0])
         for changed in (dict(project, module_oid="changed"), dict(project, project_blob="b" * 40),
                         dict(project, forge={"defaultBranchRef": {"target": {"oid": "changed"}}})):
             self.assertEqual(2, resolve_discovery([("root", root), ("test", changed)], exact)[1])
@@ -707,6 +1080,40 @@ type = "executable"
             self.assertEqual("cached", cache_readme(root, receipt))
             self.assertEqual("unchanged", cache_readme(root, receipt))
 
+    def test_pkgeval_refresh_preserves_valid_run_and_reuses_etag(self):
+        now = datetime(2026, 12, 11, 12, tzinfo=timezone.utc)
+        day = "2026-12-10"
+        report = {"run": f"daily-{day}", "date": day, "build": {"repo": "JuliaLang/julia", "sha": "a" * 40},
+                  "tests": {"Example": {"status": "test", "version": "0.5.5", "duration": 1.0}}}
+        body = json.dumps(report).encode()
+        requests = []
+
+        def fake_open(request, timeout):
+            requests.append(request)
+            if "2026-12-11" in request.full_url:
+                raise HTTPError(request.full_url, 403, "", {}, None)
+            if request.get_header("If-none-match") == '"cached"':
+                raise HTTPError(request.full_url, 304, "", {}, None)
+            response = io.BytesIO(body)
+            response.status = 200
+            response.headers = {"ETag": '"cached"'}
+            return response
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(pkgeval_feed, "urlopen", fake_open):
+            root = Path(directory)
+            pkgeval_feed.refresh(root, now)
+            pkgeval_feed.refresh(root, now + timedelta(hours=5))
+            raw = root / "raw/pkgeval"
+            self.assertEqual(body, (raw / "daily.json").read_bytes())
+            self.assertEqual(body, (raw / f"daily-{day}-{sha256(body).hexdigest()}.json").read_bytes())
+            self.assertEqual(4, len(requests))
+            self.assertEqual(304, json.loads((raw / f"daily-{day}-check.json").read_bytes())["status"])
+            self.assertEqual(403, json.loads((raw / "daily-2026-12-11-check.json").read_bytes())["status"])
+            with self.assertRaises(ValueError):
+                pkgeval_feed.read_report(body, "2026-12-11")
+            with self.assertRaises(ValueError):
+                pkgeval_feed.read_report(body.replace(b'"duration": 1.0', b'"duration": -1'))
+
     def test_upstream_test_requires_a_matching_general_release(self):
         registration = {"name": "Example", "registry": {"uuid": "other"},
                         "versions": {"1.0": {"git-tree-sha1": "tree"}}}
@@ -722,6 +1129,23 @@ type = "executable"
         add_pkgeval(record, tests, origin)
         self.assertEqual(("tree", "test"), (record["pkgeval"]["tree"], record["pkgeval"]["status"]))
         self.assertNotIn("build", record)
+        self.assertEqual("general_registry_name_and_version", record["pkgeval"]["match_basis"])
+        older = {**record, "latest_version": "1.1", "release_identity_conflicts": [
+            {"registry": GENERAL, "version": "1.0", "tree": "tree", "status": "different_declared_uuid",
+             "declared_uuid": "publisher", "project_blob": "blob"}
+        ]}
+        older.pop("pkgeval")
+        add_pkgeval(older, tests, origin)
+        self.assertNotIn("pkgeval", older)
+        entry, = older["historical_pkgeval"]
+        self.assertEqual("publisher", entry["publisher_identity_conflict"]["declared_uuid"])
+        older["release_identity_conflicts"][0].pop("project_blob")
+        add_pkgeval(older, tests, origin)
+        self.assertNotIn("project_blob", older["historical_pkgeval"][0]["publisher_identity_conflict"])
+        registration["versions"]["1.0"]["yanked"] = True
+        older.pop("historical_pkgeval")
+        add_pkgeval(older, tests, origin)
+        self.assertNotIn("historical_pkgeval", older)
 
     def test_discourse_refresh_advances_past_the_first_post_budget(self):
         from unittest.mock import patch
@@ -775,6 +1199,68 @@ type = "executable"
                              (first["phase"], first["status"], first["receipt_sha256"]))
             self.assertEqual([first], [row for row in events if row["kind"] == "runtime_observation"])
             self.assertEqual(1, sum(row["kind"] == "registry_addition" for row in events))
+            shard = root / "snapshots" / after / "package-feeds" / "pac.json"
+            history = json.loads(shard.read_text())["package"]
+            self.assertEqual([], history["releases"])
+            self.assertCountEqual(events, history["observations"])
+            manifest = json.loads((shard.parent.parent / "manifest.json").read_text())
+            self.assertEqual(sha256(shard.read_bytes()).hexdigest(), manifest["package_feeds"]["pac"])
+
+    def test_changed_feed_replaces_partial_hardlink_without_touching_the_prior_snapshot(self):
+        event = {"uuid": "package", "kind": "mirror", "observed_at": "2026-12-10", "revision": "old"}
+        later = {**event, "observed_at": "2026-12-11", "revision": "new"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            before, partial = root / "before", root / "partial"
+            before.mkdir()
+            partial.mkdir()
+            previous = retain_package_feeds(before, None, [], [event])
+            self.assertEqual(previous, retain_package_feeds(partial, before, [], [event]))
+            original = before / "package-feeds/pac.json"
+            staged = partial / "package-feeds/pac.json"
+            self.assertTrue(original.samefile(staged))
+            updated = retain_package_feeds(partial, before, [], [later])
+            self.assertFalse(original.samefile(staged))
+            self.assertEqual(previous["pac"], sha256(original.read_bytes()).hexdigest())
+            self.assertEqual([later, event], json.loads(staged.read_text())["package"]["observations"])
+            self.assertEqual(updated, retain_package_feeds(partial, before, [], [later]))
+
+    def test_projection_change_replays_without_changing_snapshot(self):
+        pin = "a" * 64
+        stamps = []
+        receipts = []
+
+        def stamp(path):
+            stamps.append(str(path))
+            return str(path)
+
+        def read(path):
+            if path.name != "catalog-refresh.json":
+                return {}
+            fingerprint = sha256(json.dumps(sorted(stamps)).encode()).hexdigest()
+            return dict(receipts[-1] if receipts else {}, inputs_sha256=fingerprint, catalog_sha256=pin)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "maintenance").mkdir()
+            with (patch.object(refresh_catalog, "file_stamp", side_effect=stamp),
+                  patch.object(refresh_catalog, "staged_paths", return_value=[]),
+                  patch.object(refresh_catalog, "read_json", side_effect=read),
+                  patch.object(refresh_catalog, "atomic_json", side_effect=lambda _, receipt: receipts.append(receipt)),
+                  patch.object(refresh_catalog, "import_catalog") as project,
+                  patch.object(refresh_catalog, "refresh_readmes") as readmes,
+                  patch.object(refresh_catalog, "publish_coverage") as coverage):
+                refresh_catalog.publish(root)
+                self.assertEqual(root / "catalog.jsonl", project.call_args.args[1])
+                self.assertEqual(4, len(project.call_args.args))
+                self.assertEqual(pin, receipts[0]["catalog_sha256"])
+                self.assertEqual(pin, coverage.call_args.args[-1])
+                readmes.assert_not_called()
+                stamps.clear()
+                refresh_catalog.publish(root)
+                project.assert_called_once()
+                readmes.assert_called_once()
+                self.assertEqual(pin, coverage.call_args.args[-1])
 
     def test_snapshot_delta_contains_changed_added_and_deleted_uuids(self):
         import json
@@ -794,6 +1280,37 @@ type = "executable"
             self.assertEqual([("changed", "a"), ("added", "c"), ("deleted", "b")],
                              [(row["op"], row["uuid"]) for row in delta])
             self.assertEqual(current, retain(latest, root, previous))
+
+    def test_overlapping_addition_ranges_use_witnessed_presence_runs(self):
+        tree = "a" * 40
+        event = {"kind": "registry_addition", "uuid": "package", "version": "1.0", "tree": tree,
+                 "registry": "authority", "registry_before": "a", "registry_after": "b", "observed_at": "02"}
+        lapse = {**event, "registry_before": "d", "registry_after": "e", "observed_at": "05"}
+        skip = {**event, "registry_after": "c", "observed_at": "03"}
+        skips_lapse = {**event, "registry_after": "e", "observed_at": "06"}
+        independent = {**event, "registry": "another"}
+        revised = {**event, "tree": "b" * 40}
+        with tempfile.TemporaryDirectory() as directory:
+            history = []
+            for stamp, (revision, present) in enumerate(zip("abcde", (False, True, True, False, True))):
+                path = Path(directory) / revision
+                registration = {"registry": {"uuid": "authority", "sha256": revision}, "versions": {}}
+                rows = [{"uuid": "anchor", "registrations": [registration]}]
+                if present:
+                    rows.append({"uuid": "package", "registrations": [
+                        {**registration, "versions": {"1.0": {"git-tree-sha1": tree}}}]})
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                history.append((stamp, path))
+            results = list(reconcile_additions([skip, lapse, event, skips_lapse, independent, revised], history))
+        self.assertEqual(4, len(results))
+        first = next(row for row in results if row["registry_after"] == "b" and row.get("registry_transitions"))
+        second = next(row for row in results if row["registry_before"] == "d")
+        self.assertEqual(["b", "c"], [row["registry_after"] for row in first["registry_transitions"]])
+        self.assertTrue(first["first_observed_registration"])
+        self.assertNotIn("first_observed_registration", second)
+        self.assertEqual(["05", "06"], [row["observed_at"] for row in second["registry_transitions"]])
+        self.assertIn(independent, results)
+        self.assertIn(revised, results)
 
     def test_registry_transitions_use_retained_states_and_keep_the_observation_date(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -905,6 +1422,35 @@ type = "executable"
             self.assertIn(f"target:{GENERAL}:1.0.0:{older}:{ARCHIVE_EXTRACTOR_VERSION}",
                           json.loads((root / "maintenance/passage-refresh.json").read_text()))
 
+    def test_bounded_archive_passages_keep_later_source_files_and_documentation(self):
+        body = io.BytesIO()
+        with tarfile.open(fileobj=body, mode="w") as archive:
+            files = {
+                "README.md": b"# Bounded search\nFind documentation and source declarations in the same archive.\n",
+                "src/a.jl": "".join(f"function early_{n}()\nend\n" for n in range(25)).encode(),
+                "src/z.jl": b"function late()\nend\n",
+            }
+            for path, content in files.items():
+                member = tarfile.TarInfo(path)
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+        payload = gzip.compress(body.getvalue())
+        tree = archive_tree(payload)
+        package = {"uuid": "target", "name": "Target", "latest_version": "1.0.0", "registrations": [
+            {"registry": {"uuid": GENERAL}, "versions": {"1.0.0": {"git-tree-sha1": tree}}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "release-trees"
+            store.mkdir()
+            (store / f"{tree}.tar.gz").write_bytes(payload)
+            status, passages = extract_archive(root, package, limit=8)
+        self.assertEqual("indexed", status)
+        self.assertEqual(8, len(passages))
+        self.assertEqual(set(files), {row["path"] for row in passages})
+        self.assertIn("late", {row["symbol"] for row in passages})
+        self.assertEqual({(GENERAL, "1.0.0", tree)}, {tuple(row[key] for key in ("registry", "version", "tree"))
+                                                    for row in passages})
+
     def test_release_archive_hash_matches_git(self):
         body = io.BytesIO()
         with tarfile.open(fileobj=body, mode="w") as archive:
@@ -918,6 +1464,31 @@ type = "executable"
             archive.addfile(tarfile.TarInfo("../outside"))
         with self.assertRaisesRegex(ValueError, "invalid_path"):
             archive_tree(gzip.compress(body.getvalue()))
+
+    def test_sealed_archive_allows_internal_parent_links_but_rejects_escape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, destination in (("internal", "../LICENSE"), ("escape", "../../outside")):
+                body = io.BytesIO()
+                with tarfile.open(fileobj=body, mode="w") as archive:
+                    license_entry = tarfile.TarInfo("LICENSE")
+                    license_entry.size = 3
+                    archive.addfile(license_entry, io.BytesIO(b"MIT"))
+                    link = tarfile.TarInfo("docs/LICENSE")
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = destination
+                    archive.addfile(link)
+                archive_path = root / f"{name}.tar.gz"
+                binary = gzip.compress(body.getvalue())
+                archive_path.write_bytes(binary)
+                target = root / name
+                args = archive_path, target, sha256(binary).hexdigest(), archive_tree(binary)
+                if name == "internal":
+                    stage_archive(*args)
+                    self.assertEqual("MIT", (target / "docs/LICENSE").read_text())
+                else:
+                    with self.assertRaisesRegex(ValueError, "must stay inside"):
+                        stage_archive(*args)
 
     def test_stage_replay_preserves_verified_archive_bytes_for_other_receipts(self):
         body = io.BytesIO()
@@ -938,6 +1509,26 @@ type = "executable"
             self.assertEqual(cached_digest, receipt["archive_sha256"])
             self.assertEqual("staged_checksum_mismatch", fetch("", tree, target, (staged, cached_digest))["status"])
             self.assertEqual(cached_digest, sha256(target.read_bytes()).hexdigest())
+
+    def test_staged_mirror_alias_requires_the_verified_registration_origin(self):
+        repository = "https://github.com/publisher/Example.jl.git"
+        tree = "a" * 40
+        registration = {"repository": "git://legacy.invalid/Example", "registry": {"uuid": GENERAL},
+                        "versions": {"1.0": {"git-tree-sha1": tree}}}
+        package = {"uuid": GENERAL, "name": "Example", "latest_version": "1.0", "registrations": [registration]}
+        key = (package["uuid"], GENERAL, "1.0", tree)
+        staged = {key: (None, {"acquisition": "verified_bare_mirror", "repository": repository})}
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Path(directory) / "catalog.jsonl"
+            catalog.write_text(json.dumps(package) + "\n")
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual([], list(staged_candidates(catalog, staged, latest_only=True)))
+            self.assertIn("active_identity_mismatch", output.getvalue())
+            registration["verified_public_origin"] = {"repository": repository.removesuffix(".git")}
+            catalog.write_text(json.dumps(package) + "\n")
+            selection, = staged_candidates(catalog, staged, latest_only=True)
+            self.assertEqual(repository.removesuffix(".git"), selection[2])
+            self.assertEqual(registration["repository"], selection[-1]["registered_repository"])
 
     def test_staged_zstd_keeps_wire_receipt_and_tree_limit(self):
         try:
@@ -964,6 +1555,23 @@ type = "executable"
             self.assertEqual(report, fetch("", tree, target, (stage, digest)))
             with patch("recover_release_trees.TREE_LIMIT", len(raw) - 1):
                 self.assertEqual("uncompressed_size_limit", fetch("", tree, target, (stage, digest))["status"])
+            store = Path(directory)
+            admitted = store / f"{tree}.tar.zst"
+            with patch("recover_release_trees.COMPRESSED_LIMIT", len(packed) - 1):
+                self.assertEqual("compressed_size_limit", fetch("", tree, admitted, (stage, digest),
+                                                                 staged_limit=len(packed) - 1)["status"])
+                with patch("recover_release_trees.urlopen", return_value=io.BytesIO(packed)):
+                    self.assertEqual("compressed_size_limit", fetch("https://example.org/archive", tree, admitted,
+                                                                     staged_limit=len(packed))["status"])
+                self.assertEqual("staged_checksum_mismatch", fetch("", tree, admitted, (stage, "0" * 64),
+                                                                    staged_limit=len(packed))["status"])
+                report = fetch("", tree, admitted, (stage, digest), staged_limit=len(packed))
+                receipt = dict(report, tree=tree, acquisition="verified_bare_mirror")
+                self.assertIsNone(receipt_archive(store, receipt))
+                receipt["custody_bound"] = REVIEWED_LOCAL_CUSTODY
+                self.assertEqual(packed, receipt_archive(store, receipt))
+                self.assertIsNone(receipt_archive(store, dict(receipt, archive_sha256="0" * 64)))
+                self.assertIsNone(receipt_archive(store, dict(receipt, acquisition="verified_public_archive")))
 
     def test_only_stale_boundary_pages_consume_the_refresh_budget(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -984,10 +1592,15 @@ type = "executable"
         self.assertNotIn("description_evidence", record)
         add_description(record, {"uuid": [{"revision": "current", "source": "url"}]})
         self.assertIn("description_evidence", record)
-        add_example(record, {"uuid": {"version": "1.0", "registry": "registry", "tree": "different"}})
+        add_example(record, {"uuid": [{"version": "1.0", "registry": "registry", "tree": "different"}]})
         self.assertNotIn("documented_example", record)
-        add_example(record, {"uuid": {"version": "1.0", "registry": "registry", "tree": "tree"}})
+        add_example(record, {"uuid": [{"version": "1.0", "registry": "registry", "tree": "tree"}]})
         self.assertIn("documented_example", record)
+        historical = record.pop("documented_example")
+        rolled = {**record, "latest_version": "2.0"}
+        add_example(rolled, {"uuid": [historical]})
+        self.assertNotIn("documented_example", rolled)
+        self.assertEqual([historical], rolled["historical_documented_examples"])
         record.pop("description_evidence")
         record.pop("readme")
         reviewed_release = {"version": "1.0", "registry": "registry", "tree": "tree"}
@@ -1020,10 +1633,45 @@ type = "executable"
         source = {"isPrivate": False, "source": {"oid": "module", "text": "module Demo\nend"},
                   "project": {"oid": "project", "text": 'name = "Demo"'}}
         with patch("confirm_github.fetch", return_value={"r0": source}) as fetch:
-            verify_modules([registration])
+            verify_modules([registration], None)
         self.assertIn("tree:lib/Demo/src/Demo.jl", fetch.call_args.args[0][0])
         self.assertIn("tree:lib/Demo/Project.toml", fetch.call_args.args[0][0])
         self.assertEqual("module", registration["module_oid"])
+
+    def test_static_entrypoint_requires_one_local_include_and_leading_module(self):
+        shim = b'# Loader shim\nBase.include(@__MODULE__, "julia/Demo.jl")\n'
+        path = "lib/demo/src/Demo.jl"
+        target = "lib/demo/src/julia/Demo.jl"
+
+        def verify(entry, body):
+            return static_module_target(entry, path, "Demo", {target: ("a" * 40, body)}.__getitem__)
+
+        body = b'# License\n"""\nDemo purpose.\n"""\nmodule Demo\nend\n'
+        self.assertEqual({"path": target, "blob": "a" * 40, "sha256": sha256(body).hexdigest()}, verify(shim, body))
+        self.assertIsNone(verify(shim.replace(b"julia/", b"../"), body))
+        self.assertIsNone(verify(shim + b"run(thing)\n", body))
+        for invalid in (b"# module Demo\n", b"#=\nmodule Demo\n=#\n", b'"""\nmodule Demo\n"""\n',
+                        b'"""\nDoc\n"""\nprintln(1)\n"""\nOther\n"""\nmodule Demo\n'):
+            self.assertIsNone(verify(shim, invalid))
+
+    def test_confirmed_registry_alias_is_retained_without_retrying_active_uuid(self):
+        uuid = "efe96826-6319-11ea-2526-2d08b851a775"
+        origin = "j-fu/packagenursery"
+        lead = {"uuid": uuid, "status": "manifest_verified_pending_archive_review", "source": "pinned"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "maintenance").mkdir()
+            state = root / "maintenance/registry-leads.json"
+            state.write_text(json.dumps({"leads": {origin: lead}}))
+            empty = root / "reviewed.json"
+            empty.write_text("[]")
+            with patch("discover_registries.REVIEWED_LEADS", empty), patch("discover_registries.build_opener"):
+                with patch("refresh_general.probe_head") as probe:
+                    update_registry_leads(root, {"j-fu/packagenursery.jl"}, probe, active_uuids={uuid})
+                    probe.assert_not_called()
+            result = json.loads(state.read_text())
+            self.assertEqual({"uuid": uuid, "status": "active_registry_identity_observed", "source": "pinned"},
+                             result["leads"][origin])
 
     def test_public_publication_links(self):
         self.assertEqual("https://github.com/owner/Demo.jl",

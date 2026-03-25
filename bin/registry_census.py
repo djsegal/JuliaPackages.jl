@@ -120,7 +120,11 @@ def read_registry(archive, *, strict=False):
             pin = re.fullmatch(r"([A-Za-z0-9_.-]+)--([A-Za-z0-9_.-]+)-([a-f0-9]{40})\.tar\.gz", archive.name)
             if pin:
                 owner, repo, commit = pin.groups()
-                observation["source"] = f"https://github.com/{owner}/{repo}/blob/{commit}/{quote(path, safe='/')}"
+                origin = (provenance["url"] or "").removesuffix(".git")
+                if origin == "https://gitlab.gwdg.de/eDLS/edls-public-registry":
+                    observation["source"] = f"{origin}/-/blob/{commit}/{quote(path, safe='/')}"
+                else:
+                    observation["source"] = f"https://github.com/{owner}/{repo}/blob/{commit}/{quote(path, safe='/')}"
             extra["deprecation"] = observation
         yield {
             "uuid": uuid, "name": package["name"], "repository": repository,

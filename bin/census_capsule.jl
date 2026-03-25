@@ -103,9 +103,16 @@ else
         for (_, _, _, source) in rows, file in ("Artifacts.toml", "JuliaArtifacts.toml")
             path = joinpath(source, file)
             isfile(path) || continue
-            for name in keys(Pkg.TOML.parsefile(path))
+            for (name, declared) in Pkg.TOML.parsefile(path)
                 meta = Pkg.Artifacts.artifact_meta(name, path; platform=PLATFORM)
-                meta === nothing && error("unsupported artifact platform: $name")
+                if meta === nothing
+                    variants = declared isa Vector ? declared : [declared]
+                    if !isempty(variants) && all(row -> get(row, "lazy", false) === true, variants)
+                        println("deferred_lazy_artifact\t", basename(source), '\t', name)
+                        continue
+                    end
+                    error("unsupported artifact platform: $name")
+                end
                 download = first(get(meta, "download", []), 1)
                 isempty(download) && error("unsupported artifact without download: $name")
                 println("artifact\t", meta["git-tree-sha1"], '\t', only(download)["sha256"], '\t', only(download)["url"])
@@ -118,12 +125,12 @@ else
         Pkg.Types.write_env(context.env; update_undo=false)
         Pkg.instantiate(context; manifest=true, update_registry=false, allow_build=false, allow_autoprecomp=false)
     elseif phase == "precompile"
-        result = Base.compilecache(root)
-        result isa Exception && throw(result)
-        @assert result !== nothing
+        Pkg.precompile([Pkg.PackageSpec(; name=root.name, uuid=root.uuid)];
+                       strict=true, already_instantiated=true, warn_loaded=false)
     elseif phase == "load"
         Base.require(root)
     elseif phase == "test"
+        empty!(ARGS)
         include(joinpath(root_source, "test", "runtests.jl"))
     else
         error("unknown phase")

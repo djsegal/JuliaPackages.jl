@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 from hashlib import sha256
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import socket
@@ -89,12 +90,13 @@ def verify_policy(prefix, source, job, sibling, environment):
         raise RuntimeError("Sandbox wrote outside its private directory")
 
 
-def stage_archive(archive, target, digest, tree):
+def stage_archive(archive, target, digest, tree, *, limit=COMPRESSED_LIMIT):
     with archive.open("rb") as stream:
-        body = stream.read(COMPRESSED_LIMIT + 1)
-    if len(body) > COMPRESSED_LIMIT or sha256(body).hexdigest() != digest or archive_tree(body) != tree:
+        body = stream.read(limit + 1)
+    if len(body) > limit or sha256(body).hexdigest() != digest or archive_tree(body) != tree:
         raise ValueError(f"{archive.name}: exact archive bytes or tree unavailable")
     target.mkdir(parents=True)
+    target = target.resolve()
     links = []
     with open_archive(body) as stream:
         for member in stream:
@@ -108,8 +110,8 @@ def stage_archive(archive, target, digest, tree):
                 path.chmod(0o555 if member.mode & 0o100 else 0o444)
             elif member.issym():
                 link = PurePosixPath(member.linkname)
-                if link.is_absolute() or ".." in link.parts:
-                    raise ValueError("Artifact symlink must stay inside the sealed tree")
+                if link.is_absolute() or not Path(os.path.abspath(path.parent / link)).is_relative_to(target):
+                    raise ValueError("Archive symlink must stay inside the sealed tree")
                 links.append((path, member.linkname))
             else:
                 raise ValueError("Unsupported archive member")
@@ -118,7 +120,7 @@ def stage_archive(archive, target, digest, tree):
         path.symlink_to(link)
     for path, _ in links:
         if not path.resolve(strict=True).is_relative_to(target):
-            raise ValueError("Artifact symlink escaped the sealed tree")
+            raise ValueError("Archive symlink escaped the sealed tree")
 
 
 def run(root, scratch, zlib_archive=None):

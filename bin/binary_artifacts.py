@@ -59,24 +59,30 @@ def source_evidence(files, name, project):
     module = f"src/{name}.jl"
     module_text = files.get(module, b"").decode("utf-8", errors="replace")
     manifest = files.get("JLL.toml", b"")
-    builds = toml(manifest).get("builds")
-    if deps.get("LazyJLLWrappers") == WRAPPERS["LazyJLLWrappers"] and isinstance(builds, list) and builds and (
-        all(isinstance(build, dict) for build in builds)
-        and re.search(r"^\s*using LazyJLLWrappers\s*$", module_text, re.M)
-        and re.search(r"^\s*@generate_jll_from_toml\(\)\s*$", module_text, re.M)
-    ):
+    builds = None
+    if (deps.get("LazyJLLWrappers") == WRAPPERS["LazyJLLWrappers"]
+            and re.search(r"^\s*using LazyJLLWrappers\s*$", module_text, re.M)
+            and re.search(r"^\s*@generate_jll_from_toml\(\)\s*$", module_text, re.M)):
+        builds = toml(manifest).get("builds")
+    if isinstance(builds, list) and builds and all(isinstance(build, dict) for build in builds):
         packaging = "jll_manifest"
         source = locator("JLL.toml", manifest)
         text = manifest.decode("utf-8-sig")
-        headers = list(re.finditer(r"^[ \t]*\[\[builds\.products\]\][ \t]*$", text, re.M))
+        next_table = re.compile(r"^[ \t]*\[", re.M)
         product_lines = defaultdict(list)
-        for header in headers:
-            line = text.count("\n", 0, header.end()) + 1
-            block = re.split(r"^[ \t]*\[", text[header.end():], maxsplit=1, flags=re.M)[0]
+        line, previous_end = 1, 0
+        for header in re.finditer(r"^[ \t]*\[\[builds\.products\]\][ \t]*$", text, re.M):
+            line += text.count("\n", previous_end, header.end())
+            previous_end = header.end()
+            following = next_table.search(text, previous_end)
+            block = text[previous_end:following.start() if following else len(text)]
             product = toml(block.encode())
+            kind, product_name = product.get("type"), product.get("name")
+            if kind not in ("library", "executable", "file") or not isinstance(product_name, str):
+                continue
             for offset, entry in enumerate(block.splitlines()):
                 if re.match(r"^\s*name\s*=", entry):
-                    product_lines[product.get("type"), product.get("name")].append(line + offset)
+                    product_lines[kind, product_name].append(line + offset)
         platforms = []
         for index, build in enumerate(builds):
             artifact = build.get("artifact")

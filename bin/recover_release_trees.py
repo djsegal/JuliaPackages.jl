@@ -19,14 +19,18 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
-from binary_artifacts import WRAPPER, source_evidence
+from binary_artifacts import WRAPPER, WRAPPERS, source_evidence
 from build_census import jobs
-from registry_census import public_url
+from registry_census import public_url, registry_repository, reviewed_origins
 from storage_guard import STOP_AT
 
 
 COMPRESSED_LIMIT = 16 * 1024**2
+REVIEWED_LOCAL_LIMIT = 24 * 1024**2
+REVIEWED_LOCAL_CUSTODY = "reviewed_local_bare_mirror_24_mib"
+REVIEWED_ARCHIVES = Path(__file__).resolve().parents[1] / "docs/evidence/1377zzc/archive-inputs.json"
 TREE_LIMIT = 128 * 1024**2
+JLL_MANIFEST_LIMIT = 16 * 1024**2
 ARCHIVE_LIMIT_OUTCOMES = {"compressed_size_limit", "uncompressed_size_limit", "member_limit", "unsupported_member"}
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
@@ -41,6 +45,38 @@ def archive_path(store, tree, codec=None):
         return gzip_path
     zstd_path = store / f"{tree}.tar.zst"
     return zstd_path if codec == "zstd" or zstd_path.is_file() else gzip_path
+
+
+def receipt_limit(receipt):
+    if (receipt.get("custody_bound") == REVIEWED_LOCAL_CUSTODY
+            and receipt.get("acquisition") == "verified_bare_mirror"
+            and receipt.get("status") == "verified_exact_tree"
+            and type(receipt.get("archive_bytes")) is int
+            and COMPRESSED_LIMIT < receipt["archive_bytes"] <= REVIEWED_LOCAL_LIMIT):
+        return REVIEWED_LOCAL_LIMIT
+    return COMPRESSED_LIMIT
+
+
+def receipt_archive_path(store, receipt):
+    tree = receipt.get("tree", "")
+    codec = receipt.get("archive_codec", "gzip")
+    if not re.fullmatch(r"[a-f0-9]{40}", tree) or codec not in {"gzip", "zstd"}:
+        return None
+    path = archive_path(store, tree, codec)
+    if path.is_file() and path.stat().st_size <= receipt_limit(receipt):
+        if receipt_limit(receipt) == COMPRESSED_LIMIT or path.stat().st_size == receipt["archive_bytes"]:
+            return path
+    return None
+
+
+def receipt_archive(store, receipt):
+    path = receipt_archive_path(store, receipt)
+    if path:
+        limit = receipt_limit(receipt)
+        with path.open("rb") as stream:
+            body = stream.read(limit + 1)
+        if len(body) <= limit and sha256(body).hexdigest() == receipt.get("archive_sha256"):
+            return body
 
 
 def archive_payload(body):
@@ -157,11 +193,12 @@ def failures(log):
 
 def candidates(census, queue, missing):
     selected = {uuid: version for _, uuid, version in jobs(queue)}
+    origins = reviewed_origins()
     with census.open() as stream:
         for line in stream:
             package = json.loads(line)
             for registration in package["registrations"]:
-                repository = (public_url(registration["repository"]) or "").rstrip("/").removesuffix(".git")
+                repository = normalized_repository(registry_repository(registration, origins))
                 if repository not in missing:
                     continue
                 version = selected.get(package["uuid"])
@@ -173,14 +210,15 @@ def candidates(census, queue, missing):
                     yield package, registration, repository, version, tree
 
 
-def fetch(url, expected, target, staged=None):
+def fetch(url, expected, target, staged=None, *, staged_limit=COMPRESSED_LIMIT):
+    limit = staged_limit if staged else COMPRESSED_LIMIT
     try:
         acquisition = "verified_local_archive"
         if staged:
             path, checksum = staged
             with path.open("rb") as stream:
-                body = stream.read(COMPRESSED_LIMIT + 1)
-            if len(body) > COMPRESSED_LIMIT:
+                body = stream.read(limit + 1)
+            if len(body) > limit:
                 return {"status": "compressed_size_limit", "retry_after_days": 30}
             if sha256(body).hexdigest() != checksum:
                 return {"status": "staged_checksum_mismatch"}
@@ -192,7 +230,7 @@ def fetch(url, expected, target, staged=None):
             with urlopen(request, timeout=25) as response:
                 body = response.read(COMPRESSED_LIMIT + 1)
             acquisition = "verified_public_archive"
-        if len(body) > COMPRESSED_LIMIT:
+        if len(body) > limit:
             return {"status": "compressed_size_limit", "retry_after_days": 30}
         payload = archive_payload(body)
         actual = tar_tree(payload)
@@ -204,9 +242,11 @@ def fetch(url, expected, target, staged=None):
         cached = None
         if staged and existing:
             with target.open("rb") as stream:
-                cached = stream.read(COMPRESSED_LIMIT + 1)
+                cached = stream.read(limit + 1)
             try:
-                if cached != body and len(cached) <= COMPRESSED_LIMIT and archive_tree(cached) == expected:
+                if cached != body and len(cached) <= limit and archive_tree(cached) == expected:
+                    if len(cached) > COMPRESSED_LIMIT:
+                        return {"status": "archive_variant_conflict"}
                     return {"status": "verified_exact_tree", "archive_sha256": sha256(cached).hexdigest(),
                             "archive_bytes": len(cached), **({"archive_codec": "zstd", "archive_tar_bytes": len(archive_payload(cached))}
                                                             if target.name.endswith(".zst") else {})}
@@ -247,13 +287,13 @@ def cache_readme(root, receipt):
     tree = receipt["tree"]
     if not re.fullmatch(r"[a-f0-9]{40}", tree):
         return "invalid_tree"
-    path = archive_path(root / "release-trees", tree, receipt.get("archive_codec", "gzip"))
-    if not path.is_file():
-        return "missing_archive"
-    if path.stat().st_size > COMPRESSED_LIMIT:
-        return "compressed_size_limit"
-    body = path.read_bytes()
-    if sha256(body).hexdigest() != receipt["archive_sha256"]:
+    body = receipt_archive(root / "release-trees", receipt)
+    if body is None:
+        path = archive_path(root / "release-trees", tree, receipt.get("archive_codec", "gzip"))
+        if not path.is_file():
+            return "missing_archive"
+        if path.stat().st_size > receipt_limit(receipt):
+            return "compressed_size_limit"
         return "archive_checksum_mismatch"
     with open_archive(body) as archive:
         member = next((entry for entry in archive if entry.isfile()
@@ -296,11 +336,8 @@ def cache_release_fields(root, receipt):
     tree = receipt["tree"]
     if not re.fullmatch(r"[a-f0-9]{40}", tree):
         return
-    path = archive_path(root / "release-trees", tree, receipt.get("archive_codec", "gzip"))
-    if not path.is_file() or path.stat().st_size > COMPRESSED_LIMIT:
-        return
-    body = path.read_bytes()
-    if sha256(body).hexdigest() != receipt["archive_sha256"]:
+    body = receipt_archive(root / "release-trees", receipt)
+    if body is None:
         return
     exact = {"docs/src/index.md", "docs/index.md",
              "CITATION.cff", "CITATION.bib", "CITATION.md", "CITATION", "test/runtests.jl"}
@@ -308,7 +345,8 @@ def cache_release_fields(root, receipt):
     jll_files = {}
     project_paths = ("JuliaProject.toml", "Project.toml")
     projects = {}
-    jll_paths = {"Artifacts.toml", "JuliaArtifacts.toml", "JLL.toml", f'src/{receipt["name"]}.jl'}
+    jll_paths = {"Artifacts.toml", "JuliaArtifacts.toml", f'src/{receipt["name"]}.jl'}
+    manifest_size = None
     with open_archive(body) as archive:
         for member in archive:
             path = member.name.removeprefix("./")
@@ -318,6 +356,10 @@ def cache_release_fields(root, receipt):
                 continue
             if receipt["name"].endswith("_jll") and member.isfile() and (path in jll_paths or WRAPPER.fullmatch(path)):
                 jll_files[path] = archive.extractfile(member).read() if member.size <= 2_000_000 else b""
+            if receipt["name"].endswith("_jll") and member.isfile() and path == "JLL.toml":
+                manifest_size = member.size
+                if 0 < manifest_size <= JLL_MANIFEST_LIMIT:
+                    jll_files[path] = archive.extractfile(member).read()
             license_file = path.split(".", 1)[0].upper() in {"LICENSE", "LICENCE", "COPYING"}
             changelog = bool(re.fullmatch(r"(?:CHANGELOG|CHANGES|NEWS|HISTORY)(?:\.(?:md|rst|txt))?", path, re.I))
             ci_config = bool(re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.yml|\.cirrus\.yml", path))
@@ -348,12 +390,35 @@ def cache_release_fields(root, receipt):
             project = tomllib.loads(content.decode()) if content else {}
         except (UnicodeError, tomllib.TOMLDecodeError):
             break
-        if (project.get("uuid"), project.get("name")) == (uuid, receipt["name"]):
+        declared_uuid, declared_name = project.get("uuid"), project.get("name")
+        if isinstance(declared_uuid, str) and re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", declared_uuid):
+            declared_uuid = str(UUID(declared_uuid))
+            status = ("different_declared_uuid" if declared_uuid != uuid else
+                      "matched_project" if declared_name == receipt["name"] else "same_uuid_other_or_missing_name")
+            row["project_identity"] = {
+                "status": status, "declared_uuid": declared_uuid,
+                "declared_name": declared_name if isinstance(declared_name, str) else None,
+                "project_path": path, "project_blob": git_object(b"blob", content).hex(),
+                "archive_sha256": receipt["archive_sha256"],
+            }
+        if (declared_uuid, declared_name) == (uuid, receipt["name"]):
             row.update(project_fields(project, path, content))
+            proof = receipt.get("publisher_scope") or {}
+            if (receipt.get("acquisition") == "verified_bare_mirror"
+                    and (proof.get("status"), proof.get("project_path"), proof.get("project_blob"))
+                    == ("matched_release_project", path, row["project"]["blob"])):
+                row["project"]["verification"] = "exact_bare_git_tree"
         break
-    if "project" in row and (artifacts := source_evidence(jll_files, receipt["name"], row["project"])):
-        row["binary_artifacts"] = artifacts
-    if not any(key in row for key in ("project", "documentation", "citations", "license_files", "test_entry", "ci_configs", "changelogs")):
+    if "project" in row:
+        if (row["project"].get("deps", {}).get("LazyJLLWrappers") == WRAPPERS["LazyJLLWrappers"]
+                and manifest_size is not None and manifest_size > JLL_MANIFEST_LIMIT):
+            row["binary_artifact_observation"] = {
+                "status": "jll_manifest_size_limit", "path": "JLL.toml",
+                "bytes": manifest_size, "limit": JLL_MANIFEST_LIMIT,
+            }
+        if artifacts := source_evidence(jll_files, receipt["name"], row["project"]):
+            row["binary_artifacts"] = artifacts
+    if not any(key in row for key in ("project_identity", "project", "documentation", "citations", "license_files", "test_entry", "ci_configs", "changelogs")):
         return
     write_release_fields(root, row)
 
@@ -470,6 +535,100 @@ def mirror_archive(root, repository, tree, target):
             "archive_bytes": len(body), "acquisition": "verified_bare_mirror", "source": repository}
 
 
+def exact_archive_project(source, tree, limit=COMPRESSED_LIMIT):
+    path, checksum = source
+    try:
+        with path.open("rb") as stream:
+            body = stream.read(limit + 1)
+        if len(body) > limit or sha256(body).hexdigest() != checksum or archive_tree(body) != tree:
+            return None
+        with open_archive(body) as archive:
+            projects = {member.name.removeprefix("./"): member for member in archive
+                        if member.name.removeprefix("./") in {"JuliaProject.toml", "Project.toml"}}
+            project_path = next((key for key in ("JuliaProject.toml", "Project.toml") if key in projects), None)
+            member = projects.get(project_path)
+            if not member or not member.isfile() or not 0 < member.size <= 150_000:
+                return None
+            data = archive.extractfile(member).read()
+        project = tomllib.loads(data.decode())
+    except (OSError, EOFError, ValueError, tarfile.TarError):
+        return None
+    return {"status": "matched_release_project", "uuid": project.get("uuid"), "name": project.get("name"),
+            "project_path": project_path, "project_blob": git_object(b"blob", data).hex(),
+            "project_version": project.get("version")}
+
+
+def reviewed_local_project(root, source, observed, repository, uuid, name, version, tree):
+    origin = normalized_repository(repository)
+    if (not origin or normalized_repository(observed.get("source")) != origin
+            or observed.get("acquisition") != "verified_bare_mirror"):
+        return None
+    mirror = root / "repos" / f"{sha256(origin.encode()).hexdigest()}.git"
+    git = ["git", "-C", str(mirror)]
+    try:
+        if source[0].stat().st_size != observed.get("archive_bytes"):
+            return None
+        config = subprocess.check_output(git + ["config", "--local", "--get", "remote.origin.url"],
+                                         text=True, timeout=5, stderr=subprocess.DEVNULL).strip()
+        if normalized_repository(config) != origin:
+            return None
+        if subprocess.check_output(git + ["cat-file", "-t", tree], timeout=5, stderr=subprocess.DEVNULL) != b"tree\n":
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    project = exact_archive_project(source, tree, REVIEWED_LOCAL_LIMIT)
+    if project and (project["uuid"], project["name"], project["project_version"]) == (uuid, name, version):
+        return project
+
+
+def software_heritage_proof(source, observed, prior, uuid, name, version, tree, server_url):
+    directory = f"https://archive.softwareheritage.org/api/1/directory/{tree}/"
+    if observed.get("source") != directory or observed.get("package_server_outcome") != "http_404":
+        return None
+    original = prior.get("package_server_observation", prior)
+    if original.get("status") != "http_404" or original.get("source") != server_url:
+        return None
+    project = exact_archive_project(source, tree)
+    if (not project or (project["name"], project["project_version"]) != (name, observed.get("project_version", version))
+            or not isinstance(project["uuid"], str)):
+        return None
+    try:
+        declared_uuid = str(UUID(project["uuid"]))
+    except ValueError:
+        return None
+    if declared_uuid != uuid:
+        if project["project_version"] != version:
+            return None
+        project["status"] = "different_declared_uuid"
+    return {"acquisition": "verified_software_heritage_directory", "source": directory,
+            "swhid": f"swh:1:dir:{tree}", "staged_archive_sha256": source[1],
+            "package_server_outcome": "http_404",
+            "package_server_observation": {key: original[key] for key in ("status", "source", "observed_at")},
+            "publisher_scope": project}
+
+
+def alternate_bare_proof(source, observed, package, registration, version, tree):
+    origin = normalized_repository(observed.get("archive_origin"))
+    revision = observed.get("publisher_revision", "")
+    if (not origin or origin == normalized_repository(registration["repository"])
+            or observed.get("registry_origin") != registration["repository"]
+            or not re.fullmatch(r"[a-f0-9]{40}", revision)
+            or revision != observed.get("archive_origin_head") or not any(
+                row.get("revision") == revision and normalized_repository(row.get("repository")) == origin
+                and row.get("subdir") == registration.get("subdir") and row.get("name") == package["name"]
+                for row in package.get("publisher_observations", ()))):
+        return None
+    project = exact_archive_project(source, tree)
+    claim = observed.get("archive_project") or {}
+    if not project or (project["uuid"], project["name"], project["project_version"], project["project_blob"],
+                       project["project_path"]) != (package["uuid"], package["name"], version, claim.get("blob"),
+                                                   claim.get("path")):
+        return None
+    return {"acquisition": "verified_alternate_bare_mirror", "source": origin,
+            "staged_archive_sha256": source[1], "publisher_scope": {**project, "revision": revision,
+                                                                     "registered_repository": registration["repository"]}}
+
+
 def run(root, selections, limit, staged=None, *, mirror_fallback=False):
     store = root / "release-trees"
     receipts = store / "receipts"
@@ -490,6 +649,50 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
             url = f"https://storage.julialang.net/package/{uuid}/{tree}"
             key = (uuid, registry, version, tree)
             source, observed = staged[key] if staged is not None else (None, {})
+            local = None
+            staged_limit = COMPRESSED_LIMIT
+            if source and observed.get("reviewed_local_stage"):
+                local = reviewed_local_project(root, source, observed, repository,
+                                               uuid, package["name"], version, tree)
+                if not local:
+                    print(json.dumps({"status": "invalid_reviewed_local_archive", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
+                staged_limit = REVIEWED_LOCAL_LIMIT
+            assembled = None
+            if source and observed.get("acquisition") == "assembled_public_git_objects":
+                origin = normalized_repository(repository)
+                expected = (f'https://api.github.com/repos/{origin.removeprefix("https://github.com/")}/git/trees/{tree}'
+                            if origin and origin.startswith("https://github.com/") else None)
+                project = exact_archive_project(source, tree)
+                if (not expected or observed["source"].lower() != expected.lower() or registration.get("subdir")
+                        or not project or (project["uuid"], project["name"], project["project_version"])
+                        != (uuid, package["name"], version)):
+                    print(json.dumps({"status": "invalid_assembled_git_archive", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
+                assembled = {"acquisition": "assembled_public_git_objects", "source": observed["source"],
+                             "publisher_scope": project}
+                if prior.get("acquisition") == "verified_public_archive" and archive_path(store, tree).is_file():
+                    continue
+            swh = None
+            if source and observed.get("acquisition") == "verified_software_heritage_directory":
+                swh = software_heritage_proof(source, observed, prior, uuid, package["name"], version, tree, url)
+                if not swh:
+                    print(json.dumps({"status": "invalid_software_heritage_proof", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
+            alternate = None
+            if source and observed.get("acquisition") == "verified_alternate_bare_mirror":
+                alternate = alternate_bare_proof(source, observed, package, registration, version, tree)
+                if not alternate:
+                    print(json.dumps({"status": "invalid_alternate_bare_proof", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
+                if prior.get("status") == "verified_exact_tree" and archive_path(store, tree).is_file():
+                    print(json.dumps({**prior, "intake": "already_verified", "verified_alternate": alternate}), flush=True)
+                    attempted += 1
+                    continue
             target = archive_path(store, tree)
             if source and observed.get("archive_codec") == "zstd" and not target.is_file():
                 target = archive_path(store, tree, "zstd")
@@ -516,7 +719,18 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
                     continue
                 outcome = {"status": staged_status, "retry_after_days": 30}
             else:
-                outcome = prior if prior_miss and staged is None else fetch(url, tree, target, source)
+                outcome = prior if prior_miss and staged is None else fetch(
+                    url, tree, target, source, staged_limit=staged_limit)
+            if local and outcome.get("archive_sha256") == observed["archive_sha256"]:
+                outcome["publisher_scope"] = local
+                if outcome["archive_bytes"] > COMPRESSED_LIMIT:
+                    outcome["custody_bound"] = REVIEWED_LOCAL_CUSTODY
+            if swh and outcome["status"] == "verified_exact_tree":
+                outcome.update(swh)
+            if alternate and outcome["status"] == "verified_exact_tree":
+                outcome.update(alternate)
+            if assembled and outcome.get("archive_sha256") == observed["archive_sha256"]:
+                outcome.update(assembled)
             if (source and observed.get("source") == url and observed.get("acquisition") == "verified_public_archive"
                     and outcome.get("archive_sha256") == observed["archive_sha256"]):
                 outcome["acquisition"] = "verified_public_archive"
@@ -527,12 +741,22 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
             if (source and observed.get("acquisition") == "verified_bare_mirror"
                     and outcome.get("archive_sha256") == observed["archive_sha256"]):
                 outcome.update(acquisition="verified_bare_mirror", source=repository)
+            if source and outcome["status"] == "verified_exact_tree":
+                original = prior.get("package_server_observation", prior)
+                if (original.get("status") in ARCHIVE_LIMIT_OUTCOMES | {"http_403", "http_404", "http_429"}
+                        and original.get("source") == url):
+                    outcome["package_server_outcome"] = original["status"]
+                    outcome["package_server_observation"] = {key: original[key] for key in ("status", "source", "observed_at")}
             if observed.get("observed_at"):
                 outcome["source_observed_at"] = observed["observed_at"]
             if mirror_fallback and outcome["status"] == "http_404":
                 recovered = mirror_archive(root, repository, tree, target)
                 if recovered:
-                    outcome = {**recovered, "package_server_outcome": "http_404"}
+                    original = outcome if "observed_at" in outcome else {
+                        "status": "http_404", "source": url, "observed_at": datetime.now(timezone.utc).isoformat()}
+                    outcome = {**recovered, "package_server_outcome": "http_404",
+                               "package_server_observation": {
+                                   key: original[key] for key in ("status", "source", "observed_at")}}
                 elif prior_miss:
                     continue
             now = time.time()
@@ -553,12 +777,16 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
                     and prior.get("version") == version
                     and (outcome.get("acquisition") == prior.get("acquisition")
                          or prior.get("acquisition") == "verified_public_archive"
-                         or outcome.get("acquisition") not in {"verified_public_archive", "verified_bare_mirror"})):
+                         or outcome.get("acquisition") not in {"verified_public_archive", "verified_bare_mirror",
+                                                               "verified_software_heritage_directory"})):
+                if local:
+                    cache_release_fields(root, prior)
                 print(json.dumps({**prior, "intake": "already_verified"}, sort_keys=True), flush=True)
                 attempted += 1
                 continue
             if staged is None or outcome["status"] == "verified_exact_tree" or staged_status in {"http_404", "compressed_size_limit"}:
-                cache_readme(root, result)
+                if not swh or swh["publisher_scope"]["status"] == "matched_release_project":
+                    cache_readme(root, result)
                 cache_release_fields(root, result)
                 if mirror_fallback and result["status"] == "compressed_size_limit":
                     cache_oversize_app_declarations(root, result)
@@ -584,23 +812,35 @@ def staged_candidates(catalog, staged, *, latest_only=False):
                             and (not latest_only or package["latest_version"] == version)):
                         remaining.remove(key)
                         observation = staged[key][1]
-                        observed_repository = public_url(observation.get("repository"))
-                        active_repository = public_url(registration["repository"])
+                        observed_repository = normalized_repository(observation.get("repository"))
+                        registered_repository = registration["repository"]
+                        active_repository = normalized_repository(registered_repository)
+                        origin = registration.get("verified_public_origin") or {}
+                        public_origin = normalized_repository(origin.get("repository"))
                         if observation.get("name", package["name"]) != package["name"] or (
                                 observation.get("acquisition") == "verified_bare_mirror"
-                                and (not observed_repository or not active_repository
-                                     or observed_repository.rstrip("/").removesuffix(".git")
-                                     != active_repository.rstrip("/").removesuffix(".git"))):
+                                and (not observed_repository or observed_repository not in {active_repository, public_origin})):
                             print(json.dumps({"status": "active_identity_mismatch", "claim": key}), flush=True)
                             continue
-                        yield package, registration, registration["repository"], version, tree, {"requested_by": "staged_archive", **{k: staged[key][1][k] for k in ("mirror_error",)
-                                                                                                 if k in staged[key][1]}}
+                        reason = {"requested_by": "staged_archive"}
+                        if "mirror_error" in observation:
+                            reason["mirror_error"] = observation["mirror_error"]
+                        repository = registered_repository
+                        if observation.get("acquisition") == "verified_bare_mirror" and observed_repository != active_repository:
+                            repository = public_origin
+                            reason["registered_repository"] = registered_repository
+                        yield package, registration, repository, version, tree, reason
     for key in sorted(remaining):
         print(json.dumps({"status": "missing_active_registration", "claim": key}), flush=True)
 
 
+def normalized_repository(repository):
+    return (public_url(repository) or "").rstrip("/").removesuffix(".git")
+
+
 def cohort_candidates(catalog, cohort=None):
     remaining = set(cohort.read_text().split()) if cohort else None
+    origins = reviewed_origins()
     with catalog.open() as stream:
         for line in stream:
             package = json.loads(line)
@@ -611,7 +851,11 @@ def cohort_candidates(catalog, cohort=None):
                 release = registration.get("versions", {}).get(version, {})
                 tree = release.get("git-tree-sha1") or ""
                 if not release.get("yanked") and re.fullmatch(r"[a-f0-9]{40}", tree):
-                    yield package, registration, registration["repository"], version, tree, {"requested_by": "frozen_uuid_cohort"}
+                    repository = registry_repository(registration, origins)
+                    reason = {"requested_by": "frozen_uuid_cohort"}
+                    if repository != registration["repository"]:
+                        reason["registered_repository"] = registration["repository"]
+                    yield package, registration, repository, version, tree, reason
                     if remaining is not None:
                         remaining.remove(package["uuid"])
                     break
@@ -635,13 +879,25 @@ def main():
     root = args.root
     if args.stage:
         staged = {}
+        reviewed = json.loads(REVIEWED_ARCHIVES.read_text()) if REVIEWED_ARCHIVES.is_file() else {}
+        additional = REVIEWED_ARCHIVES.parents[1] / "1377zzd/archive-inputs.json"
+        if additional.is_file():
+            reviewed.update(json.loads(additional.read_text()))
         for stage in args.stage:
             store = stage / "release-trees"
             manifest = stage / "archive-receipts.jsonl"
             if manifest.exists():
-                if not (stage / "summary.json").is_file():
+                relative = stage.resolve().relative_to(root.resolve()) if stage.resolve().is_relative_to(root.resolve()) else None
+                expected = reviewed.get(str(relative))
+                if not expected and not (stage / "summary.json").is_file():
                     parser.error(f"Stage manifest has no completion summary: {stage}")
-                rows = list(map(json.loads, manifest.read_text().splitlines()))
+                payload = manifest.read_bytes()
+                if expected and sha256(payload).hexdigest() != expected:
+                    parser.error("Reviewed local archive manifest checksum changed")
+                rows = list(map(json.loads, payload.splitlines()))
+                if expected:
+                    for row in rows:
+                        row["reviewed_local_stage"] = True
             else:
                 rows = [json.loads(path.read_text()) for path in sorted((store / "receipts").glob("*.json"))]
             for row in rows:

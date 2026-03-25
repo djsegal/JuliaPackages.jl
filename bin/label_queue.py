@@ -5,10 +5,12 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import tomllib
 from urllib.parse import unquote
 
-from compose_catalog import GENERAL, RELEASE_PURPOSE_INPUT, by_uuid, matches_release, source_key
-from recover_release_trees import COMPRESSED_LIMIT, archive_path, git_object, open_archive
+from catalog_summary import reviewed_purpose_pairs
+from compose_catalog import RELEASE_PURPOSE_INPUT, attributable_release, by_uuid, selected_registration, source_key
+from recover_release_trees import git_object, open_archive, receipt_archive
 
 
 def rows(path):
@@ -38,14 +40,21 @@ def evidence_index(raw, release_only=False):
     return index, releases
 
 
+def attributable_packet(row, evidence):
+    return all(evidence.get(field) for field in ("registry", "version", "tree")) and attributable_release(row, evidence)
+
+
 def packet(row, index, releases, raw):
     readme = row.get("readme") or {}
+    if readme.get("source_kind") == "release_tree" and not attributable_packet(row, readme):
+        readme = {}
     version = row.get("latest_version")
     for registration in row.get("registrations", []):
         release = registration.get("versions", {}).get(version, {})
         key = (row["uuid"], registration["registry"]["uuid"], release.get("git-tree-sha1"))
-        if not release.get("yanked") and key in releases:
-            readme = releases[key]
+        candidate = releases.get(key)
+        if candidate and attributable_packet(row, candidate):
+            readme = candidate
             break
     blob = readme.get("oid")
     text = index.get(blob)
@@ -59,8 +68,9 @@ def packet(row, index, releases, raw):
             origin, _, path = unquote(source).partition(f"/blob/{revision}/")
             correct_path = path.startswith(f"{subdir}/") if subdir else bool(path)
             matches_forge = revision and source_key(origin) == source_key(row.get("repository")) and correct_path
-            matches_archive = candidate.get("source_kind") == "release_tree" and matches_release(row, candidate)
-            if matches_forge or matches_archive:
+            matches_source = (attributable_packet(row, candidate) if candidate.get("source_kind") == "release_tree"
+                              else matches_forge)
+            if matches_source:
                 blob = candidate.get("git_blob")
                 text = index.get(blob)
                 readme = {**candidate, "path": candidate.get("path") or path}
@@ -100,10 +110,7 @@ def release_packets(catalog, eligible, root, limit, changed=False):
     reviewed = by_uuid(RELEASE_PURPOSE_INPUT)
     for row in eligible:
         version = row.get("latest_version")
-        registrations = [entry for entry in row["registrations"]
-                         if version in entry["versions"] and not entry["versions"][version].get("yanked")]
-        selected = next((entry for entry in registrations if entry["registry"]["uuid"] == GENERAL),
-                        next(iter(registrations), None))
+        selected = selected_registration(row)
         if not selected:
             continue
         registry = selected["registry"]["uuid"]
@@ -117,16 +124,13 @@ def release_packets(catalog, eligible, root, limit, changed=False):
         observation = next((item for item in row.get("release_observations", [])
                             if item["registry"] == registry and item["tree"] == tree and item["version"] == version
                             and item["status"] == "verified_exact_tree"), None)
-        if not (fields and fields.get("project") and observation):
+        if not (fields and fields.get("project") and observation and attributable_release(row, observation)):
             continue
         matched += 1
         if len(results) >= limit:
             continue
-        archive = archive_path(root / "release-trees", tree, observation.get("archive_codec", "gzip"))
-        if not archive.is_file() or archive.stat().st_size > COMPRESSED_LIMIT:
-            continue
-        body = archive.read_bytes()
-        if sha256(body).hexdigest() != observation["archive_sha256"]:
+        body = receipt_archive(root / "release-trees", observation)
+        if body is None:
             continue
         files = []
         artifacts = fields.get("binary_artifacts", {})
@@ -134,10 +138,23 @@ def release_packets(catalog, eligible, root, limit, changed=False):
         paths = {item["source"]["path"] for item in products}
         paths.update({f'src/{row["name"]}.jl', *(item["path"] for item in fields.get("documentation", []))})
         with open_archive(body) as source:
-            for member in source:
-                path = member.name.removeprefix("./")
-                if not (member.isfile() and 0 < member.size <= 150_000):
-                    continue
+            files_by_path = {member.name.removeprefix("./"): member for member in source
+                             if member.isfile() and 0 < member.size <= 150_000}
+            project_path = next((path for path in ("JuliaProject.toml", "Project.toml") if path in files_by_path), None)
+            if project_path is None:
+                continue
+            project_bytes = source.extractfile(files_by_path[project_path]).read()
+            try:
+                project = tomllib.loads(project_bytes.decode())
+            except (UnicodeError, tomllib.TOMLDecodeError):
+                continue
+            if ((project.get("uuid"), project.get("name")) != (row["uuid"], row["name"])
+                    or git_object(b"blob", project_bytes).hex() != fields["project"]["blob"]):
+                continue
+            docs = sorted(path for path in files_by_path if re.fullmatch(
+                r"docs/(?:src/)?(?:getting[-_]started|usage|quick[-_]start|tutorial)(?:/index)?\.md", path, re.I))
+            paths.update(docs[:4])
+            for path, member in files_by_path.items():
                 if path not in paths and not re.fullmatch(r"README(?:\.(?:md|rst|txt))?", path, re.I):
                     continue
                 content = source.extractfile(member).read()
@@ -151,6 +168,7 @@ def release_packets(catalog, eligible, root, limit, changed=False):
             "uuid": row["uuid"], "name": row["name"], "version": version, "registry": registry, "tree": tree,
             "source": observation["source"], "archive_sha256": observation["archive_sha256"],
             "prior_labels": row.get("labels", []), "prior_review": row.get("review"),
+            "project_version": project.get("version"),
             **({"previous_release_reviews": reviewed[row["uuid"]]} if changed else {}),
             "project": fields["project"], "products": products, "packaging": artifacts.get("packaging"),
             "platform_source": artifacts.get("platform_source"),
@@ -184,6 +202,16 @@ def correction_packets(catalog, corrections, raw, limit):
                          ensure_ascii=False))
 
 
+def review_eligible(row, *, changed=False, release_packets=False, packaging_only=False):
+    labels = row.get("labels") or []
+    if changed:
+        return release_packets or bool(row.get("review")) or any(
+            label["method"] == "package_evidence_review" for label in labels)
+    if packaging_only:
+        return not row.get("review") and bool(labels) and all(label["method"] == "registry_structure" for label in labels)
+    return not reviewed_purpose_pairs(row)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -212,22 +240,13 @@ def main():
     cohort = set(args.cohort.read_text().split()) if args.cohort else None
     eligible = []
     for row in rows(args.catalog):
-        labels = row.get("labels") or []
-        if row["uuid"] in excluded or row.get("stdlib") or (cohort is not None and row["uuid"] not in cohort):
+        if row["uuid"] in excluded or (cohort is not None and row["uuid"] not in cohort):
             continue
-        if args.changed_reviewed and args.release_packets:
-            pass
-        elif args.changed_reviewed:
-            if not row.get("review") and not any(label["method"] == "package_evidence_review" for label in labels):
-                continue
-        elif row.get("review"):
+        if row.get("stdlib") and (args.changed_reviewed or args.packaging_only):
             continue
-        elif args.packaging_only:
-            if not labels or any(label["method"] != "registry_structure" for label in labels):
-                continue
-        elif labels:
-            continue
-        eligible.append(row)
+        if review_eligible(row, changed=args.changed_reviewed, release_packets=args.release_packets,
+                           packaging_only=args.packaging_only):
+            eligible.append(row)
     eligible.sort(key=lambda row: (
         (1 if args.low_traffic else -1) * (row.get("downloads") or {}).get("successful_user_requests", 0), row["uuid"],
     ))

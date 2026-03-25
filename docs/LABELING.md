@@ -121,3 +121,23 @@ Added 162 individually reviewed UUIDs and 254 package-purpose pairs. The work qu
 ## 1377f continuation
 
 Topical coverage reached 2,065 UUIDs. Individual reviews covered ordinary packages and JLL purpose, with package-local source, commit or release tree, and line locators. A separate reader graded 12 UUIDs and the frozen comparison records omissions, extra labels, and evidence quality. The changed-evidence queue targets comparable README revisions and exact release trees. See [checkpoint 1377f](checkpoints/1377f/data.md).
+
+## Exact README and documentation packets
+
+`bin/label_queue.py --release-packets` checks the selected registry coordinate, the retained archive checksum, and the package-root Project UUID, name, and blob. A packet can include the README, documented indexes, and up to four local getting-started, usage, quick-start, or tutorial files. It records the Project version separately from the registry version. Review each proposed statement against the pinned file and lines. Unclear purpose, missing identity, and conflicting source remain pending. A package-local example can establish documented use without establishing runtime success. [Checkpoint 1377zr](checkpoints/1377zr/data.md)
+
+## Static include entrypoints
+
+Discovery accepts a single literal `Base.include(@__MODULE__, "...")` shim with a package-source-relative Julia file. The pinned target must start with the package's named module declaration after optional line comments and a plain module docstring. Keep the Project, shim, and target coordinates and retain the target's byte digest. This is static source evidence. Runtime evidence requires a separate census receipt.
+
+EconomicToolkit's pinned Project declares 10.0.0, and its module defines an internal version constant of 2.1.0. The Project version identifies the package declaration. The module docstring and exports identify its economic data client role. PararealGPUBenchmarks remains benchmark-environment evidence. Refusr and WCSRO remain unconfirmed in this sample. The GitHub discovery verifier's ASCII name filter is narrower than Julia's package identifier support. No non-ASCII package candidate appeared in the reviewed frontier.
+
+## GNU Fortran wrappers
+
+The GNU Fortran wrapper's exact JLL manifest declares the compiler executable. The LibGFortran wrapper declares the runtime library and linker spec file. Apply Compilers and interpreters to the compiler, and Runtime libraries to the library. Both retain Binary artifacts. The manifest declares platform availability. A build receipt is required to establish a load or execution. [Checkpoint 1377zze](checkpoints/1377zze/jll-replay.json)
+
+## Git dependencies as discovery leads
+
+Sample a fixed cohort of up to 200 known package repositories with local histories at their cataloged commit. Inspect at most four standalone package or benchmark manifests per repository and cap each read at 512 KiB. Parse TOML without evaluating Julia. Record missing commits, missing files, parse limits, explicit public Git claims, already cataloged UUIDs, distinct candidates, and verified additions. Report embedded notebook manifests as a separate sample.
+
+Keep the consumer UUID, commit, file path and blob alongside the dependency UUID, URL, subdirectory, revision, version and tree. Compare the dependency against the active registry and the catalog by UUID and origin. Require the exact dependency tree and its Project identity, then independently verify the current public Project and named module. Record upstream and fork roles when only the fork supplies the UUID. Hold fixture projects, private URLs, ambiguous origins and unproven source relationships. Use the reviewed discovery stage with one row per verified UUID and origin, a tracked input hash, and a before/after UUID comparison. The guarded unregistered mirror accepts explicitly selected catalog UUIDs within its normal size bands. The package page can link a verified benchmark manifest with its own historical version and tree.

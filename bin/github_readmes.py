@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import time
 
-from github_catalog import fetch
+from github_catalog import fetch, github_repo, matching_metadata
 
 
 def main():
@@ -19,8 +19,8 @@ def main():
     args.cache.mkdir(parents=True, exist_ok=True)
     records = {}
     for page in sorted(args.metadata.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name)):
-        for record in json.loads(page.read_text()).values():
-            if record and record["defaultBranchRef"]:
+        for name, record in json.loads(page.read_text()).items():
+            if matching_metadata(name, record) and record["defaultBranchRef"]:
                 records[record["nameWithOwner"]] = record
     queue = []
     for name, record in records.items():
@@ -47,7 +47,7 @@ def main():
         for index, (name, revision, path) in enumerate(batch):
             row = results.get(f"r{index}")
             result = {"repository": name, "revision": revision, "status": "missing"}
-            if row and row["isPrivate"] is False:
+            if row and row["isPrivate"] is False and github_repo(row["url"]) == name.lower():
                 for key, filename in (("markdown", "README.md"), ("plain", "README"), ("rst", "README.rst")):
                     evidence = row[key]
                     if evidence and evidence["text"] is not None:

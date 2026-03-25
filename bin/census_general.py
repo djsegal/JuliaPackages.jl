@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a bounded production tranche for an exact, General-only registry set."""
+"""Run bounded production tranches for exact registry sets."""
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -9,12 +9,15 @@ import json
 from os import scandir
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
-from time import time
+from time import monotonic, time
 
-from build_census import GENERAL, RETRY_SECONDS, build_targets, jobs, julia_count, registry_fingerprint, registry_snapshot
+from build_census import GENERAL, RETRY_SECONDS, build_targets, jobs, julia_count, read_receipt, registry_fingerprint, registry_snapshot
 from census_capsule import HEX64, JOB_DISK_LIMIT, SOURCE_BUDGET, RegistryOverlap, run
 from registry_census import fixture_registries
+from runtime_projection import receipt_paths
 from storage_guard import STOP_AT
 
 ORIGINAL = '9356e224e4d8adee451ff4e7cb2bfee75af7792f74aee5b5ae476977d25b083f'
@@ -58,7 +61,7 @@ def release_key(item):
     return tuple(item[key] for key in ('name', 'uuid', 'version', 'tree'))
 
 
-def select_candidates(candidates, limit, historical, last_attempt, explicit, now):
+def select_candidates(candidates, limit, historical, last_attempt, explicit, now, ready=()):
     queues = {'first_observation': [], 'environment_recheck': [], 'due_retry': []}
     classified = []
     seen = set()
@@ -83,13 +86,18 @@ def select_candidates(candidates, limit, historical, last_attempt, explicit, now
     if explicit:
         return classified[:limit]
     reserved = [queue[0] for queue in queues.values() if queue]
-    return (reserved + [choice for queue in queues.values() for choice in queue[1:]])[:limit]
+    remaining = [choice for queue in queues.values() for choice in queue[1:]]
+    for index, (item, purpose) in enumerate(remaining):
+        if purpose == 'first_observation' and release_key(item) in ready:
+            reserved.append(remaining.pop(index))
+            break
+    return (reserved + remaining)[:limit]
 
 
 def observations(base, eligible, location, *, include_local=False):
     keys = {release_key(item) for item in eligible}
     historical, runtime = {}, defaultdict(list)
-    for path in sorted(base.glob('*/**/attempts/*/receipt.json')):
+    for path in receipt_paths(base):
         local = path.parent.parent.parent == location
         if local and not include_local:
             continue
@@ -132,7 +140,9 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
             before, prior = previous.get(key, (0, {}))
             if (row['status'] == 'verified', stamp) > (prior.get('status') == 'verified', before):
                 previous[key] = (stamp, row)
+    selection_start = monotonic()
     historical, runtime = observations(base, eligible, location, include_local=recheck)
+    receipt_selection_seconds = round(monotonic() - selection_start, 3)
     candidates, statuses = [], Counter()
     now = time()
     for item in eligible:
@@ -154,7 +164,12 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
             archives = {entry.name.split('.', 1)[0] for entry in entries if entry.name.endswith(('.tar.gz', '.tar.zst')) and entry.is_file()}
     candidates.sort(key=lambda item: (release_key(item) not in historical, last_attempt(item),
                                       item["tree"] not in archives, item['name']))
-    selections = select_candidates(candidates, limit, historical, last_attempt, bool(names), now)
+    readiness = root / 'maintenance/census-simple-projects.jsonl'
+    ready = set()
+    if readiness.is_file() and not names:
+        with readiness.open() as stream:
+            ready = {release_key(item) for item in map(json.loads, stream) if item['tree'] in archives}
+    selections = select_candidates(candidates, limit, historical, last_attempt, bool(names), now, ready)
     selected = [item for item, _ in selections]
     purposes = {release_key(item): purpose for item, purpose in selections}
     if names and len(selected) != len(names):
@@ -162,7 +177,10 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
     report = {**identity, 'registry_sha256': fingerprint, 'targets': counts, 'previous_outcomes': dict(statuses),
               'previous_pending': counts['general'] - statuses['verified'], 'due': len(candidates),
               'selected_by_purpose': dict(Counter(purposes.values())),
-              'selected': len(selected), 'historically_verified_exact_releases': len(historical),
+              'simple_project_due': sum(release_key(item) in ready for item in candidates),
+              'simple_project_selected': sum(release_key(item) in ready for item in selected),
+              'selected': len(selected), 'receipt_selection_seconds': receipt_selection_seconds,
+              'historically_verified_exact_releases': len(historical),
               'historical_environment_counts': dict(Counter(row['registry_set_sha256'] for row in historical.values())),
               'observed_at': datetime.now(timezone.utc).isoformat()}
     if selected:
@@ -179,12 +197,21 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
                 previous[key] = (time(), row)
         report.update(receipt=str(work / 'receipt.json'), outcomes=result['completed'],
                       observed_wall_seconds=result['wall_seconds'], attempted_per_hour=result['requests_per_hour'],
-                      outcomes_by_purpose=dict(outcomes_by_purpose))
+                      outcomes_by_purpose=dict(outcomes_by_purpose),
+                      simple_project_outcomes=dict(Counter(row['status'] for row in result['results']
+                                                           if release_key(row['request']) in ready)))
     reports = [row for _, row in previous.values()]
-    report['phase_totals'] = {
-        phase: dict(Counter(row['phases'][phase]['status'] for row in reports if phase in row['phases']))
-        for phase in PHASES
-    }
+    def phase_status(row, phase):
+        observation = row['phases'][phase]
+        if (phase == 'artifacts' and observation['status'] == 'verified'
+                and 'materialized' not in observation and 'install' not in row['phases']):
+            return 'materialization_unverified'
+        return observation['status']
+
+    report['phase_totals'] = {phase: dict(Counter(phase_status(row, phase) for row in reports if phase in row['phases']))
+                              for phase in PHASES}
+    report['phase_unobserved'] = {phase: counts['general'] - sum(totals.values())
+                                  for phase, totals in report['phase_totals'].items()}
     report['latest_outcomes'] = dict(Counter(row['status'] for row in reports))
     report['verified_distinct_exact_releases'] = len(historical.keys() | {
         release_key(row['request']) for row in reports if row['status'] == 'verified'
@@ -199,34 +226,50 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
     return report
 
 
-def alternate_run(root, base, preflight, registry_uuid, limit, fetch):
-    active = generation(root)
-    _, general, _, counts = plan(root, 'current', active)
+def alternate_inputs(root, scope, active):
+    if scope == 'original':
+        return root / 'registry-v3.jsonl', root / 'build-queue.tsv'
     census = root / 'registry-current' / active / 'registry.jsonl'
+    return census, census.with_name('build.tsv')
+
+
+def alternate_run(root, base, preflight, registry_uuid, limit, fetch, scope='current'):
+    active = ORIGINAL if scope == 'original' else generation(root)
+    if preflight['active_generation'] != active:
+        return {'state': 'alternate_preflight_stale', 'registry_generation': active}
+    _, general, _, counts = plan(root, scope, active)
+    census, queue = alternate_inputs(root, scope, active)
     registries = registry_snapshot(census, fixture_registries())
     alternate = registries[registry_uuid]
     if registry_uuid == GENERAL:
         raise ValueError('Select a non-General registry')
-    requested = list(jobs(census.with_name('build.tsv')))
+    if preflight['registries'][registry_uuid]['registry_sha256'] != alternate['sha256']:
+        return {'state': 'alternate_preflight_stale', 'registry_generation': active}
+    requested = list(jobs(queue))
     targets = build_targets(census, requested, fixture_registries())
     requested = set(requested)
     selected = []
-    for row in json.loads(preflight.read_text())['representative_candidates']:
+    for row in preflight['representative_candidates']:
         if row['registry'] != registry_uuid or row['status'] != 'direct_dependencies_in_scope':
             continue
         target = targets.get(row['uuid'])
         if (target and target['registry'] == registry_uuid
                 and (row['name'], row['uuid'], row['version']) in requested
-                and target['tree'] == row['tree']):
+                and target['tree'] == row['tree']
+                and alternate_project(root, row) == row['project_blob']):
             selected.append({key: row[key] for key in ('name', 'uuid', 'version', 'tree')})
-    if not selected or generation(root) != active:
-        raise ValueError('No matching exact alternate cohort on the active generation')
+    if scope == 'current' and generation(root) != active:
+        return {'state': 'alternate_preflight_stale', 'registry_generation': active}
+    if not selected:
+        return {'state': 'no_matching_exact_alternate_candidates', 'registry_generation': active,
+                'registry_uuid': registry_uuid}
     registry_set = registry_fingerprint({GENERAL: general, registry_uuid: alternate})
-    identity = {'scope': 'general_plus_one_admission', 'queue_scope': 'alternate',
-                'registry_generation': active, 'registry_set_sha256': registry_set,
+    queue_scope = 'original_alternate' if scope == 'original' else 'alternate'
+    identity = {'scope': 'general_plus_one_admission', 'queue_scope': queue_scope,
+                'registry_generation': active if scope == 'current' else None, 'registry_set_sha256': registry_set,
                 'registry_uuid': registry_uuid, 'registry_name': alternate['name'],
                 'overlapping_registry_uuids': 0, 'other_registry_targets': counts['other_registry_deferred']}
-    outcomes = base / 'alternate' / active / registry_set / 'attempts'
+    outcomes = base / queue_scope / active / registry_set / 'attempts'
     outcomes.mkdir(parents=True, exist_ok=True)
     verified, recent = set(), set()
     now = time()
@@ -262,6 +305,111 @@ def alternate_run(root, base, preflight, registry_uuid, limit, fetch):
     return report
 
 
+def alternate_project(root, row):
+    field = read_receipt(root / 'raw/release-fields' / f"{row['uuid']}-{row['registry']}-{row['tree']}.json")
+    keys = ('uuid', 'registry', 'version', 'tree')
+    if all(field.get(key) == row[key] for key in keys):
+        return (field.get('project') or {}).get('blob')
+
+
+def build_alternate_preflight(root, active, scope):
+    census, queue_file = alternate_inputs(root, scope, active)
+    excluded = fixture_registries()
+    queue = list(jobs(queue_file))
+    targets = build_targets(census, queue, excluded)
+    registries = registry_snapshot(census, excluded)
+    members = defaultdict(set)
+    with census.open() as stream:
+        for package in map(json.loads, stream):
+            for entry in package['registrations']:
+                members[entry['registry']['uuid']].add(package['uuid'])
+    stdlib = json.loads((Path(__file__).resolve().parents[1] / 'data/stdlib-sources.json').read_text())
+    general = members[GENERAL] | {item['uuid'] for item in stdlib['packages']}
+    overlaps = {registry: len(uuids & members[GENERAL]) for registry, uuids in members.items()}
+    candidates = []
+    counts = Counter()
+    for name, uuid, version in queue:
+        if not (target := targets.get(uuid)) or target['registry'] == GENERAL:
+            continue
+        registry, tree = target['registry'], target['tree']
+        if overlaps[registry]:
+            counts['blocked_registry_uuid_overlap'] += 1
+            continue
+        field = read_receipt(root / 'raw/release-fields' / f'{uuid}-{registry}-{tree}.json')
+        project = field.get('project') or {}
+        if tuple(field.get(key) for key in ('uuid', 'registry', 'version', 'tree')) != (uuid, registry, version, tree):
+            counts['archive_or_field_not_observed'] += 1
+        elif not project.get('blob'):
+            counts['no_exact_project_proof'] += 1
+        elif set(project.get('deps', {}).values()) - general - members[registry]:
+            counts['dependency_registry_not_in_scope'] += 1
+        else:
+            counts['direct_dependencies_in_scope'] += 1
+            candidates.append(dict(name=name, uuid=uuid, version=version, tree=tree, registry=registry,
+                                   project_blob=project['blob'], status='direct_dependencies_in_scope'))
+    return {'active_generation': active, 'counts': counts, 'representative_candidates': candidates,
+            'registries': {uuid: {'registry_sha256': entry['sha256'], 'shared_general_uuids': overlaps[uuid]}
+                           for uuid, entry in registries.items()}}
+
+
+def alternate_round_robin(root, base, limit, fetch, scope='current'):
+    active = ORIGINAL if scope == 'original' else generation(root)
+    state = base / ('original_alternate' if scope == 'original' else 'alternate') / active
+    state.mkdir(parents=True, exist_ok=True)
+    preflight_path = state / 'preflight.json'
+    if not (preflight := read_receipt(preflight_path)) or time() - preflight_path.stat().st_mtime >= RETRY_SECONDS:
+        preflight = build_alternate_preflight(root, active, scope)
+        partial = preflight_path.with_suffix('.partial')
+        partial.write_text(json.dumps(preflight, sort_keys=True) + '\n')
+        partial.replace(preflight_path)
+    registries = sorted({row['registry'] for row in preflight['representative_candidates']})
+    if not registries:
+        return {'state': 'no_alternate_candidates', 'registry_generation': active, 'preflight_counts': preflight['counts']}
+    if julia_count() or shutil.disk_usage(root).free < STOP_AT + SOURCE_BUDGET + JOB_DISK_LIMIT:
+        return {'state': 'julia_slot_or_disk_reserve'}
+    # Keep scheduling position across generations while retaining pin-specific receipts.
+    cursor = state.parent / 'round-robin.json'
+    position = read_receipt(cursor)
+    if not position:
+        legacy = max(state.parent.glob('*/round-robin.json'), key=lambda path: path.stat().st_mtime, default=None)
+        position = read_receipt(legacy) if legacy else {}
+    last = position.get('registry_uuid', '')
+    registry = next((uuid for uuid in registries if uuid > last), registries[0])
+    result = alternate_run(root, base, preflight, registry, limit, fetch, scope)
+    if result.get('state') != 'alternate_preflight_stale':
+        partial = cursor.with_suffix('.partial')
+        partial.write_text(json.dumps({'registry_uuid': registry, 'pin': active}) + '\n')
+        partial.replace(cursor)
+    return {**result, 'round_robin_registries': len(registries), 'preflight_counts': preflight['counts']}
+
+
+def scheduled_full_tail(root, cycle_started):
+    from census_full import current_admission, current_ready
+
+    # The scheduled cadence is 600 seconds. Let each admitted shard finish and seal.
+    tail_cutoff = cycle_started + 300
+    for shard in range(1, 3):
+        started = monotonic()
+        if shard > 1 and started >= tail_cutoff:
+            break
+        result = subprocess.run([sys.executable, Path(__file__).with_name('census_full.py'), '--next', '4'])
+        print(json.dumps({'scope': 'original_full_scheduled_tail', 'exit_code': result.returncode,
+                          'shard': shard, 'cycle_seconds': round(monotonic() - cycle_started, 3),
+                          'wall_seconds': round(monotonic() - started, 3)}), flush=True)
+        if result.returncode:
+            break
+        started = monotonic()
+        if shard == 1 and started < tail_cutoff:
+            pin = current_admission(generation(root))
+            if pin and current_ready(root, pin, 4):
+                result = subprocess.run([sys.executable, Path(__file__).with_name('census_full.py'), '--current', '--next', '4', '--scheduled-tail'])
+                print(json.dumps({'scope': 'current_full_scheduled_tail', 'exit_code': result.returncode,
+                                  'cycle_seconds': round(monotonic() - cycle_started, 3),
+                                  'wall_seconds': round(monotonic() - started, 3)}), flush=True)
+                if result.returncode:
+                    break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
@@ -271,10 +419,12 @@ def main():
     parser.add_argument('--recheck', action='store_true', help='Resolve named verified releases again.')
     parser.add_argument('--alternate', help='One active alternate registry UUID for admission.')
     parser.add_argument('--preflight', type=Path, help='Exact locally reviewed alternate-root input.')
+    parser.add_argument('--alternate-round-robin', action='store_true', help='Run one scheduled alternate tranche only.')
     parser.add_argument('--fetch', action='store_true', help='Acquire bounded, verified public closure archives and artifacts.')
     parser.add_argument('--wait', action='store_true', help='Wait for the shared census worker lock.')
     args = parser.parse_args()
-    if bool(args.alternate) != bool(args.preflight) or (args.recheck and not args.name):
+    cycle_started = monotonic()
+    if bool(args.alternate) != bool(args.preflight) or (args.recheck and not args.name) or (args.alternate and args.alternate_round_robin):
         parser.error('Alternate admission requires preflight, and recheck requires explicit names')
     root = args.root.resolve()
     if not root.is_relative_to(Path('${JULIAPACKAGES_DATA}')) or not Path('${DATA_VOLUME}').is_mount():
@@ -290,10 +440,22 @@ def main():
             print(json.dumps({'state': 'julia_slot_or_disk_reserve'}))
             return
         if args.alternate:
-            print(json.dumps(alternate_run(root, base, args.preflight, args.alternate, args.limit, args.fetch), sort_keys=True))
+            print(json.dumps(alternate_run(root, base, json.loads(args.preflight.read_text()), args.alternate,
+                                           args.limit, args.fetch, 'original' if args.scope == 'original' else 'current'), sort_keys=True))
+            return
+        if args.alternate_round_robin:
+            print(json.dumps(alternate_round_robin(root, base, args.limit, args.fetch,
+                                                   'original' if args.scope == 'original' else 'current'), sort_keys=True))
             return
         for scope in ('original', 'current') if args.scope == 'both' else (args.scope,):
             print(json.dumps(scope_run(root, base, scope, args.limit, set(args.name), args.fetch, args.recheck), sort_keys=True), flush=True)
+        if args.scope == 'both' and args.fetch and not args.name:
+            print(json.dumps(alternate_round_robin(root, base, min(args.limit, 2), args.fetch), sort_keys=True), flush=True)
+            print(json.dumps(alternate_round_robin(root, base, 1, args.fetch, 'original'), sort_keys=True), flush=True)
+
+    # Keep all four incumbent scopes and the first original shard ahead of the current tail.
+    if args.scope == 'both' and args.fetch and not args.name and root == Path('${JULIAPACKAGES_DATA}'):
+        scheduled_full_tail(root, cycle_started)
 
 
 if __name__ == '__main__':

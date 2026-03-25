@@ -30,6 +30,11 @@ def repositories(census):
                     yield name
 
 
+def matching_metadata(name, row):
+    return (row and row.get("isPrivate") is False and not row.get("mirror_size_observation")
+            and github_repo(row.get("url")) == name and row.get("nameWithOwner", "").lower() == name)
+
+
 def fetch(queries):
     command = ["gh", "api", "graphql", "-f", "query={" + " ".join(queries) + "}"]
     for attempt in range(3):
@@ -93,7 +98,13 @@ def main():
         public = {}
         for index, name in enumerate(batch):
             row = results.get(f"r{index}")
-            public[name] = row if row and row["isPrivate"] is False else None
+            if matching_metadata(name, row):
+                public[name] = row
+            elif row and row.get("isPrivate") is False and github_repo(row.get("url")) == row.get("nameWithOwner", "").lower():
+                public[name] = {"nameWithOwner": row["nameWithOwner"], "diskUsage": row["diskUsage"],
+                                "mirror_size_observation": {"repository": row["url"], "scope": "public_origin_redirect"}}
+            else:
+                public[name] = None
         partial = cache.with_suffix(".partial")
         partial.write_text(json.dumps(public, ensure_ascii=False))
         partial.replace(cache)

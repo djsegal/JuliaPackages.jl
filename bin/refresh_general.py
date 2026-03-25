@@ -29,6 +29,8 @@ SOURCES = {
     "2efecdb0-7a2e-456a-9eaf-01cb596ca5a1": "ProjectTorreyPines/FuseRegistry.jl",
     "c72e0888-c1c3-11e8-0741-c1bd6f46e678": "HolyLab/HolyLabRegistry",
 }
+GWDG_REGISTRY = "https://gitlab.gwdg.de/eDLS/edls-public-registry"
+GWDG_PROJECT_API = "https://gitlab.gwdg.de/api/v4/projects/41931"
 REVISION = re.compile(r"([a-f0-9]{40})\.tar\.gz\Z")
 ARCHIVE_LIMIT = 128 * 1024**2
 PROBE_BATCH = 12
@@ -75,6 +77,8 @@ def public_repository(uuid, row):
     if uuid in SOURCES:
         return SOURCES[uuid]
     source = urlsplit(row.get("url") or "")
+    if source.geturl().removesuffix(".git") == GWDG_REGISTRY:
+        return GWDG_REGISTRY
     repository = source.path.strip("/").removesuffix(".git") if source.hostname == "github.com" else ""
     if not repository and (pin := REVISION.search(row["archive"])):
         repository = row["archive"][:pin.start() - 1].replace("--", "/", 1)
@@ -83,6 +87,15 @@ def public_repository(uuid, row):
 
 
 def probe_head(repository):
+    if repository == GWDG_REGISTRY:
+        url = f"{GWDG_PROJECT_API}/repository/commits/HEAD"
+        with urlopen(url, timeout=12) as result:
+            if result.url != url:
+                raise ValueError("Public registry commit redirected")
+            commit = json.load(result)["id"]
+        if not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise ValueError("Invalid public registry HEAD")
+        return {"commit": commit}
     env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     result = subprocess.run(["git", "-c", "credential.helper=", "-c", "http.followRedirects=false", "ls-remote",
                              f"https://github.com/{repository}.git", "HEAD"],
@@ -96,7 +109,9 @@ def probe_head(repository):
 def verified_archive(raw, uuid, repository, commit, replay=None, *, strict=False):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Invalid registry commit hash")
-    archive = raw / f'{repository.replace("/", "--")}-{commit}.tar.gz'
+    gitlab = repository == GWDG_REGISTRY
+    name = urlsplit(repository).path.strip("/") if gitlab else repository
+    archive = raw / f'{name.replace("/", "--")}-{commit}.tar.gz'
     if archive.is_file():
         candidate = archive
         if replay:
@@ -108,7 +123,11 @@ def verified_archive(raw, uuid, repository, commit, replay=None, *, strict=False
         if replay:
             shutil.copyfile(replay, candidate)
         else:
-            with urlopen(f"https://codeload.github.com/{repository}/tar.gz/{commit}", timeout=60) as response:
+            url = (f"{GWDG_PROJECT_API}/repository/archive.tar.gz?sha={commit}" if gitlab
+                   else f"https://codeload.github.com/{repository}/tar.gz/{commit}")
+            with urlopen(url, timeout=60) as response:
+                if gitlab and response.url != url:
+                    raise ValueError("Public registry archive redirected")
                 with candidate.open("wb") as target:
                     remaining = ARCHIVE_LIMIT
                     while chunk := response.read(1024 * 1024):
@@ -119,6 +138,8 @@ def verified_archive(raw, uuid, repository, commit, replay=None, *, strict=False
     rows = list(read_registry(candidate, strict=strict))
     if not rows or rows[0]["registry"]["uuid"] != uuid:
         raise ValueError("Registry archive does not match expected UUID")
+    if gitlab and (rows[0]["registry"]["url"] or "").removesuffix(".git") != repository:
+        raise ValueError("Registry archive does not match the reviewed GitLab origin")
     if candidate != archive:
         candidate.replace(archive)
     return archive.name
@@ -148,6 +169,9 @@ def refresh_general(root, *, replay=None, probe_only=False):
     sources = {uuid: public_repository(uuid, row) for uuid, row in active_sources.items()}
     for uuid, row in intake.items():
         repository = urlsplit(row["repository"])
+        if row["repository"] == GWDG_REGISTRY:
+            sources[uuid] = GWDG_REGISTRY
+            continue
         if (repository.scheme != "https" or repository.netloc != "github.com"
                 or repository.query or repository.fragment
                 or not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository.path)
@@ -156,7 +180,8 @@ def refresh_general(root, *, replay=None, probe_only=False):
         if uuid not in sources:
             sources[uuid] = repository.path[1:]
     if not replay:
-        update_registry_leads(root, {repository.lower() for repository in sources.values() if repository}, probe_head)
+        update_registry_leads(root, {repository.lower() for repository in sources.values() if repository}, probe_head,
+                              active_uuids=active_sources.keys() - excluded)
     if replay:
         replays = {uuid: (commit, archive) for uuid, commit, archive in replay}
         if any(not sources.get(uuid) for uuid in replays):

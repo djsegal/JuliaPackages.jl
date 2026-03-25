@@ -60,14 +60,20 @@ def github_search(query, page, endpoint="repositories"):
         except subprocess.TimeoutExpired:
             continue
         if result.returncode == 0:
-            payload = json.loads(result.stdout)
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict) or not {"items", "total_count", "incomplete_results"} <= payload.keys():
+                continue
             if not repository_search:
                 # The legacy code API does not support the is:public qualifier.
                 received = len(payload["items"])
                 payload["items"] = [row for row in payload["items"] if row["repository"].get("private") is False]
                 payload["nonpublic_rows_excluded"] = received - len(payload["items"])
             return payload
-        if not any(f"HTTP {status}" in result.stderr for status in (502, 503, 504)):
+        if ("unexpected end of JSON input" not in result.stderr
+                and not any(f"HTTP {status}" in result.stderr for status in (502, 503, 504))):
             raise RuntimeError(result.stderr.strip())
     raise RuntimeError(f"GitHub search timed out for {query}, page {page}")
 
@@ -292,7 +298,7 @@ def retry_project_leaves(root, limit):
         if status == "capped":
             continue  # The regular search subdivides capped ranges.
         score = abs(counts.get("advertised", 0) - counts.get("unique_locations", 0))
-        needs_first_observation = receipt["status"] == "pending_reconciliation"
+        needs_first_observation = receipt["status"] in {"pending_reconciliation", "missing_pages"}
         candidates.append((not needs_first_observation, -score, partition, receipt, status, counts))
     for _, _, partition, receipt, status, counts in sorted(candidates)[:limit]:
         filename, lower, upper = partition.removeprefix("github-code-").rsplit("-", 2)

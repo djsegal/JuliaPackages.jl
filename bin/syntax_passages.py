@@ -12,7 +12,7 @@ import tempfile
 from build_census import julia_count
 from census_capsule import REVISION, private_env, prepare_job
 from census_offline_pilot import PROFILE
-from recover_release_trees import COMPRESSED_LIMIT, archive_path, archive_tree, git_object, open_archive
+from recover_release_trees import COMPRESSED_LIMIT, archive_path, archive_tree, git_object, open_archive, receipt_archive
 from storage_guard import STOP_AT, run_guarded
 
 
@@ -22,13 +22,22 @@ def stage(root, directory, rows):
         tree = row["tree"]
         if not re.fullmatch(r"[a-f0-9]{40}", tree):
             raise ValueError("Invalid archive tree")
-        if tree not in trees:
-            with archive_path(root / "release-trees", tree).open("rb") as stream:
-                archive = stream.read(COMPRESSED_LIMIT + 1)
-            if len(archive) > COMPRESSED_LIMIT or archive_tree(archive) != tree:
+        coordinate = (row["uuid"], row["registry"], row["version"], tree)
+        if coordinate not in trees:
+            store = root / "release-trees"
+            proof_path = store / "receipts" / f"{coordinate[0]}-{coordinate[1]}-{tree}.json"
+            proof = json.loads(proof_path.read_text()) if proof_path.is_file() else {}
+            if proof.get("status") == "verified_exact_tree" and proof.get("version") == coordinate[2]:
+                archive = receipt_archive(store, proof)
+            else:
+                with archive_path(store, tree).open("rb") as stream:
+                    archive = stream.read(COMPRESSED_LIMIT + 1)
+                if len(archive) > COMPRESSED_LIMIT:
+                    archive = None
+            if archive is None or archive_tree(archive) != tree:
                 raise ValueError(f"{tree}: archive verification failed")
-            trees[tree] = archive
-        with open_archive(trees[tree]) as archive:
+            trees[coordinate] = archive
+        with open_archive(trees[coordinate]) as archive:
             member, = [item for item in archive.getmembers()
                        if item.isfile() and item.name.removeprefix("./") == row["path"]]
             if member.size > 200_000:
@@ -52,7 +61,7 @@ def passages(log, files):
             seen.add(bits[0])
             continue
         path, kind, declaration_line, start, end, symbol = bits
-        if kind not in {"function", "type"}:
+        if kind not in {"function", "type", "public"}:
             continue
         row, body = files[path]
         start, end = int(start), int(end)
@@ -62,7 +71,7 @@ def passages(log, files):
         first_line = body.count(b"\n", 0, start) + 1
         if int(declaration_line) > first_line:
             raise ValueError("Invalid JuliaSyntax declaration line")
-        yield {**row, "kind": "declaration", "symbol": symbol, "excerpt": excerpt,
+        yield {**row, "kind": "public" if kind == "public" else "declaration", "symbol": symbol or None, "excerpt": excerpt,
                "first_line": first_line, "last_line": first_line + excerpt.count("\n"),
                "start_byte": start, "end_byte": end, "source_scope": "exact_local_archive",
                "parser": {"name": "Base.JuliaSyntax", "julia_revision": REVISION, "kind": kind},

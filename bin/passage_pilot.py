@@ -4,29 +4,45 @@ import argparse
 from collections import Counter, defaultdict, deque
 import gzip
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, zip_longest
 import json
 import os
 import posixpath
 from pathlib import Path
 import re
+import shutil
 import subprocess
-from time import time
+import tarfile
+from time import monotonic, time
 from urllib.parse import quote
 
 from compose_catalog import source_key
-from recover_release_trees import COMPRESSED_LIMIT, archive_path, archive_tree, git_object, open_archive
+from recover_release_trees import COMPRESSED_LIMIT, archive_path, archive_tree, git_object, open_archive, receipt_archive
 from registry_census import public_url
+from storage_guard import STOP_AT
 
 
 SOURCE_BYTES = 100_000
+ARCHIVE_SOURCE_BYTES = 128 * 1024
+ARCHIVE_SCAN_BYTES = 8 * 1024**2
+ARCHIVE_SCAN_FILES = 192
+ARCHIVE_SCAN_SECONDS = 3
+REFRESH_SECONDS = 90
 DOC_LIMIT = 12
-EXTRACTOR_VERSION = "mirror-prose-3"
-ARCHIVE_EXTRACTOR_VERSION = "archive-prose-3"
+EXTRACTOR_VERSION = "mirror-prose-5"
+ARCHIVE_EXTRACTOR_VERSION = "archive-prose-6"
 MARKDOWN = re.compile(r"^(#{1,4})\s+(.+)$")
 DECLARATION = re.compile(
     r"^\s*(?:(?:mutable )?struct|abstract type|function|macro)\s+([\w.!]+)|^\s*([\w.!]+)\([^=]*\)\s*="
 )
+DECLARATION_MODIFIERS = re.compile(r"^\s*(?:(?:Base\.)?@(?:inline|noinline|generated)[ \t]+)+")
+ANNOTATED_METHOD = re.compile(r"^function\s+([\w.!]+)|^([\w.!]+)\([^=]*\)\s*=(?!=|>)")
+JULIA_DELIMITER = re.compile(r'''#=|=#|"""|```|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\\.|["#`]''')
+JULIA_BLOCK_COMMENT = re.compile(r"#=|=#")
+JULIA_LITERAL_END = {quote: re.compile(r"\\.|" + re.escape(quote)) for quote in ('"', '"""', '`', '```')}
+EXPORT_START = re.compile(r"^export(?:\s|$)")
+EXPORT_MEMBER = r'(?:@?[^\W\d]\w*[!?]*|[-+*/\\^÷×⋅~<>=&|%:!\u2200-\u22ff]+|var"[^"\r\n]+")'
+EXPORT_CONTINUATION = re.compile(rf"{EXPORT_MEMBER}(?:\s*,\s*{EXPORT_MEMBER})*\s*,?")
 DOCSTRING_START = re.compile(r'^\s*(?P<named>@doc\s+)?(?:raw)?"""')
 DOCSTRING_END = re.compile(r'^\s*"""\s*(?P<target>[@\w.!]+)?\s*(?:#.*)?$')
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -57,8 +73,32 @@ def docstring_units(lines, first, stop, symbol):
 
 
 def git(repo, *args):
-    result = subprocess.run(["git", "--git-dir", str(repo), *args], capture_output=True, timeout=10)
+    result = subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", "--git-dir", str(repo), *args],
+                            capture_output=True, timeout=10)
     return result.stdout if result.returncode == 0 else b""
+
+
+def julia_line_starts(lines):
+    """Track multiline literal and nested block-comment boundaries."""
+    comment_depth = 0
+    string = None
+    for line in lines:
+        yield not (comment_depth or string)
+        cursor = 0
+        while delimiter := (JULIA_BLOCK_COMMENT if comment_depth else JULIA_LITERAL_END.get(string, JULIA_DELIMITER)).search(line, cursor):
+            cursor = delimiter.end()
+            token = delimiter[0]
+            if comment_depth:
+                comment_depth += (token == "#=") - (token == "=#")
+            elif string:
+                if token == string:
+                    string = None
+            elif token == "#=":
+                comment_depth = 1
+            elif token == "#":
+                break
+            elif token in JULIA_LITERAL_END:
+                string = token
 
 
 def text_units(path, text, *, entrypoint=False):
@@ -76,7 +116,8 @@ def text_units(path, text, *, entrypoint=False):
                 break
         closing_quote = None
         opening_quote = None
-        for i, line in enumerate(lines, start=1):
+        export_pending = False
+        for i, (line, code_start) in enumerate(zip(lines, julia_line_starts(lines)), start=1):
             if opening_quote is not None:
                 if (closing := DOCSTRING_END.match(line)) or line.rstrip().endswith('"""'):
                     begin, named = opening_quote
@@ -86,11 +127,17 @@ def text_units(path, text, *, entrypoint=False):
                         closing_quote = (begin, i, named)
                     opening_quote = None
                 continue
+            if not code_start:
+                closing_quote = None
+                export_pending = False
+                continue
             if opening := DOCSTRING_START.match(line):
+                export_pending = False
                 if '"""' not in line[opening.end():]:
                     opening_quote = (i, bool(opening["named"]))
                 continue
-            match = DECLARATION.match(line)
+            modifiers = DECLARATION_MODIFIERS.match(line)
+            match = ANNOTATED_METHOD.match(line[modifiers.end():]) if modifiers else DECLARATION.match(line)
             symbol = (match[1] or match[2]) if match else None
             if symbol and line.lstrip().startswith("macro "):
                 symbol = "@" + symbol
@@ -98,12 +145,25 @@ def text_units(path, text, *, entrypoint=False):
                 begin, _, named = closing_quote
                 target = symbol or (line.strip() if named and re.fullmatch(r"[@\w.!]+", line.strip()) else None)
                 if target:
-                    yield from docstring_units(lines, begin, i - 1, target)
+                    yield from docstring_units(lines, begin, i - (2 if modifiers else 1), target)
             if match and len(line) <= 400:
                 yield "declaration", i, i, line.strip(), symbol
-            if entrypoint and re.match(r"^export\s+", line) and len(line) <= 400:
-                # The statement establishes an export, including reexports of another package's declaration.
-                yield "export", i, i, line.strip().split("#", 1)[0].strip(), None
+            if not entrypoint:
+                continue
+            exported = line.split("#", 1)[0].strip()
+            if EXPORT_START.match(line):
+                export_pending = exported == "export" or exported.endswith(",")
+                if exported != "export" and len(exported) <= 400:
+                    yield "export", i, i, exported, None
+            elif export_pending:
+                if line.lstrip().startswith("#="):
+                    export_pending = False
+                elif exported:
+                    if len(exported) <= 400 and EXPORT_CONTINUATION.fullmatch(exported):
+                        yield "export", i, i, exported, None
+                        export_pending = exported.endswith(",")
+                    else:
+                        export_pending = False
         return
 
     fence = None
@@ -212,61 +272,108 @@ def extract_archive(root, package, limit=None):
     tree = registration["versions"][version].get("git-tree-sha1", "")
     if not re.fullmatch(r"[a-f0-9]{40}", tree):
         return "no_pinned_tree", []
-    path_on_disk = archive_path(root / "release-trees", tree)
-    if not path_on_disk.is_file():
-        return "no_verified_archive", []
-    with path_on_disk.open("rb") as stream:
-        body = stream.read(COMPRESSED_LIMIT + 1)
-    if len(body) > COMPRESSED_LIMIT:
-        return "compressed_size_limit", []
-    if archive_tree(body) != tree:
-        return "tree_mismatch", []
     registry = registration["registry"]["uuid"]
     public_archive = f"https://storage.julialang.net/package/{package['uuid']}/{tree}"
     archive_receipt = root / "release-trees" / "receipts" / f"{package['uuid']}-{registry}-{tree}.json"
     proof = json.loads(archive_receipt.read_text()) if archive_receipt.is_file() else {}
+    if proof.get("version") == version and proof.get("status") == "verified_exact_tree":
+        if (proof.get("uuid"), proof.get("registry"), proof.get("tree")) != (package["uuid"], registry, tree):
+            return "archive_receipt_mismatch", []
+        body = receipt_archive(root / "release-trees", proof)
+        if body is None:
+            return "archive_receipt_mismatch", []
+    else:
+        path_on_disk = archive_path(root / "release-trees", tree)
+        if not path_on_disk.is_file():
+            return "no_verified_archive", []
+        with path_on_disk.open("rb") as stream:
+            body = stream.read(COMPRESSED_LIMIT + 1)
+        if len(body) > COMPRESSED_LIMIT:
+            return "compressed_size_limit", []
+    if archive_tree(body) != tree:
+        return "tree_mismatch", []
     if proof.get("archive_codec") == "zstd":
         public_archive += ".tar.zst"
-    retrieved = (
-        proof.get("acquisition") == "verified_public_archive" and proof.get("source") == public_archive
-        and proof.get("version") == version and proof.get("archive_sha256") == sha256(body).hexdigest()
-    )
+    retrieved = proof.get("version") == version and proof.get("archive_sha256") == sha256(body).hexdigest()
+    archive_scope = "exact_local_archive"
+    if retrieved and proof.get("acquisition") == "verified_public_archive" and proof.get("source") == public_archive:
+        archive_scope = "verified_public_archive"
     source = next((row["source"] for row in package.get("release_observations", [])
                    if row["registry"] == registry and row["version"] == version and row["tree"] == tree
-                   and row.get("acquisition") == "verified_bare_mirror"),
+                   and row.get("acquisition") in {"verified_bare_mirror", "verified_alternate_bare_mirror"}),
                   public_archive)
+    directory = f"https://archive.softwareheritage.org/api/1/directory/{tree}/"
+    if retrieved and proof.get("acquisition") == "verified_software_heritage_directory" and proof.get("source") == directory:
+        source, archive_scope = directory, "verified_software_heritage_directory"
+    if retrieved and proof.get("acquisition") == "assembled_public_git_objects":
+        source = proof["source"]
     units = []
     seen = set()
+    deadline = monotonic() + ARCHIVE_SCAN_SECONDS
+    files_read = bytes_read = 0
+
+    def rows(path, content, text):
+        blob = git_object(b"blob", content).hex()
+        passages = text_units(path, text, entrypoint=path == f'src/{package["name"]}.jl')
+        if path.lower().endswith(".md"):
+            passages = chain(passages, prose_units(text))
+        for kind, first, last, excerpt, symbol, *span in passages:
+            yield {"uuid": package["uuid"], "name": package["name"], "version": version,
+                   "registry": registry, "tree": tree, "commit": None, "blob": blob,
+                   "path": path, "first_line": first, "last_line": last, "kind": kind, "symbol": symbol,
+                   "excerpt": excerpt, "sha256": sha256(excerpt.encode()).hexdigest(), "source": source,
+                   "source_scope": archive_scope, **(span[0] if span else {})}
+
+    def append(row):
+        key = (row["kind"], row["sha256"])
+        if row["kind"] == "declaration":
+            key += (row["path"], row["first_line"], row["last_line"])
+        if key not in seen:
+            seen.add(key)
+            units.append(row)
+
     with open_archive(body) as archive:
-        primary = {"readme.md", f'src/{package["name"].lower()}.jl'}
-        for member in sorted(archive.getmembers(),
-                             key=lambda entry: (entry.name.removeprefix("./").lower() not in primary, entry.name)):
+        def discovery_order(entry):
+            path = entry.name.removeprefix("./")
+            return (0 if path.lower() == "readme.md" else 1 if path.startswith("docs/src/") else
+                    2 if path == f'src/{package["name"]}.jl' else 3, path)
+
+        sources = []
+        for member in sorted(archive.getmembers(), key=discovery_order):
             path = member.name.removeprefix("./")
-            useful = (path.lower() == "readme.md" or path.startswith("docs/src/") and path.endswith(".md")
-                      or path.startswith("src/") and path.endswith(".jl"))
-            if not useful or not member.isfile() or not 0 < member.size <= SOURCE_BYTES:
+            script = path.startswith("src/") and path.endswith(".jl")
+            doc = path.lower() == "readme.md" or path.startswith("docs/src/") and path.endswith(".md")
+            file_max = ARCHIVE_SOURCE_BYTES if limit is not None and script else SOURCE_BYTES
+            if not (doc or script) or not member.isfile() or not 0 < member.size <= file_max:
                 continue
-            body = archive.extractfile(member).read()
+            if limit is not None:
+                if files_read >= ARCHIVE_SCAN_FILES or monotonic() >= deadline:
+                    break
+                if (doc and len(units) >= limit // 2) or bytes_read + member.size > ARCHIVE_SCAN_BYTES:
+                    continue
+                files_read += 1
+                bytes_read += member.size
+            content = archive.extractfile(member).read()
             try:
-                text = body.decode("utf-8")
+                text = content.decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            passages = text_units(path, text, entrypoint=path == f'src/{package["name"]}.jl')
-            if path.lower().endswith(".md"):
-                passages = chain(passages, prose_units(text))
-            for kind, first, last, excerpt, symbol, *span in passages:
-                content = sha256(excerpt.encode()).hexdigest()
-                if (kind, content) in seen:
-                    continue
-                seen.add((kind, content))
-                units.append({"uuid": package["uuid"], "name": package["name"], "version": version,
-                              "registry": registration["registry"]["uuid"], "tree": tree, "commit": None,
-                              "blob": git_object(b"blob", body).hex(), "path": path, "first_line": first,
-                              "last_line": last, "kind": kind, "symbol": symbol, "excerpt": excerpt,
-                              "sha256": content, "source": source,
-                              "source_scope": "verified_public_archive" if retrieved else "exact_local_archive",
-                              **(span[0] if span else {})})
-                if limit is not None and len(units) >= limit:
+            if "\0" in text:
+                continue
+            passages = rows(path, content, text)
+            if limit is not None and script:
+                sources.append(passages)
+                continue
+            first_unit = len(units)
+            for row in passages:
+                if limit is not None and (len(units) >= limit // 2 or len(units) - first_unit >= limit // 4):
+                    break
+                append(row)
+        for round_rows in zip_longest(*sources):
+            for row in round_rows:
+                if row is not None:
+                    append(row)
+                if len(units) >= limit or monotonic() >= deadline:
                     return "indexed", units
     return ("indexed" if units else "no_passages"), units
 
@@ -294,6 +401,11 @@ def prioritized_docs(docs):
                                                  ("guide", "tutorial", "example", "api", "manual", "getting")), path))
 
 
+def bare_origin(registration):
+    return public_url((registration.get("verified_public_origin") or {}).get("repository")
+                      or registration["repository"])
+
+
 def extract(root, package, checkout_cache, *, expanded=False):
     version, registration = selected_release(package)
     if not registration:
@@ -301,14 +413,14 @@ def extract(root, package, checkout_cache, *, expanded=False):
     tree = registration["versions"][version].get("git-tree-sha1", "")
     if not re.fullmatch(r"[a-f0-9]{40}", tree):
         return "no_pinned_tree", []
-    source = public_url(registration["repository"])
+    source = bare_origin(registration)
     if not source:
         return "no_repository", []
     url = source.rstrip("/").removesuffix(".git")
     repo = root / "repos" / (sha256(url.encode()).hexdigest() + ".git")
     if not (repo / "HEAD").is_file():
         return "no_verified_mirror", []
-    if not git(repo, "cat-file", "-t", tree).startswith(b"tree"):
+    if git(repo, "cat-file", "-t", tree) != b"tree\n":
         return "missing_tree_object", []
     subdir = registration.get("subdir")
     commit = None
@@ -347,8 +459,11 @@ def extract(root, package, checkout_cache, *, expanded=False):
         entrypoint = expanded and path == entry_path
         lookup = (oid, path.endswith(".jl"), entrypoint, expanded)
         if lookup not in checkout_cache:
+            body = git(repo, "cat-file", "blob", oid)
+            if git_object(b"blob", body).hex() != oid:
+                continue
             try:
-                text = git(repo, "cat-file", "blob", oid).decode("utf-8")
+                text = body.decode("utf-8")
             except UnicodeDecodeError:
                 continue
             passages = text_units(path, text, entrypoint=entrypoint)
@@ -365,9 +480,10 @@ def extract(root, package, checkout_cache, *, expanded=False):
                                       for value in includes]))
         for kind, first, last, excerpt, symbol, *span in passages:
             content = sha256(excerpt.encode()).hexdigest()
-            if (kind, content) in seen:
+            key = (kind, content, path, first, last) if kind == "declaration" else (kind, content)
+            if key in seen:
                 continue
-            seen.add((kind, content))
+            seen.add(key)
             source_path = quote(f"{subdir}/{path}" if subdir else path, safe="/")
             evidence_url = (f"{url}/blob/{commit}/{source_path}#L{first}-L{last}" if commit and
                             source_key(url).startswith("https://github.com/") else None)
@@ -375,28 +491,53 @@ def extract(root, package, checkout_cache, *, expanded=False):
                           "registry": registration["registry"]["uuid"], "tree": tree, "commit": commit,
                           "blob": oid, "path": path, "first_line": first, "last_line": last, "kind": kind,
                           "symbol": symbol, "excerpt": excerpt, "sha256": content, "source": evidence_url,
-                          "source_scope": "exact_bare_tree",
+                          "source_scope": "exact_bare_tree", "subdir": subdir,
                           **(span[0] if span else {})})
             if len(units) >= 450:
                 return "indexed", units
     return ("indexed" if units else "no_passages"), units
 
 
-def refresh_passages(root, catalog, rails, limit=48):
+def current_gap_candidates(root, catalog, missing):
+    bare = []
+    with catalog.open() as stream:
+        for package in map(json.loads, stream):
+            if package["uuid"] not in missing:
+                continue
+            version = package.get("latest_version")
+            for registration in package["registrations"]:
+                release = registration["versions"].get(version, {})
+                tree = release.get("git-tree-sha1", "")
+                if release.get("yanked") or not re.fullmatch(r"[a-f0-9]{40}", tree):
+                    continue
+                candidate = {**package, "registrations": [registration]}
+                if archive_path(root / "release-trees", tree).is_file():
+                    yield candidate
+                elif bare_origin(registration):
+                    bare.append(candidate)
+    yield from bare
+
+
+def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_only=False):
     state = root / "maintenance/passage-refresh.json"
     output = root / "maintenance/passage-refresh.jsonl"
     previous = json.loads(state.read_text()) if state.is_file() else {}
-    now = time()
+    now, started = time(), monotonic()
     cache, counts, updates = {}, Counter(), {}
     indexed = {key.split(":", 1)[0] for key, row in previous.items() if row["status"] == "indexed"}
     staged = defaultdict(set)
-    for path in (root / "release-trees/receipts").glob("*.json"):
-        row = json.loads(path.read_text())
-        if (row.get("requested_by") in {"staged_archive", "registry_rollover"}
-                and row["status"] == "verified_exact_tree" and not row["name"].endswith("_jll")):
-            staged[row["uuid"]].add((row["registry"], row["version"], row["tree"]))
 
     def packages():
+        if missing is not None:
+            for package in current_gap_candidates(root, catalog, missing):
+                yield package, True
+        if current_only:
+            return
+        for path in (root / "release-trees/receipts").glob("*.json"):
+            row = json.loads(path.read_text())
+            if (row.get("requested_by") in {"staged_archive", "registry_rollover"}
+                    and row["status"] == "verified_exact_tree" and not row["name"].endswith("_jll")):
+                staged[row["uuid"]].add((row["registry"], row["version"], row["tree"]))
         for earlier in (False, True):
             with catalog.open() as stream:
                 for package in map(json.loads, stream):
@@ -407,20 +548,25 @@ def refresh_passages(root, catalog, rails, limit=48):
                             release = registration.get("versions", {}).get(version, {})
                             if (registration["registry"]["uuid"] == registry and release.get("git-tree-sha1") == tree
                                     and not release.get("yanked")):
-                                yield {**package, "latest_version": version, "registrations": [registration]}
+                                yield {**package, "latest_version": version, "registrations": [registration]}, False
                                 break
         for earlier in (True, False):
             with catalog.open() as stream:
                 for package in map(json.loads, stream):
                     if (package["uuid"] in indexed) == earlier:
-                        yield package
+                        yield package, False
 
+    if shutil.disk_usage(root).free < STOP_AT:
+        return {"stage": "disk_reserve"}
+    covered = set()
     with output.open("w") as target:
-        for package in packages():
+        for package, catch_up in packages():
+            if catch_up and package["uuid"] in covered:
+                continue
             version, registration = selected_release(package)
             if not registration:
                 continue
-            repo = public_url(registration["repository"])
+            repo = bare_origin(registration)
             tree = registration["versions"][version].get("git-tree-sha1", "")
             if not re.fullmatch(r"[a-f0-9]{40}", tree):
                 continue
@@ -432,7 +578,9 @@ def refresh_passages(root, catalog, rails, limit=48):
             extractor = ARCHIVE_EXTRACTOR_VERSION if has_archive else EXTRACTOR_VERSION
             key = ":".join((package["uuid"], registration["registry"]["uuid"], version, tree, extractor))
             prior = previous.get(key, {})
-            if key in updates or prior.get("status") in {"indexed", "no_passages"} or now - prior.get("checked", 0) < 86400:
+            status = prior.get("status")
+            if (key in updates or status == "no_passages" or (status == "indexed" and not catch_up)
+                    or (status != "indexed" and now - prior.get("checked", 0) < 86400)):
                 continue
             try:
                 method = "archive" if has_archive else "mirror"
@@ -441,21 +589,37 @@ def refresh_passages(root, catalog, rails, limit=48):
                 if has_mirror and (not has_archive or status not in {"indexed", "no_passages"}):
                     method = "mirror"
                     status, passages = extract(root, package, cache, expanded=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
                 status, passages = "local_read_failed", []
             counts[status] += 1
             updates[key] = {"status": status, "method": method, "checked": now, "passages": len(passages)}
+            if catch_up and passages:
+                covered.add(package["uuid"])
             for passage in passages:
                 target.write(json.dumps(passage, ensure_ascii=False) + "\n")
-            if len(updates) == limit:
+            if len(updates) == limit or monotonic() - started >= REFRESH_SECONDS:
                 break
+    stats = {"stage": "complete", "attempts": len(updates), "current_gap_owners_processed": len(covered),
+             "extraction_seconds": round(monotonic() - started, 3), "outcomes": dict(counts)}
     if output.stat().st_size:
-        subprocess.run(["/bin/sh", "-c", ". ./bin/dev_env.sh && exec bundle exec rails catalog:passages"],
-                       env=dict(os.environ, JULIAPACKAGES_PASSAGES=str(output)), cwd=rails, check=True)
+        if shutil.disk_usage(root).free < STOP_AT:
+            return {**stats, "stage": "disk_reserve"}
+        digest = sha256()
+        with output.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        started = monotonic()
+        result = subprocess.check_output(
+            ["/bin/sh", "-c", ". ./bin/dev_env.sh && exec bundle exec rails catalog:passages"],
+            env=dict(os.environ, JULIAPACKAGES_PASSAGES=str(output), JULIAPACKAGES_PASSAGE_SHA256=digest.hexdigest(),
+                     JULIAPACKAGES_PASSAGE_CURRENT_ONLY="1" if current_only else "0"), cwd=rails, text=True)
+        stats.update(import_receipt=json.loads(result), import_elapsed_seconds=round(monotonic() - started, 3),
+                     shard_sha256=digest.hexdigest())
     partial = state.with_suffix(".partial")
     partial.write_text(json.dumps({**previous, **updates}, sort_keys=True) + "\n")
     partial.replace(state)
-    print(f"Exact source passages {dict(counts)}", flush=True)
+    print(json.dumps(stats, sort_keys=True), flush=True)
+    return stats
 
 
 def main():
@@ -473,7 +637,7 @@ def main():
     with (args.catalog or args.root / "catalog.jsonl").open() as stream:
         for line in stream:
             package = json.loads(line)
-            if package.get("latest_version") and public_url(package.get("repository")):
+            if package.get("latest_version") and (args.archives or public_url(package.get("repository"))):
                 packages.append(package)
     groups = {
         "subpackage": lambda row: bool(row.get("subdir")),

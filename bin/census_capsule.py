@@ -21,7 +21,8 @@ from urllib.error import URLError
 
 from build_census import allocated_bytes, julia_count, prepare_registries, registry_fingerprint
 from census_offline_pilot import PROFILE, stage_archive, verify_policy
-from recover_release_trees import COMPRESSED_LIMIT, TREE_LIMIT, archive_path, archive_tree
+from recover_release_trees import (COMPRESSED_LIMIT, TREE_LIMIT, archive_path, archive_tree, git_object,
+                                   receipt_archive_path, receipt_limit)
 from registry_census import public_url
 from storage_guard import STOP_AT, run_guarded
 
@@ -32,10 +33,15 @@ HEX64 = re.compile(r'[a-f0-9]{64}')
 SOURCE_BUDGET = 256 * 1024**2
 MAX_SOURCE_CLOSURE = 64
 JOB_DISK_LIMIT = 256 * 1024**2
+PRECOMPILE_MODE = 'pkg_strict_single_worker'
+FULL_REGISTRY_SCOPE = 'sealed_original_full_registry'
+CURRENT_FULL_REGISTRY_SCOPE = 'sealed_current_full_registry'
 
 
 class Unsupported(ValueError):
-    pass
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 class RegistryOverlap(ValueError):
@@ -60,10 +66,28 @@ def digest(path):
 
 
 def normalized_version(version):
-    # Julia VersionNumber pads omitted minor and patch components with zero.
-    if isinstance(version, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", version):
-        return tuple(map(int, (version + ".0.0").split(".")[:3]))
+    # Julia VersionNumber accepts a leading v and pads omitted components with zero.
+    if isinstance(version, str) and re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){0,2}", version):
+        return tuple(map(int, (version.removeprefix("v") + ".0.0").split(".")[:3]))
     return version
+
+
+def matches_shipped_manifest_entry(entry, entries, stdlib):
+    if {'git-tree-sha1', 'path', 'repo-url', 'repo-rev'} & entry.keys():
+        return False
+    project_path = (stdlib / entry['name'] / 'Project.toml').resolve()
+    if not project_path.is_relative_to(stdlib.resolve()) or not project_path.is_file():
+        return False
+    fields = tomllib.loads(project_path.read_text())
+    if ((fields.get('name'), fields.get('uuid'), normalized_version(fields.get('version'))) !=
+            (entry['name'], entry['uuid'], normalized_version(entry.get('version')))):
+        return False
+    declared = fields.get('deps', {})
+    dependencies = entry.get('deps', [])
+    if set(declared) != set(dependencies) or isinstance(dependencies, dict) and dependencies != declared:
+        return False
+    realized = {(package['name'], package['uuid']) for package in entries}
+    return all((name, uuid) in realized for name, uuid in declared.items())
 
 
 def runtime_identity(report, environment):
@@ -137,14 +161,18 @@ def cpu_seconds():
 
 
 class CapsuleRun:
-    def __init__(self, root, work, fingerprint, allow_fetch, archive_caches, registry=None, production=None, alternate=None, runtime_candidates=None):
+    def __init__(self, root, work, fingerprint, allow_fetch, archive_caches, registry=None, production=None, alternate=None, runtime_candidates=None, *, overlap_experiment=False, resolver_registries=()):
         self.root, self.work, self.fingerprint = root, work, fingerprint
         shared = root / 'depot/build-census'
         registries = {GENERAL: registry}
         if alternate:
             registries[alternate['uuid']] = alternate
+        if resolver_registries:
+            if alternate or not production or not overlap_experiment or allow_fetch:
+                raise ValueError('A full registry set requires a fenced resolver experiment')
+            registries.update((entry['uuid'], entry) for entry in resolver_registries)
         if production:
-            pin = registry_fingerprint(registries) if alternate else fingerprint
+            pin = registry_fingerprint(registries) if len(registries) > 1 else fingerprint
             local = root / 'build-census/offline-general/registries' / pin
             prepare_registries(root, local, registries, local)
         elif registry is None:
@@ -154,22 +182,26 @@ class CapsuleRun:
             prepare_registries(root, local, registries, shared)
         self.registry = (local / 'registries' / GENERAL).resolve()
         self.registries = {self.registry: fingerprint}
-        if alternate:
-            self.registries[(local / 'registries' / alternate['uuid']).resolve()] = alternate['sha256']
+        for uuid, entry in registries.items():
+            if uuid != GENERAL:
+                self.registries[(local / 'registries' / uuid).resolve()] = entry['sha256']
         self.check_registries()
         self.julia = (root / 'toolchains/julia-1.13.5').resolve()
         self.shipped = self.julia / 'share/julia'
         if self.shipped.resolve() != self.shipped or not (self.shipped / 'compiled').is_dir():
             raise ValueError('Pinned toolchain shipped depot unavailable')
         self.production = production
+        self.full_registry = bool(resolver_registries)
         self.origins = {}
-        if production:
-            for registry_path in self.registries:
-                index = tomllib.loads((registry_path / 'Registry.toml').read_text())['packages']
-                if overlap := self.origins.keys() & index.keys():
+        self.overlapping_uuids = set()
+        for registry_path in self.registries:
+            index = tomllib.loads((registry_path / 'Registry.toml').read_text())['packages']
+            if overlap := self.origins.keys() & index.keys():
+                if not overlap_experiment:
                     raise RegistryOverlap(overlap)
-                for uuid, entry in index.items():
-                    self.origins[uuid] = (registry_path, entry['path'])
+                self.overlapping_uuids.update(overlap)
+            for uuid, entry in index.items():
+                self.origins[uuid] = (registry_path, entry['path'])
         self.sealed = work / 'sealed'
         self.sealed.mkdir()
         self.profile = work / 'capsule.sb'
@@ -183,6 +215,7 @@ class CapsuleRun:
             'julia_internal_sha256': digest(self.julia / 'lib/julia/libjulia-internal.dylib'),
             'system_image_sha256': digest(self.julia / 'lib/julia/sys.dylib'), 'macos': mac_ver()[0],
             'runner_sha256': digest(self.runner), 'profile_sha256': digest(self.profile),
+            'precompile_mode': PRECOMPILE_MODE,
         } if production else None
         self.runtime_candidates = runtime_candidates or {}
         self.archive_dir = work / 'acquired'
@@ -229,6 +262,7 @@ class CapsuleRun:
         except (ValueError, OSError):
             status = 'registry_changed'
         return {'status': status, 'wall_seconds': round(elapsed, 3), 'cpu_seconds': round(cpu_seconds()-cpu, 3),
+                **({'mode': PRECOMPILE_MODE} if phase == 'precompile' else {}),
                 'depot_delta_bytes': allocated_bytes(job / 'depot') - bytes_before,
                  'job_allocated_bytes': allocated_bytes(job), 'job_disk_limit_bytes': JOB_DISK_LIMIT,
                 'manifest_before': before, 'manifest_after': after}
@@ -269,6 +303,8 @@ class CapsuleRun:
         return None
 
     def archive(self, tree, url, expected_digest=None):
+        coordinate = {'kind': 'artifact' if expected_digest else 'publisher_source',
+                      'tree': tree, 'source': url, 'sha256': expected_digest}
         candidates = [archive_path(directory, tree)
                       for directory in (self.root / 'release-trees', *self.archive_caches, self.archive_dir)]
         for path in candidates:
@@ -278,7 +314,8 @@ class CapsuleRun:
             if (not expected_digest or sha256(data).hexdigest() == expected_digest) and archive_tree(data) == tree:
                 return path, sha256(data).hexdigest(), 'verified_local_archive'
         if not self.allow_fetch:
-            raise Unsupported(f'archive_unavailable: {tree}')
+            raise Unsupported(f'archive_unavailable: {tree}', blocked_archive=coordinate,
+                              reason_code='archive_fetch_disabled')
         if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
             raise RuntimeError('disk_floor')
         storage = url.startswith('https://storage.julialang.net/')
@@ -291,10 +328,12 @@ class CapsuleRun:
                     raise Unsupported('archive_redirect')
                 data = response.read(COMPRESSED_LIMIT + 1)
         except URLError as error:
-            raise Unsupported(f'archive_unavailable: {tree}: {error.reason}') from error
+            raise Unsupported(f'archive_unavailable: {tree}: {error.reason}', blocked_archive=coordinate,
+                              reason_code='archive_unavailable') from error
         self.downloaded += len(data)
         if len(data) > COMPRESSED_LIMIT or self.downloaded > SOURCE_BUDGET:
-            raise Unsupported('archive acquisition limit')
+            reason_code = 'archive_wire_limit' if len(data) > COMPRESSED_LIMIT else 'tranche_download_limit'
+            raise Unsupported('archive acquisition limit', blocked_archive=coordinate, reason_code=reason_code)
         checksum = sha256(data).hexdigest()
         if (expected_digest and checksum != expected_digest) or archive_tree(data) != tree:
             raise ValueError(f'archive proof mismatch: {tree}')
@@ -303,11 +342,11 @@ class CapsuleRun:
             output.write(data)
         return path, checksum, 'verified_bounded_fetch'
 
-    def stage_input(self, archive, checksum, tree):
+    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT):
         if allocated_bytes(self.sealed, self.archive_dir) + TREE_LIMIT > SOURCE_BUDGET:
             raise Unsupported('sealed input allocation limit')
         staging = Path(tempfile.mkdtemp(prefix='stage-', dir=self.archive_dir)) / tree
-        stage_archive(archive, staging, checksum, tree)
+        stage_archive(archive, staging, checksum, tree, limit=limit)
         return staging
 
     def source(self, entry, slug):
@@ -318,10 +357,28 @@ class CapsuleRun:
         path = self.sealed / 'packages' / name / slug
         if key not in self.source_receipts:
             url = f'https://storage.julialang.net/package/{uuid}/{tree}'
-            archive, checksum, cache = self.mirror_source(uuid, tree) or self.archive(tree, url)
+            store = self.root / 'release-trees'
+            registry = self.origins[uuid][0].name if uuid in self.origins else None
+            receipt = store / 'receipts' / f'{uuid}-{registry}-{tree}.json'
+            proof = json.loads(receipt.read_text()) if receipt.is_file() else {}
+            limit = COMPRESSED_LIMIT
+            if ((proof.get('uuid'), proof.get('registry'), proof.get('version'), proof.get('tree'))
+                    == (uuid, registry, version, tree) and receipt_limit(proof) > COMPRESSED_LIMIT):
+                archive = receipt_archive_path(store, proof)
+                if not archive:
+                    raise ValueError(f'{name}: reviewed local archive unavailable')
+                checksum, cache, limit = proof['archive_sha256'], proof['custody_bound'], receipt_limit(proof)
+            else:
+                try:
+                    archive, checksum, cache = self.archive(tree, url)
+                except Unsupported as error:
+                    fallback = self.mirror_source(uuid, tree) if str(error).startswith('archive_unavailable:') else None
+                    if not fallback:
+                        raise
+                    archive, checksum, cache = fallback
             if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
                 raise RuntimeError('disk_floor')
-            staging = self.stage_input(archive, checksum, tree)
+            staging = self.stage_input(archive, checksum, tree, limit=limit)
             declared = package_project(staging)
             if not declared:
                 raise Unsupported(f'{name}: missing project declaration')
@@ -329,14 +386,17 @@ class CapsuleRun:
             if ((fields.get('name'), fields.get('uuid')) != (name, uuid)
                     or normalized_version(fields.get('version')) != normalized_version(version)):
                 raise ValueError(f'{name}: package project identity mismatch')
-            special = [p for p in ('.pkg/select_artifacts.jl', '.pkg/platform_augmentation.jl', 'deps/build.jl') if (staging / p).is_file()]
-            if special:
-                raise Unsupported(f'{name}: package code required for {", ".join(special)}')
+            self.guard_source_scripts(key, staging)
             path.parent.mkdir(parents=True, exist_ok=True)
             staging.rename(path)
             self.source_receipts[key] = {'name': name, 'uuid': uuid, 'version': version, 'tree': tree,
                                          'archive_sha256': checksum, 'archive_bytes': archive.stat().st_size, 'cache': cache}
         return path, self.source_receipts[key]
+
+    def guard_source_scripts(self, coordinate, source):
+        special = [p for p in ('.pkg/select_artifacts.jl', '.pkg/platform_augmentation.jl', 'deps/build.jl') if (source / p).is_file()]
+        if special:
+            raise Unsupported(f'{coordinate[0]}: package code required for {", ".join(special)}')
 
     def artifact(self, tree, checksum, declared_url):
         if not HEX40.fullmatch(tree) or not HEX64.fullmatch(checksum):
@@ -355,18 +415,22 @@ class CapsuleRun:
                                             'cache': cache, 'archive_bytes': archive.stat().st_size}
         return self.artifact_receipts[key]
 
-    def stage(self, job, request, report=None):
+    def prove_manifest(self, job, request):
         entries = manifest_entries(job)
+        stdlib = self.shipped / 'stdlib' / 'v1.13'
+        overlap = {entry['uuid'] for entry in entries if entry['uuid'] in self.overlapping_uuids
+                   and not matches_shipped_manifest_entry(entry, entries, stdlib)}
+        if overlap:
+            raise RegistryOverlap(overlap)
         exact = [entry for entry in entries if 'git-tree-sha1' in entry]
         shipped = len(entries) - len(exact)
-        if report is not None:
-            report['closure'] = {'total_entries': len(entries), 'publisher_sources': len(exact),
-                                 'verified_shipped_entries': shipped, 'source_limit': MAX_SOURCE_CLOSURE}
-        if len(exact) > MAX_SOURCE_CLOSURE:
-            raise Unsupported('source closure above bounded pilot size')
+        authorities = []
         for entry in entries:
             if {'path', 'repo-url', 'repo-rev'} & entry.keys():
                 raise Unsupported(f'{entry["name"]}: non-registry manifest source')
+            if self.full_registry and 'git-tree-sha1' not in entry:
+                if not matches_shipped_manifest_entry(entry, entries, stdlib):
+                    raise ValueError(f'{entry["name"]}: closure differs from shipped Project')
             if self.production and 'git-tree-sha1' in entry:
                 registry, relative = self.origins[entry['uuid']]
                 versions = (registry / relative / 'Versions.toml').resolve()
@@ -375,13 +439,37 @@ class CapsuleRun:
                 release = tomllib.loads(versions.read_text())[entry['version']]
                 if release['git-tree-sha1'] != entry['git-tree-sha1'] or release.get('yanked'):
                     raise ValueError(f'{entry["name"]}: closure differs from non-yanked registry release')
+                authorities.append({'name': entry['name'], 'uuid': entry['uuid'], 'version': entry['version'],
+                                    'tree': entry['git-tree-sha1'], 'registry': registry.name,
+                                    'registry_sha256': self.registries[registry]})
         if not any(spec(entry) == request for entry in exact):
             raise ValueError('Manifest lacks exact requested package')
+        return exact, shipped, authorities
+
+    def stage(self, job, request, report=None):
+        exact, shipped, authorities = self.prove_manifest(job, request)
+        if report is not None:
+            report['closure'] = {'total_entries': len(exact) + shipped, 'publisher_sources': len(exact),
+                                 'verified_shipped_entries': shipped, 'source_limit': MAX_SOURCE_CLOSURE}
+            if self.full_registry:
+                if self.production.get('scope') in {FULL_REGISTRY_SCOPE, CURRENT_FULL_REGISTRY_SCOPE}:
+                    expected = report['request']['registry_uuid']
+                    if not any(row['uuid'] == request[1] and row['registry'] == expected for row in authorities):
+                        raise ValueError('Requested registry differs from resolved root authority')
+                report['registry_authorities'] = authorities
+        if len(exact) > MAX_SOURCE_CLOSURE:
+            raise Unsupported('source closure above bounded pilot size', reason_code='source_closure_limit')
         slugs = dict(line.split('\t') for line in (job / 'slugs.tsv').read_text().splitlines())
         rows, proof = [], []
         exact.sort(key=lambda entry: (entry['uuid'] != request[1], entry['name']))
         for entry in exact:
             path, receipt = self.source(entry, slugs[entry['uuid']])
+            if entry['uuid'] == request[1] and report and 'archive_sha256' in report['request']:
+                expected = report['request']
+                project_blob = git_object(b'blob', package_project(path).read_bytes()).hex()
+                if (receipt['archive_sha256'], project_blob) != (expected['archive_sha256'], expected['project_blob']):
+                    raise ValueError('Root archive or Project blob differs from the source-ready queue')
+                receipt = {**receipt, 'project_blob': project_blob}
             rows.append((entry['name'], entry['uuid'], entry['git-tree-sha1'], str(path)))
             proof.append(receipt)
         table = write_table(job / 'packages.tsv', rows)
@@ -405,14 +493,20 @@ class CapsuleRun:
                 reason = re.search(r'unsupported artifact (?:platform|without download): [^\n]+', message)
                 report['status'] = 'artifact_metadata_failed'
                 if reason:
-                    report.update(status='unsupported', reason=reason[0])
+                    code = 'artifact_platform_unavailable' if 'artifact platform:' in reason[0] else 'artifact_download_undeclared'
+                    report.update(status='unsupported', reason=reason[0], reason_code=code)
                 return None
-            artifact_rows = [line.split('\t')[1:] for line in (job / 'artifacts.log').read_text().splitlines()
-                             if line.startswith('artifact\t')]
+            artifact_log = (job / 'artifacts.log').read_text().splitlines()
+            report['deferred_lazy_artifacts'] = [
+                line.split('\t', 2)[1:] for line in artifact_log if line.startswith('deferred_lazy_artifact\t')]
+            artifact_rows = [line.split('\t')[1:] for line in artifact_log if line.startswith('artifact\t')]
+            artifact_phase = report['phases']['artifacts']
+            artifact_phase.update(status='materialization_pending', metadata_status='verified')
             for tree, checksum, url in sorted({tuple(row) for row in artifact_rows}):
                 report['artifacts'].append(self.artifact(tree, checksum, url))
             write_table(job / 'artifacts.tsv', [(artifact['tree'], str(self.sealed / 'artifacts' / artifact['tree']))
                                                 for artifact in report['artifacts']])
+            artifact_phase.update(status='verified', materialized=len(report['artifacts']))
             report['status'] = 'verified'
             for phase in phases:
                 result = self.phase(job, phase, table)
@@ -432,11 +526,12 @@ class CapsuleRun:
                             report['phases'][observed_phase] = {
                                 'status': 'verified', 'evidence': 'reused',
                                 'manifest_after': row['phases'][observed_phase]['manifest_after'],
+                                **({'mode': PRECOMPILE_MODE} if observed_phase == 'precompile' else {}),
                             }
                         break
                 if phase == 'load':
                     cache = report['phases'].get('precompile', {}).get('status')
-                    result['cache_mode'] = ('root_cache_generated' if cache == 'verified' else
+                    result['cache_mode'] = ('pkg_strict_cache_generated' if cache == 'verified' else
                                             'partial_cache_after_precompile_failure' if cache else 'fresh_job_depot')
                 if result['status'] != 'verified':
                     if report['status'] == 'verified':
@@ -447,11 +542,14 @@ class CapsuleRun:
                     break
             return target
         except Unsupported as error:
-            report.update(status='unsupported', reason=str(error))
+            report.update(status='unsupported', reason=str(error), **error.details)
         except (ValueError, KeyError, EOFError, tarfile.TarError) as error:
             report.update(status='source_or_manifest_proof_failed', reason=str(error))
         except (OSError, RuntimeError) as error:
             report.update(status='runtime_job_error', reason=str(error))
+        artifact_phase = report['phases'].get('artifacts', {})
+        if artifact_phase.get('status') == 'materialization_pending':
+            artifact_phase['status'] = 'materialization_failed'
         return None
 
     def save_job(self, job, report):
@@ -466,8 +564,10 @@ class CapsuleRun:
         return self.phase(batch, 'resolve', table, include_sources=False)
 
 
-def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None, alternate=None, runtime_candidates=None):
-    runner = CapsuleRun(root, work, fingerprint, fetch, archive_caches, registry, production, alternate, runtime_candidates)
+def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
+        alternate=None, runtime_candidates=None, *, resolver_registries=()):
+    runner = CapsuleRun(root, work, fingerprint, fetch, archive_caches, registry, production, alternate, runtime_candidates,
+                        overlap_experiment=bool(resolver_registries), resolver_registries=resolver_registries)
     verify_job = prepare_job(work, 'fence')
     verify_policy(runner.prefix(verify_job), runner.sealed, verify_job, work / 'sibling-marker', private_env(verify_job))
     begin = monotonic()
@@ -496,7 +596,7 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
         results.append(report)
         if not (job / 'resolved.txt').is_file():
             refusal = job / 'resolver-rejection.txt'
-            report['status'] = (('resolver_rejected' if alternate else 'general_resolver_rejected')
+            report['status'] = (('resolver_rejected' if alternate or resolver_registries else 'general_resolver_rejected')
                                 if refusal.is_file() else 'resolver_job_error')
             unsupported = job / 'unsupported-dependency.txt'
             if unsupported.is_file():
@@ -530,7 +630,8 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
                     continue
                 test_proof = {'test_project': {'path': str(test_project.relative_to(source)), 'sha256': digest(test_project)}}
             fixed = write_table(test / 'fixed.tsv', [spec(e) for e in manifest_entries(job) if 'git-tree-sha1' in e])
-            tested = {'job': str(test.relative_to(work)), 'phases': {}, 'requested_phases': ['install', 'test'], **test_proof}
+            tested = {'request': row, 'job': str(test.relative_to(work)), 'phases': {},
+                      'requested_phases': ['install', 'test'], **test_proof}
             report['upstream_test'] = tested
             tested['resolve'] = runner.resolve(test_resolver, [(test, fixed, test_project or package_project(source))])
             if (test / 'resolved.txt').is_file():
@@ -546,6 +647,15 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
                'requests_per_hour': round(len(results) * 3600 / elapsed, 2), 'completed': dict(Counter(x['status'] for x in results)),
                'downloaded_bytes': runner.downloaded, 'sealed_allocated_bytes': allocated_bytes(runner.sealed),
                'julia_launcher_sha256': digest(runner.julia / 'bin/julia'), 'registry_archive': registry, 'alternate_registry_archive': alternate}
+    if resolver_registries:
+        if 'registry_generation' in production:
+            receipt['registry_generation'] = production['registry_generation']
+        receipt['registry_set_sha256'] = production['registry_set_sha256']
+        receipt['registry_count'] = 1 + len(resolver_registries)
+        if production.get('scheduled_tail') is True:
+            receipt['scheduled_tail'] = True
+        receipt['peak_process_limit'] = 2
+        receipt['allocated_bytes'] = allocated_bytes(work)
     partial = work / 'receipt.partial'
     partial.write_text(json.dumps(receipt, indent=2) + '\n')
     partial.replace(work / 'receipt.json')

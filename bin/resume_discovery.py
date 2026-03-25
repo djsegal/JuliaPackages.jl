@@ -11,6 +11,8 @@ import sys
 import time
 
 
+from confirm_forges import archive_origins
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_root", type=Path)
@@ -38,6 +40,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+
+        archive_origins(cache / "discovery")
 
         # Cached verification progresses independently of remote search pagination.
         for forge in ("gitlab", "codeberg"):
