@@ -84,10 +84,15 @@ def matches_shipped_manifest_entry(entry, entries, stdlib):
         return False
     declared = fields.get('deps', {})
     dependencies = entry.get('deps', [])
-    if set(declared) != set(dependencies) or isinstance(dependencies, dict) and dependencies != declared:
+    allowed = fields.get('weakdeps', {}) | declared
+    names = set(dependencies)
+    if not declared.keys() <= names <= allowed.keys():
+        return False
+    expected = {name: allowed[name] for name in names}
+    if isinstance(dependencies, dict) and dependencies != expected:
         return False
     realized = {(package['name'], package['uuid']) for package in entries}
-    return all((name, uuid) in realized for name, uuid in declared.items())
+    return expected.items() <= realized
 
 
 def runtime_identity(report, environment):

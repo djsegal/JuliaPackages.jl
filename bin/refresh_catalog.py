@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from advisory_feed import projection_path, refresh as refresh_advisories
 from catalog_release import compress, write_checksum
 from catalog_snapshots import retain
-from compose_catalog import (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X, PUBLISHER_SUITES, SELECTED_ASSERTION, ACADEMIC_REGISTRY, ADVISORY_INPUT, ALTERNATE_SOURCE_HISTORY, CITATION_INPUT, DOCUMENTATION_INPUT, FIXTURE_EXCLUSIONS, PARTIAL_REGISTRY, PROJECT_INPUTS, PROJECT_SCOPE_REVIEWS, REGISTRY_REDIRECTS, RELEASE_PURPOSE_INPUT, SHARED_PURPOSE_REVIEWS,
+from compose_catalog import (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X, EDITORIAL_Y, EDITORIAL_Z, EDITORIAL_ZA, EDITORIAL_ZB, PUBLISHER_SUITES, SELECTED_ASSERTION, ACADEMIC_REGISTRY, ADVISORY_INPUT, ALTERNATE_SOURCE_HISTORY, CITATION_INPUT, DOCUMENTATION_INPUT, FIXTURE_EXCLUSIONS, PARTIAL_REGISTRY, PROJECT_INPUTS, PROJECT_SCOPE_REVIEWS, REGISTRY_REDIRECTS, RELEASE_PURPOSE_INPUT, SHARED_PURPOSE_REVIEWS,
                              PUBLISHER_MANUALS, PUBLISHER_MIGRATIONS, README_SOURCE_REVIEWS, REGISTRY_SOURCE_CHECKS, REVIEWED_LABELS, REVIEWED_SOURCE_HISTORY, STABLE_RNG_RUNTIME,
                              RECOVERED_REGISTRY_SOURCES, SOURCE_RELATIONSHIPS, STDLIB_INPUTS, STDLIB_LABEL_INPUT, STDLIB_PURPOSE, STDLIB_EXAMPLE_INPUTS, TAR_EXAMPLE_INPUTS)
 from github_catalog import repositories
@@ -192,6 +192,8 @@ def publish(root, *, wait=False, passage_catch_up=None):
             rails = SCRIPTS.parent.parent / "julia_packages"
             stats = refresh_passages(root, root / "catalog.jsonl", rails, limit=passage_catch_up,
                                      missing=passage_gaps(rails), current_only=True)
+            if stats.get("attempts") == 0 and summary.get("passage_corpus", {}).get("catalog_revision") == snapshot:
+                return
             summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
             save_summary(root, snapshot, summary)
             print(json.dumps(summary["passage_corpus"], sort_keys=True), flush=True)
@@ -231,6 +233,11 @@ def publish(root, *, wait=False, passage_catch_up=None):
                                        EDITORIAL_W / "publisher-descriptions.jsonl") if path.is_file())
         inputs.extend(path for name in ("release-descriptions", "release-purpose", "publisher-source-tests", "citation-metadata")
                       if (path := EDITORIAL_X / f"{name}.jsonl").is_file())
+        inputs.extend(path for name in ("release-descriptions", "release-purpose")
+                      if (path := EDITORIAL_Y / f"{name}.jsonl").is_file())
+        inputs.extend(path for directory in (EDITORIAL_Z, EDITORIAL_ZA, EDITORIAL_ZB)
+                      for name in ("release-descriptions", "release-purpose", "publisher-descriptions")
+                      if (path := directory / f"{name}.jsonl").is_file())
         inputs.extend(path for path in (SELECTED_ASSERTION, *PUBLISHER_SUITES) if path.is_file())
         inputs.extend(path for path in (WARM_IMPORT, BLOCKSPARSEARRAYS_TEST) if path.is_file())
         for pilot, manifest, *_ in MANIFEST_PILOTS:
@@ -371,9 +378,13 @@ def publish_coverage(root, catalog, rails, generation, snapshot, *, base_summary
 
 
 def passage_task(rails, task):
+    seconds = 180 if task == "passage_coverage" else 90
+    options = os.environ.get("PGOPTIONS", "")
+    # Bound reads on the server as well as the client so a timed-out task releases PostgreSQL I/O.
+    environment = dict(os.environ, PGOPTIONS=f"{options} -c statement_timeout={seconds * 1000}".strip())
     return json.loads(subprocess.check_output(
         ["/bin/sh", "-c", '. ./bin/dev_env.sh && exec bundle exec rails "$1"', "rails", f"catalog:{task}"],
-        cwd=rails, text=True, timeout=90,
+        cwd=rails, text=True, timeout=seconds + 60, env=environment,
     ))
 
 
@@ -411,13 +422,16 @@ def summarize(root, catalog, generation, snapshot):
 def refresh_summary(root, catalog, generation, snapshot, stats=None, *, base_summary=None):
     summary = base_summary if base_summary is not None else summarize(root, catalog, generation, snapshot)
     rails = SCRIPTS.parent.parent / "julia_packages"
+    previous = next((corpus for path in (coverage_path(root, snapshot), root / "catalog-summary.json")
+                     if (corpus := read_json(path).get("passage_corpus"))
+                     and corpus.get("catalog_revision") == snapshot), {})
     try:
-        summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
+        if previous and stats and stats.get("attempts") == 0:
+            summary["passage_corpus"] = previous
+        else:
+            summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
     except (subprocess.SubprocessError, json.JSONDecodeError) as error:
         print(f"Passage coverage measurement failed: {error}", file=sys.stderr)
-        previous = next((corpus for path in (coverage_path(root, snapshot), root / "catalog-summary.json")
-                         if (corpus := read_json(path).get("passage_corpus"))
-                         and corpus.get("catalog_revision") == snapshot), {})
         if previous:
             summary["passage_corpus"] = {**previous, "refresh_status": "retained_after_measurement_failure"}
     save_summary(root, snapshot, summary)

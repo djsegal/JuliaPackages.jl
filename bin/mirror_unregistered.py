@@ -97,10 +97,12 @@ def main():
                     eligibility["unknown_size_uuid_observations"] += 1
                 elif size > 32768:
                     eligibility["large_uuid_observations"] += 1
+            exact_sha256 = bool(args.uuid and all(re.fullmatch(r"[a-f0-9]{64}", value or "") for value in (
+                commit, row.get("project_blob"), row.get("module_oid"))))
             if (row["registrations"] or row.get("status") != "verified" or not origin or origin in registered or origin in seen
                     or forge.get("isPrivate") is not False or github_repo(url) != origin
                     or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", url)
-                    or not re.fullmatch(r"[a-f0-9]{40}", commit) or type(size) is not int or size < 0):
+                    or not (re.fullmatch(r"[a-f0-9]{40}", commit) or exact_sha256) or type(size) is not int or size < 0):
                 continue
             if args.large_sample and (row.get("source_authority") or row.get("stdlib") or
                                       not re.fullmatch(r"[a-f0-9]{40}", row.get("module_oid") or "")):
@@ -112,7 +114,7 @@ def main():
                             "budget_kib": max(256 if args.uuid else 128, 2 * size)}
                     if args.large_sample or args.uuid:
                         pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
-                                    module_oid=row["module_oid"],
+                                    module_oid=row.get("module_oid") or (project.get("module") or {}).get("blob"),
                                     project_sha256=row.get("project_sha256") or project.get("sha256"),
                                     project_blob=row.get("project_blob") or project.get("project_blob"))
                     choices.append(pick)
@@ -149,6 +151,9 @@ def main():
                 if identity not in attempts or attempts[identity][0] < stamp:
                     attempts[identity] = (stamp, result["status"], result.get("budget_kib", 0))
 
+        with os.scandir(dest) as entries:
+            partial_keys = {entry.name[:64] for entry in entries if entry.name.endswith(".partial.git")}
+
         def available(row):
             key = sha256(row["url"].encode()).hexdigest()
             if (dest / f"{key}.git").is_dir():
@@ -165,7 +170,7 @@ def main():
                     return True
                 return (outcome == "disk_floor" or
                         outcome == "timeout" and due)
-            return not any(dest.glob(f"{key}*.partial.git"))
+            return key not in partial_keys
 
         picks = []
         queues = []

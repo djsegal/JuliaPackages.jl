@@ -4,6 +4,20 @@ The current taxonomy has independent subjects for mathematics, statistics and ma
 
 `label_review.tsv` records human-readable judgments against package README evidence. The exporter adds the README URL and Git blob hash from the cached host response. A registry record with the JLL package suffix and a dependency on the registered JLLWrappers or LazyJLLWrappers UUID earns a separate operational label. Its evidence records the registry revision and dependency ranges that establish packaging history. Exact release archives can additionally identify the source format, declared platforms, and products shared across platform declarations. The wrapped library's subject requires a separate review.
 
+## Multi-label rule
+
+A package gets a category/subcategory pair when its own docs, README, exports or exact wrapped product present that capability as something a user would come to the package for. Interface conformance alone (implements Tables.jl, AbstractArray, plotting recipes for its own types) is not a label unless the package documents it as a primary feature. JLL packages take the pairs of the wrapped library's documented capabilities. Dependencies stay context only.
+
+Before assigning pairs, inventory capabilities from the package's documentation index headings and README feature lists. Group exported names by purpose and look up unfamiliar names in the package source. For JLLs, match the exact declared products to the upstream documentation and inventory the capabilities those products provide. Compare each inventory entry with the taxonomy, record every supported pair, and cite the source lines that establish it.
+
+- Trajectories exports `interpolate`, `Linear`, `Left`, and `Right`, so it earns Mathematics / Interpolation. Its README mentions Tables.jl compatibility as conformance for its trajectory type, so the interface mention adds no pair.
+- Avro presents its column and row APIs as a feature and documents projection, typed decoding, and bounded-memory streaming. It earns Data and I/O / Tabular interfaces and Data and I/O / Streams, alongside its serialization capability.
+- HYPRE_jll ships HYPRE, whose README advertises sparse solvers for massively parallel computers. It earns Developer tools / Parallel computing alongside Mathematics / Numerical linear algebra. The package's MPI dependencies supply context for these claims.
+
+For the source lines and decisions, see the [frozen-sample adjudication](../data/label-shards/1391c/adjudication.jsonl).
+
+Give a pair only if a user browsing that subcategory, looking for a package to use, would be glad to find this one listed there. That means the package's docs or README present the capability as something to use it for. The following do not count by themselves: methods used internally, data structures used internally, file formats touched only in passing, the implementation language, the wrapper mechanism, generic statistics on its own outputs, or the domain of its example data. `Language bindings` applies only when the package's purpose is exposing another language's library. `Examples and tutorials` applies only when the package's purpose is examples. JLLs take the pairs of the wrapped library's documented uses under the same test.
+
 ## Historical spot check
 
 Eleven additional names were reviewed against their READMEs before checking the old curated table. Eight had a historical row. Six of eight agreed at the subject level after mapping old API, DevOps, Optimization, and Probability & Statistics headings to the current equivalents. Three of eight agreed at the subcategory level after mapping Python to language bindings, Regression to regression models, and Densities to density estimation. Three packages had no old label to compare. OffsetArrays and CategoricalArrays were broad mathematics matches historically and now describe array representations. The old Integral Equation label for ForwardDiff and the Packaging label for Compat also differ from the current README evidence.
@@ -141,3 +155,35 @@ The GNU Fortran wrapper's exact JLL manifest declares the compiler executable. T
 Sample a fixed cohort of up to 200 known package repositories with local histories at their cataloged commit. Inspect at most four standalone package or benchmark manifests per repository and cap each read at 512 KiB. Parse TOML without evaluating Julia. Record missing commits, missing files, parse limits, explicit public Git claims, already cataloged UUIDs, distinct candidates, and verified additions. Report embedded notebook manifests as a separate sample.
 
 Keep the consumer UUID, commit, file path and blob alongside the dependency UUID, URL, subdirectory, revision, version and tree. Compare the dependency against the active registry and the catalog by UUID and origin. Require the exact dependency tree and its Project identity, then independently verify the current public Project and named module. Record upstream and fork roles when only the fork supplies the UUID. Hold fixture projects, private URLs, ambiguous origins and unproven source relationships. Use the reviewed discovery stage with one row per verified UUID and origin, a tracked input hash, and a before/after UUID comparison. The guarded unregistered mirror accepts explicitly selected catalog UUIDs within its normal size bands. The package page can link a verified benchmark manifest with its own historical version and tree.
+
+## Required recall pass
+
+After assigning the first label set, review each package again. Walk every top-level category in `data/taxonomy.toml` in order and ask which capabilities a user would come to this package for. Use package-local documentation headings, feature lists, public exports, and documentation for the exact products declared by JLL wrappers. When the packet has excerpts, seek the fuller package-local README and documentation index using `bin/fetch_label_evidence.py` within its existing request limits.
+
+Apply the [Multi-label rule](#multi-label-rule) to each candidate. Add every supported pair with its source line, revision, and rationale. Preserve all earlier pairs during this pass. Record source gaps, validate the resulting batch, and freeze its labels before scoring. Give three independent Astra runs the same ruling and evidence inline with the lane labels hidden.
+
+## Consensus continuation gate
+
+On a fresh blind 50, include a package's category/subcategory pair in the consensus gold when at least two of the three Astra grades assign it. Exclude the operational Binary artifacts pair. Compute pair precision and recall across the sample by counting package/pair assignments. Score each judge against a separate majority reference built from the other two Astra grades and the frozen lane labels, then take the mean of those three recall scores.
+
+Continue only if lane pair precision is at least 0.90 against the three-Astra gold and lane recall against that gold is at most 0.05 below mean judge recall. This replaces the earlier 80% single-grade exact subject-set target. Record exact subject-set agreement alongside the pair scores as a diagnostic. See the [seed-1393 calibration](../data/label-shards/1391e/consistency.json).
+
+## Astra package judgments and Fable gate
+
+For lane A beginning with 1391f, Astra grades 1–50 UUIDs per fresh call. Give the judge the taxonomy and package evidence inline, with prior labels hidden. `bin/review_label.py` accepts JSONL packets with a UUID, name, evidence attempts, optional context, and an evidence array of source line locators, revisions, and text. It checks citation IDs against the supplied lines for each UUID and writes `astra_evidence_review` records. Beginning with 1391h, a parse failure stops the batch and preserves the reply for inspection. Use one Astra call per group of up to 50 UUIDs.
+
+Before the rollout, give Fable the same inline evidence for a fresh seed-1394 sample of 50 pilot UUIDs, excluding earlier samples and hiding the Astra grades. Count topical package/pair assignments across all 50 to measure precision and recall. Record exact subject-set agreement and all disagreements. Both pair scores must reach 0.85 to continue. A score below 0.75 triggers a stop with examples of the disagreement classes. Repeat the check every 5,000 rollout UUIDs.
+
+## Three-family continuation gate
+
+Beginning with 1391g, apply the browse test to every proposed pair, including during the recall pass. Draw 50 pilot UUIDs with seed 1395, excluding earlier samples. Freeze Sol's grades before exposing the other judges' grades. Give Sol, Astra, and Fable identical inline evidence and the same prompt, with tools unused and production labels hidden. A pair enters gold with at least two votes. For each judge's separate comparison, use the pairs both other judges assign.
+
+## Shard 0–7 continuation gate
+
+The owner ruling of December 12, 2026 supersedes the earlier thresholds for shard 0–7. Continue when production pair precision and recall both reach 0.85 (rule a), or when precision reaches 0.80 and recall reaches 0.90 (rule b). The owner accepts rule b because single judges fall below that threshold and an extra sibling subcategory costs a browsing user little.
+
+Use seed 1395 for development only. Verify the frozen prompt and production filter against a fresh seed-1396 sample of 50 UUIDs, excluding earlier samples. Freeze Sol's blind grade before one Fable call and one Astra call. All three judges receive the same inline evidence and prompt and use no tools. The production filter applies only to production records. Record exact subject-set agreement alongside pair scores.
+
+The `high-confidence-siblings-v1` filter keeps the highest-confidence pair per subject, breaking ties in the original response order. Additional pairs in that subject require high confidence. The browse-test prompt stays at its 1391g revision. [Dev scores and pilot replay](../data/label-shards/1391h/dev.json)
+
+Write `VERIFIED` with the prompt SHA-256 and filter ID after a pass. Repeat the check on 50 fresh UUIDs every 5,000 rollout UUIDs and stop whenever the gate fails. On seed 1396, precision below 0.75 or recall below 0.85 triggers the kill rule. Report the disagreement classes and provide up to five examples of each.

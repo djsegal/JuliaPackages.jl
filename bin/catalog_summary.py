@@ -20,6 +20,37 @@ from reviewed_intake import reviewed_archived_origin, staged_paths, staged_rows
 from storage_guard import FLOOR
 
 PRIOR_GITHUB_SHORTFALLS = Path(__file__).resolve().parents[1] / "data/github-leaf-reconciliation.json"
+LINKED_SOURCE_SCOPES = {
+    "discourse": ("Julia Discourse", "First three Package Announcements pages, up to eight topic refreshes"),
+    "joss": ("Journal of Open Source Software", "First two pages of the Julia paper listing"),
+    "juliacon_proceedings": ("JuliaCon Proceedings", "Up to 12 pages of published proceedings"),
+    "juliacon_schedule": ("JuliaCon schedule", "2024–2026 conference schedules"),
+    "sourcehut": ("SourceHut", "First two pages each for Julia and .jl project searches"),
+    "zenodo": ("Zenodo", "First two pages of software records with Julia keywords"),
+}
+
+
+def linked_discovery(root):
+    sources = {}
+    for path in sorted((root / "maintenance").glob("linked-discovery-*.json"), reverse=True):
+        try:
+            receipt = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        for key, (name, scope) in LINKED_SOURCE_SCOPES.items():
+            observation = receipt["sources"].get(key)
+            if not observation:
+                continue
+            checked_at = receipt["observed_at"]
+            source = sources.setdefault(key, {"name": name, "scope": scope, "checked_at": checked_at,
+                                              "status": observation["status"]})
+            if observation["status"] == "observed" and "last_success" not in source:
+                source["last_success"] = {"checked_at": checked_at, "repository_link_pairs": observation["links"]}
+                if listing_time := observation.get("listing_fetched_at"):
+                    source["last_success"]["listing_fetched_at"] = listing_time
+        if all("last_success" in sources.get(key, {}) for key in LINKED_SOURCE_SCOPES):
+            break
+    return sources
 
 
 def build_summary(inventory, queue, julia, results, history):
@@ -400,6 +431,7 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                                for uuid, archive, checksum in sorted(revisions)],
         "evidence_coverage": coverage,
         "discovery": discovery,
+        "linked_discovery": linked_discovery(root),
         "pkgeval": list(upstream.values()),
         "mirror": {"inventory": inventory.name, "eligible": sum(value for (_, key), value in mirror.items() if key == "eligible"),
                    "verified_bare": sum(value for (_, key), value in mirror.items() if key == "verified_bare"),

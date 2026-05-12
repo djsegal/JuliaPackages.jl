@@ -4,6 +4,7 @@ import argparse
 import fcntl
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -169,9 +170,18 @@ def prepare_registries(root, depot, registries, shared):
 
 
 def allocated_bytes(*paths):
-    sizes = subprocess.check_output(["du", "-sk", *map(str, paths)], text=True)
-    return sum(int(line.split(maxsplit=1)[0]) * 1024 for line in sizes.splitlines())
-
+    command = ["du", "-sk", *map(str, paths)]
+    environment = {**os.environ, "LC_ALL": "C"}
+    for attempt in range(3):
+        try:
+            measurement = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as error:
+            diagnostics = error.stderr.splitlines() if error.stderr else []
+            interrupted = diagnostics and all(line.endswith(": Interrupted system call") for line in diagnostics)
+            if error.returncode != 1 or not interrupted or attempt == 2:
+                raise
+        else:
+            return sum(int(line.split(maxsplit=1)[0]) * 1024 for line in measurement.stdout.splitlines())
 
 def record_first_tranche(path, tranche, result, elapsed, storage_paths):
     row = json.loads(result.read_text())

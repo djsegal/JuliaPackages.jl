@@ -29,6 +29,10 @@ SOURCES = {
     "2efecdb0-7a2e-456a-9eaf-01cb596ca5a1": "ProjectTorreyPines/FuseRegistry.jl",
     "c72e0888-c1c3-11e8-0741-c1bd6f46e678": "HolyLab/HolyLabRegistry",
 }
+REFRESH_ALIASES = {
+    ("1ab601d2-6f50-40ed-b955-b60aa8b1c9f1", "semiotic-ai/SemioticJLRegistry"): "ericphanson/SemioticJLRegistry",
+    ("b7e9bab0-e757-11e9-222c-cd383ab81b13", "skleinbo/JuliaRegistry"): "skleinbo/JuliaRegistry.jl",
+}
 GWDG_REGISTRY = "https://gitlab.gwdg.de/eDLS/edls-public-registry"
 GWDG_PROJECT_API = "https://gitlab.gwdg.de/api/v4/projects/41931"
 REVISION = re.compile(r"([a-f0-9]{40})\.tar\.gz\Z")
@@ -80,6 +84,9 @@ def public_repository(uuid, row):
     if source.geturl().removesuffix(".git") == GWDG_REGISTRY:
         return GWDG_REGISTRY
     repository = source.path.strip("/").removesuffix(".git") if source.hostname == "github.com" else ""
+    alias = REFRESH_ALIASES.get((uuid, repository))
+    if alias and row["archive"].startswith(alias.replace("/", "--") + "-"):
+        return alias
     if not repository and (pin := REVISION.search(row["archive"])):
         repository = row["archive"][:pin.start() - 1].replace("--", "/", 1)
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) and not {".", ".."}.intersection(repository.split("/")):

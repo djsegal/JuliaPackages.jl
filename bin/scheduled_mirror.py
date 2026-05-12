@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 import json
+from os import scandir
 from pathlib import Path
 import shutil
 import subprocess
@@ -61,8 +62,12 @@ def main():
             repos = {row["nameWithOwner"].lower(): row for name, row in observations.items() if name in wanted and row}
             reported = sum((row.get("diskUsage") or 0) * 1024 for row in repos.values())
             mirror = root / "repos"
+            present = set()
+            if mirror.is_dir():
+                with scandir(mirror) as entries:
+                    present = {entry.name for entry in entries if entry.name.endswith(".git") and entry.is_dir()}
             pending = {url for url in set(repository_urls(census))
-                       if not (mirror / (sha256(url.encode()).hexdigest() + ".git")).is_dir()}
+                       if sha256(url.encode()).hexdigest() + ".git" not in present}
             if first_pass_finished:
                 sizes = {url: row["diskUsage"] * 2048 for url in pending
                          if (name := github_repo(url)) and (row := observations.get(name))

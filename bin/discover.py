@@ -3,7 +3,7 @@
 import argparse
 from datetime import date, timedelta
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import time
@@ -96,6 +96,52 @@ def project_identity(item):
     repo_id = item.get("repository", {}).get("id")
     path = item.get("path")
     return (repo_id, path) if repo_id and path else None
+
+
+def public_project_location(item):
+    if not isinstance(item, dict):
+        return None
+    repo = item.get("repository")
+    path = item.get("path")
+    if not isinstance(repo, dict) or not isinstance(path, str) or repo.get("private") is not False:
+        return None
+    name = repo.get("full_name")
+    if (type(repo.get("id")) is not int or repo["id"] <= 0 or not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
+            or any(part in {"", ".", "..", ".git"} for part in name.lower().split("/"))
+            or any(part.lower() in {"", ".", "..", ".git"} for part in path.split("/"))
+            or "\\" in path or any(ord(char) < 32 for char in path)):
+        return None
+    project = PurePosixPath(path)
+    if project.name in {"Project.toml", "JuliaProject.toml"}:
+        return name.lower(), "" if project.parent == PurePosixPath(".") else str(project.parent)
+    return None
+
+
+def retain_project_leads(root, partition, pages):
+    directory = root / "incomplete-project-leads"
+    path = directory / f"{partition}.json"
+    observed = {}
+    timestamp = time.time()
+    for number, page in enumerate(pages, 1):
+        for item in page["items"]:
+            if public_project_location(item):
+                repo = item["repository"]
+                observed.setdefault(project_identity(item), {
+                    "repository": {key: repo[key] for key in ("id", "full_name", "private")},
+                    "path": item["path"], "page": number, "observed_at": timestamp,
+                })
+    if not observed:
+        return 0
+    current_count = len(observed)
+    if path.is_file():
+        for item in json.loads(path.read_text())["items"]:
+            observed.setdefault(project_identity(item), item)
+    directory.mkdir(exist_ok=True)
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps({"partition": partition, "items": list(observed.values())[:1000]}) + "\n")
+    partial.replace(path)
+    return current_count
 
 
 def project_page_observation(pages):
@@ -304,9 +350,10 @@ def retry_project_leaves(root, limit):
         filename, lower, upper = partition.removeprefix("github-code-").rsplit("-", 2)
         query = f"uuid filename:{filename} size:{lower}..{upper}"
         ancestry = {key: receipt[key] for key in ("parent_partition",) if key in receipt}
+        fresh = []
         try:
             first = github_search(query, 1, "code")
-            fresh = [first]
+            fresh.append(first)
             if first["total_count"] <= 1000 and not first["incomplete_results"]:
                 fresh.extend(github_search(query, page, "code")
                              for page in range(2, (first["total_count"] + 99) // 100 + 1))
@@ -330,11 +377,13 @@ def retry_project_leaves(root, limit):
                     if not (root / "coverage" / f"{child}.json").is_file():
                         coverage(root, child, "pending_reconciliation", expected_pages=1, parent_partition=partition)
                 coverage(root, partition, "split", **counts, expected_pages=receipt["expected_pages"],
-                         child_partitions=children, retry_observation={**details, "status": fresh_status}, **ancestry)
+                         child_partitions=children, retry_observation={**details, "status": fresh_status,
+                             "public_leads_observed": retain_project_leads(root, partition, fresh)}, **ancestry)
                 continue
             details["status"] = fresh_status
         except RuntimeError as error:
             details = {"failure": str(error)[:200], "status": "fetch_failed"}
+        details["public_leads_observed"] = retain_project_leads(root, partition, fresh)
         coverage(root, partition, "stale" if status == "stable" else status, **counts,
                  expected_pages=receipt["expected_pages"],
                  retained_observed_at=receipt.get("retained_observed_at", receipt["observed_at"]),

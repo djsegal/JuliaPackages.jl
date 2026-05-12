@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import time
 import tomllib
@@ -15,7 +15,7 @@ from urllib.error import URLError
 
 from confirm_project_sources import STATIC_INCLUDE, inspect_github
 from github_catalog import fetch, github_repo, repositories
-from discover import project_identity
+from discover import project_identity, public_project_location
 from github_project_paths import environment_members
 
 NEGATIVE_RECHECKS = 12
@@ -37,17 +37,16 @@ def candidates(discovery):
 
 def code_candidates(discovery):
     seen = set()
-    for path in sorted(discovery.glob("github-code-*.json"), key=lambda file: (file.stat().st_mtime_ns, file.name), reverse=True):
+    def newest(folder):
+        return sorted(folder.glob("github-code-*.json"),
+                      key=lambda file: (file.stat().st_mtime_ns, file.name), reverse=True)
+
+    for path in newest(discovery) + newest(discovery / "incomplete-project-leads"):
         for item in json.loads(path.read_text())["items"]:
-            project = PurePosixPath(item["path"])
-            repo = item["repository"]
-            identity = project_identity(item)
-            if (not project.is_absolute() and ".." not in project.parts
-                    and project.name in {"Project.toml", "JuliaProject.toml"}
-                    and repo.get("private") is False
-                    and identity and identity not in seen and re.fullmatch(r"[\w.-]+/[\w.-]+", repo["full_name"])):
+            location = public_project_location(item)
+            if location and (identity := project_identity(item)) not in seen:
                 seen.add(identity)
-                yield repo["full_name"].lower(), "" if project.parent == PurePosixPath(".") else str(project.parent)
+                yield location
 
 
 def verify_modules(observations, blob_cache):

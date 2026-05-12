@@ -14,7 +14,8 @@ SCOPE_MANIFEST = MANIFEST.parents[1] / "1377zb/staged-inputs.json"
 ARCHIVE_MANIFEST = MANIFEST.parents[1] / "1377zc/staged-inputs.json"
 EDITORIAL_MANIFESTS = [MANIFEST.parents[1] / f"{lane}/staged-inputs.json"
                        for lane in ("1377zd", "1377ze", "1377zf", "1377zg", "1377zh", "1377zi", "1377zj", "1377zk", "1377zn", "1377zo", "1377zp", "1377zq", "1377zr", "1377zs", "1377zt", "1377zu", "1377zv", "1377zwa", "1377zx", "1377zy", "1377zz")]
-IDENTITY_GROUPS = ("release_identity_conflicts", "matched_bare_projects", "publisher_aliases", "discovery_projects", "related_discovery_projects", "archived_origins")
+IDENTITY_GROUPS = ("release_identity_conflicts", "matched_bare_projects", "publisher_aliases", "discovery_projects",
+                   "related_discovery_projects", "archived_origins", "publisher_lineage")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zza/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzb/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzc/staged-inputs.json")
@@ -32,7 +33,19 @@ EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzr/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzs/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzt/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzu/staged-inputs.json")
-RELEASE_GROUPS = ("licenses", "release_purpose", "reviewed_readme_locators", "release_source_reviews")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzb/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzc/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzd/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzze/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzf/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzg/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzh/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzi/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzj/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzk/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzl/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzm/staged-inputs.json")
+RELEASE_GROUPS = ("licenses", "release_purpose", "reviewed_readme_locators", "release_source_reviews", "citation_metadata")
 DISCOVERY_GROUPS = ("release_descriptions", "legacy_binary", "local_topics", "publisher_readmes")
 SCOPE_GROUPS = ("scope_reviews", "release_topics", "release_summaries")
 HEX40 = re.compile(r"[a-f0-9]{40}")
@@ -220,6 +233,25 @@ def bare_fields(row):
     return normalized
 
 
+def merge_bare_files(existing, proof):
+    """Keep prior observations and fill missing file locators from an exact tree."""
+    for key in ("project", "test_entry"):
+        if not existing.get(key) and proof.get(key):
+            existing[key] = proof[key]
+    for key in ("license_files", "ci_configs", "documentation", "citations", "changelogs"):
+        if not proof.get(key):
+            continue
+        files = existing.setdefault(key, [])
+        by_blob = {(file["path"], file["blob"]): file for file in files}
+        for file in proof[key]:
+            identity = file["path"], file["blob"]
+            if identity not in by_blob:
+                files.append(file)
+                by_blob[identity] = file
+            elif not by_blob[identity].get("source"):
+                by_blob[identity]["source"] = file["source"]
+
+
 def match_license_files(bare, fields, observations):
     """Keep the text observation on its exact release and immutable file."""
     identifiers = {"MIT", "ISC", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"}
@@ -267,6 +299,14 @@ def add_topics(record, reviewed):
                 (record["repository"], record["subdir"]) != (row["repository"], row["subdir"])):
             continue
         for label in row["labels"]:
+            if label["method"] == "reviewed_exact_source_only_publisher_readme":
+                declarations = record.get("project_declarations") or {}
+                if (record.get("status") != "verified" or any(record.get(key) for key in (
+                        "registrations", "stdlib", "subdir", "source_authority", "readme_source_conflict"))
+                        or record["repository"] != row["repository"] or readme.get("revision") != row["commit"]
+                        or (record.get("project_blob") or declarations.get("project_blob")) != row["project_blob"]
+                        or (record.get("module_oid") or (declarations.get("module") or {}).get("blob")) != row["module_oid"]):
+                    continue
             pair = label["category"], label["subcategory"]
             source = label["source"], label["revision"]
             description = record.get("description_evidence") or {}

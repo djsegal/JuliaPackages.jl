@@ -25,7 +25,8 @@ from compose_catalog import (GENERAL, add_community_links, add_description, add_
                              apply_readme_source_review, apply_stdlib, downstream_references, project_location, resolve_discovery,
                              retain_discovered_publishers, stdlib_authorities)
 from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
-from census_capsule import normalized_version, reusable_runtime, runtime_identity
+from catalog_summary import linked_discovery
+from census_capsule import matches_shipped_manifest_entry, normalized_version, reusable_runtime, runtime_identity
 from census_offline_pilot import stage_archive
 import census_full
 from build_census import build_targets, matching_outcome, receipt_history, receipt_scope, registry_snapshot, terminal_outcome
@@ -38,11 +39,11 @@ from label_queue import changed_review, review_eligible
 from passage_pilot import ARCHIVE_EXTRACTOR_VERSION, extract_archive, prose_units, refresh_passages, text_units
 from check_manual_links import LEDGER, ScopedRedirect, candidates, in_scope, manual_scope, observed_manuals
 from registry_census import apply_registry_authority, public_url
-from recover_release_trees import (REVIEWED_LOCAL_CUSTODY, archive_tree, cache_oversize_app_declarations, cache_readme,
+from recover_release_trees import (REVIEWED_LOCAL_CUSTODY, REVIEWED_SERVER_CUSTODY, archive_tree, cache_oversize_app_declarations, cache_readme,
                                    cache_release_fields, failures, fetch, receipt_archive, staged_candidates)
 from advisory_feed import bounds, refresh as refresh_advisories
 from runtime_projection import project
-from reviewed_intake import match_license_files
+from reviewed_intake import match_license_files, merge_bare_files
 import census_general
 import confirm_forges
 import pkgeval_feed
@@ -51,6 +52,39 @@ import refresh_general
 
 
 class PipelineTest(unittest.TestCase):
+    def test_linked_discovery_retains_last_success_when_a_provider_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            maintenance = Path(root) / "maintenance"
+            maintenance.mkdir()
+            observations = [
+                ("2026-12-10T12:00:00+00:00", {"status": "observed", "links": 12,
+                                               "listing_fetched_at": "2026-12-09T12:00:00+00:00"}),
+                ("2026-12-11T12:00:00+00:00", {"status": "http_429", "links": 0}),
+            ]
+            for checked_at, observation in observations:
+                (maintenance / f"linked-discovery-{checked_at}.json").write_text(json.dumps({
+                    "observed_at": checked_at, "sources": {"discourse": observation},
+                }))
+            result = linked_discovery(Path(root))
+            self.assertEqual(list(result), ["discourse"])
+            self.assertEqual(result["discourse"]["status"], "http_429")
+            self.assertEqual(result["discourse"]["checked_at"], observations[1][0])
+            self.assertEqual(result["discourse"]["last_success"], {
+                "checked_at": observations[0][0], "repository_link_pairs": 12,
+                "listing_fetched_at": observations[0][1]["listing_fetched_at"],
+            })
+
+    def test_exact_bare_file_enrichment_is_idempotent_and_preserves_prior_locators(self):
+        manual = {"path": "docs/src/index.md", "blob": "a" * 40, "source": "first pinned source"}
+        changelog = {"path": "NEWS.md", "blob": "b" * 40, "source": "pinned changelog"}
+        existing = {"documentation": [manual.copy()], "pkg_apps": {"executables": []}}
+        proof = {"documentation": [{**manual, "source": "another commit"}], "changelogs": [changelog]}
+        merge_bare_files(existing, proof)
+        merge_bare_files(existing, proof)
+        self.assertEqual(existing, {
+            "documentation": [manual], "changelogs": [changelog], "pkg_apps": {"executables": []},
+        })
+
     def test_discourse_topic_aliases_preserve_other_evidence(self):
         repository = "https://github.com/example/Package.jl"
         record = {"uuid": "package", "repository": repository}
@@ -170,6 +204,30 @@ class PipelineTest(unittest.TestCase):
         self.assertNotEqual(normalized_version("1.19"), normalized_version("1.19.0-rc1"))
         self.assertEqual(normalized_version("v0.3.3"), normalized_version("0.3.3"))
         self.assertNotEqual(normalized_version("v0.3.3"), normalized_version("0.3.3+1"))
+
+    def test_shipped_manifest_allows_only_declared_realized_optional_edges(self):
+        project = """name = "Pkg"
+uuid = "pkg"
+version = "1.13.5"
+[deps]
+TOML = "toml"
+[weakdeps]
+REPL = "repl"
+"""
+        entry = {"name": "Pkg", "uuid": "pkg", "version": "1.13.5", "deps": ["TOML", "REPL"]}
+        toml = {"name": "TOML", "uuid": "toml"}
+        repl = {"name": "REPL", "uuid": "repl"}
+        with tempfile.TemporaryDirectory() as tmp:
+            stdlib = Path(tmp)
+            (stdlib / "Pkg").mkdir()
+            (stdlib / "Pkg/Project.toml").write_text(project)
+            self.assertTrue(matches_shipped_manifest_entry(entry, [entry, toml, repl], stdlib))
+            self.assertTrue(matches_shipped_manifest_entry({**entry, "deps": ["TOML"]}, [entry, toml], stdlib))
+            self.assertFalse(matches_shipped_manifest_entry(entry, [entry, toml], stdlib))
+            self.assertFalse(matches_shipped_manifest_entry(entry, [entry, toml, {**repl, "uuid": "other"}], stdlib))
+            for change in ({"deps": ["REPL"]}, {"deps": ["TOML", "Other"]}, {"path": "Pkg"},
+                           {"deps": {"TOML": "toml", "REPL": "other"}}):
+                self.assertFalse(matches_shipped_manifest_entry({**entry, **change}, [entry, toml, repl], stdlib))
 
     def test_license_match_requires_exact_file_and_preserves_parallel_claims(self):
         release = {"registry": GENERAL, "version": "1.2.3", "tree": "a" * 40}
@@ -503,6 +561,25 @@ class PipelineTest(unittest.TestCase):
                 self.assertNotIn("description_evidence", record)
             add_description(record, {"exact": [review]})
             self.assertEqual(record["description_evidence"], review)
+
+    def test_subproject_readme_description_requires_current_package_scope(self):
+        repository, subdir = "https://github.com/example/monorepo", "packages/Example"
+        commit, readme, entrypoint = (char * 40 for char in "abc")
+        path = f"{subdir}/README.md"
+        source = f"{repository}/blob/{commit}/{path}"
+        record = dict(uuid="exact", name="Example", status="verified", repository=repository, subdir=subdir,
+                      registrations=[], module_oid=entrypoint,
+                      forge={"defaultBranchRef": {"target": {"oid": commit}}},
+                      readme={"oid": readme, "revision": commit, "source": source})
+        review = dict(uuid="exact", name="Example", repository=repository, subdir=subdir, commit=commit,
+                      module_oid=entrypoint, blob=readme, revision=readme, path=path, source=source,
+                      method="reviewed_publisher_readme_description")
+        for wrong in (dict(uuid="other"), dict(subdir="other"), dict(path="README.md"),
+                      dict(commit="0" * 40), dict(module_oid="0" * 40), dict(blob="0" * 40)):
+            add_description(record, {"exact": [{**review, **wrong}]})
+            self.assertNotIn("description_evidence", record)
+        add_description(record, {"exact": [review]})
+        self.assertEqual(record["description_evidence"], review)
 
     def test_long_fences_and_named_docstrings_keep_exact_coordinates(self):
         source = ["````jldoctest example", "```", "resample(r; crs=projection)", "````"]
@@ -860,6 +937,31 @@ type = "executable"
             status, details = project_page_observation([dict(complete, total_count=2, items=[item, item])])
             self.assertEqual(("project_count_mismatch", 1), (status, details["unique_locations"]))
 
+    def test_code_retry_retains_only_public_project_leads_from_a_partial_fetch(self):
+        from confirm_github import code_candidates
+        from discover import cached_repository_pages
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "coverage").mkdir()
+            partition = "github-code-Project.toml-1-2"
+            receipt = root / "coverage" / f"{partition}.json"
+            receipt.write_text(json.dumps({"partition": partition, "status": "missing_pages",
+                                           "observed_at": 1, "expected_pages": 2}))
+            item = {"repository": {"id": 8, "full_name": "Owner/Package.jl", "private": False},
+                    "path": "lib/Project.toml"}
+            first = {"total_count": 101, "incomplete_results": False, "items": [
+                item, item, {**item, "path": "lib/../Project.toml"},
+                {**item, "repository": {**item["repository"], "id": 9, "private": True}},
+            ]}
+            with patch("discover.github_search", side_effect=[first, RuntimeError("unavailable")]):
+                retry_project_leaves(root, 1)
+            self.assertEqual([], cached_repository_pages(root, partition, 2)[1])
+            self.assertEqual([("owner/package.jl", "lib")], list(code_candidates(root)))
+            observed = json.loads((root / "incomplete-project-leads" / receipt.name).read_text())
+            self.assertEqual((partition, 1), (observed["partition"], observed["items"][0]["page"]))
+            self.assertEqual("missing_pages", json.loads(receipt.read_text())["status"])
+
     def test_code_retry_subdivides_unstable_totals_with_a_bounded_followup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -934,6 +1036,31 @@ type = "executable"
             with patch("refresh_catalog.subprocess.check_output", side_effect=["{}", subprocess.TimeoutExpired("rails", 90)]):
                 refresh_summary(root, root / "catalog.jsonl", None, "b")
             self.assertNotIn("passage_corpus", json.loads(path.read_text()))
+
+    def test_empty_passage_catch_up_preserves_the_published_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "maintenance").mkdir()
+            (root / "maintenance/catalog-refresh.json").write_text(json.dumps({"catalog_sha256": "a"}))
+            summary_path = refresh_catalog.coverage_path(root, "a")
+            summary_path.parent.mkdir(parents=True)
+            summary = json.dumps({"catalog_revision": "a", "passage_corpus": {
+                "catalog_revision": "a", "index_batch": {"shard_sha256": "observed-shard"}
+            }})
+            summary_path.write_text(summary)
+            with (patch.object(refresh_catalog, "passage_gaps", return_value=set()),
+                  patch.object(refresh_catalog, "refresh_passages", return_value={"attempts": 0}),
+                  patch.object(refresh_catalog, "measure_passages") as measure):
+                refresh_catalog.publish(root, passage_catch_up=48)
+            measure.assert_not_called()
+            self.assertEqual(summary, summary_path.read_text())
+            with patch.object(refresh_catalog, "measure_passages") as measure:
+                refresh_catalog.refresh_summary(root, root / "catalog.jsonl", None, "a", {"attempts": 0},
+                                                base_summary={"catalog_revision": "a", "catalog_uuids": 2})
+            measure.assert_not_called()
+            updated = json.loads(summary_path.read_text())
+            self.assertEqual(2, updated["catalog_uuids"])
+            self.assertEqual(json.loads(summary)["passage_corpus"], updated["passage_corpus"])
 
     def test_registry_transient_keeps_prepared_active_generation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1572,6 +1699,12 @@ type = "executable"
                 self.assertEqual(packed, receipt_archive(store, receipt))
                 self.assertIsNone(receipt_archive(store, dict(receipt, archive_sha256="0" * 64)))
                 self.assertIsNone(receipt_archive(store, dict(receipt, acquisition="verified_public_archive")))
+                server = dict(receipt, uuid="fixture", acquisition="verified_public_archive",
+                              source=f"https://storage.julialang.net/package/fixture/{tree}",
+                              custody_bound=REVIEWED_SERVER_CUSTODY)
+                self.assertEqual(packed, receipt_archive(store, server))
+                self.assertIsNone(receipt_archive(store, dict(server, source="https://example.org/archive")))
+                self.assertIsNone(receipt_archive(store, dict(server, archive_bytes=len(packed) + 1)))
 
     def test_only_stale_boundary_pages_consume_the_refresh_budget(self):
         with tempfile.TemporaryDirectory() as directory:

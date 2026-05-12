@@ -15,7 +15,7 @@ from pkgeval_feed import RUN_ROOT, STATUSES, read_bounded as read_pkgeval, read_
 from recover_release_trees import (ARCHIVE_LIMIT_OUTCOMES, exact_archive_project, git_object, open_archive,
                                    receipt_archive_path, receipt_limit)
 from reviewed_intake import (CODEBERG, EMSE, GITHUB, HEX40, PROJECT_FILES, SCOPE_MANIFEST, add_topics, bare_fields,
-                             match_license_files, release_coordinate, reviewed_bare_project, reviewed_discovery, reviewed_archived_origin,
+                             match_license_files, merge_bare_files, release_coordinate, reviewed_bare_project, reviewed_discovery, reviewed_archived_origin,
                              reviewed_project_conflict, reviewed_readme_locator, reviewed_source_scope, staged_paths, staged_rows,
                              wrapped_software_authority)
 from runtime_projection import observations as runtime_observations
@@ -41,6 +41,10 @@ PUBLISHER_MIGRATIONS = CHECKPOINTS / "1377zzu/publisher-migrations.jsonl"
 EDITORIAL_V = CHECKPOINTS / "1377zzv"
 EDITORIAL_W = CHECKPOINTS / "1377zzw"
 EDITORIAL_X = CHECKPOINTS / "1377zzx"
+EDITORIAL_Y = CHECKPOINTS / "1377zzy"
+EDITORIAL_Z = CHECKPOINTS / "1377zzz"
+EDITORIAL_ZA = CHECKPOINTS / "1377zzza"
+EDITORIAL_ZB = CHECKPOINTS / "1377zzzb"
 STABLE_RNG_RUNTIME = CHECKPOINTS / "1377zzu/stable-rng-runtime.json"
 REVIEWED_LABELS = DATA.parent / "docs/evidence/1377y/reviewed-labels.jsonl"
 DOCUMENTATION_INPUT = DATA / "readme-documentation.jsonl"
@@ -485,6 +489,14 @@ def recover_description(record, reviews, archives, store):
         record["description_review_status"]["state"] = "current_identical_blob"
 
 
+def current_bare_editorial(record, evidence, selected):
+    return (selected and evidence["name"] == record["name"] and evidence["uuid"] == record["uuid"]
+            and evidence["registry"] == selected["registry"]["uuid"]
+            and source_key(evidence["repository"]) == source_key(selected["repository"])
+            and evidence["subdir"] == selected.get("subdir")
+            and attributable_release(record, evidence))
+
+
 def apply_description(record, evidence):
     description = ((record.get("forge") or {}).get("description") or "").strip()
     if not evidence or record.get("description_evidence") or (not record.get("subdir") and description not in {"", "-", "—", evidence.get("supersedes")}):
@@ -495,6 +507,8 @@ def apply_description(record, evidence):
         if evidence.get("method") in {"reviewed_exact_release_self_description", "reviewed_legacy_release_self_description"}:
             selected = selected_registration(record)
             current = current and selected and evidence["registry"] == selected["registry"]["uuid"]
+        if evidence.get("review_scope") == "exact_registered_release_publisher_bare_tree":
+            current = current_bare_editorial(record, evidence, selected_registration(record))
     elif evidence.get("method") in {"reviewed_package_documentation", "reviewed_project_self_description",
                                     "reviewed_package_module_description"}:
         repository, subdir = project_location(record)
@@ -527,6 +541,27 @@ def apply_description(record, evidence):
                 and (record.get("project") or {}).get("version") == evidence["version"]
                 and re.fullmatch(r"[a-f0-9]{64}", evidence["sha256"])
             ))
+        )
+    elif evidence.get("method") == "reviewed_publisher_readme_description":
+        subdir = record.get("subdir")
+        declaration = record.get("project_declarations") or {}
+        root_identity = (
+            evidence.get("scope") == "exact_current_publisher_commit_for_verified_unregistered_package"
+            and not record.get("source_authority")
+            and re.fullmatch(r"[a-f0-9]{40}", evidence.get("project_blob", ""))
+            and evidence["project_blob"] == (record.get("project_blob") or declaration.get("project_blob"))
+            and evidence.get("version") == (record.get("project") or {}).get("version")
+        )
+        current = (
+            not record["registrations"] and not record.get("stdlib") and record.get("status") == "verified"
+            and evidence["uuid"] == record["uuid"] and evidence["name"] == record["name"]
+            and project_location(evidence) == project_location(record) and (subdir or root_identity)
+            and project_revision(record) == readme.get("revision") == evidence["commit"]
+            and re.fullmatch(r"[a-f0-9]{40}", evidence["commit"])
+            and (record.get("module_oid") or (not subdir and declaration.get("module", {}).get("blob"))) == evidence["module_oid"]
+            and evidence["path"] == (f"{subdir}/README.md" if subdir else "README.md")
+            and evidence["source"] == readme.get("source")
+            and evidence["blob"] == evidence["revision"] == readme.get("oid")
         )
     elif evidence.get("method") == "declared_generated_gap_wrapper":
         wrapped = evidence["wrapped_project"]
@@ -780,6 +815,9 @@ def add_release_purpose(record, decisions):
     decisions = sorted(decisions, key=lambda row: row["version"] != record.get("latest_version"))
     for decision in decisions:
         if decision["registry"] != selected["registry"]["uuid"] or not attributable_release(record, decision, latest_only=False):
+            continue
+        if (decision.get("review_scope") == "exact_registered_release_publisher_bare_tree"
+                and not current_bare_editorial(record, decision, selected)):
             continue
         current = decision["version"] == record["latest_version"]
         # A reviewed purpose can still describe the package when its scoped README is unchanged.
@@ -1131,10 +1169,13 @@ def main():
                 reviews[row.pop("uuid")].append(row)
     for path in (EDITORIAL_V / "release-descriptions.jsonl", EDITORIAL_V / "publisher-descriptions.jsonl",
                  EDITORIAL_W / "release-descriptions.jsonl", EDITORIAL_W / "publisher-descriptions.jsonl",
-                 EDITORIAL_X / "release-descriptions.jsonl"):
+                 EDITORIAL_X / "release-descriptions.jsonl", EDITORIAL_Y / "release-descriptions.jsonl",
+                 EDITORIAL_Z / "release-descriptions.jsonl", EDITORIAL_Z / "publisher-descriptions.jsonl",
+                 EDITORIAL_ZA / "release-descriptions.jsonl", EDITORIAL_ZA / "publisher-descriptions.jsonl",
+                 EDITORIAL_ZB / "release-descriptions.jsonl", EDITORIAL_ZB / "publisher-descriptions.jsonl"):
         if path.is_file():
             for uuid, entries in by_uuid(path).items():
-                if path == EDITORIAL_W / "publisher-descriptions.jsonl":
+                if path.name == "publisher-descriptions.jsonl" and path.parent != EDITORIAL_V:
                     entries = [dict(entry, uuid=uuid) for entry in entries]
                 reviews[uuid].extend(entries)
     reviewed_fields, reviewed_topics, reviewed_licenses, reviewed_release_purpose, legacy_binary = {}, {}, {}, {}, {}
@@ -1145,6 +1186,8 @@ def main():
     archived_origins = {}
     if args.reviewed_root:
         reviewed_fields = staged_rows(args.reviewed_root, "fields")
+        for uuid, entries in staged_rows(args.reviewed_root, "citation_metadata").items():
+            citations[uuid].extend(entries)
         for uuid, entries in staged_rows(args.reviewed_root, "publisher_manuals").items():
             documentation[uuid].extend(entries)
         reviewed_topics = staged_rows(args.reviewed_root, "topics")
@@ -1153,6 +1196,8 @@ def main():
         matched_projects = {uuid: [reviewed_bare_project(row) for row in rows]
                             for uuid, rows in staged_rows(args.reviewed_root, "matched_bare_projects").items()}
         publisher_aliases = staged_rows(args.reviewed_root, "publisher_aliases")
+        for uuid, entries in staged_rows(args.reviewed_root, "publisher_lineage").items():
+            source_history[uuid].extend(entries)
         for uuid, rows in staged_rows(args.reviewed_root, "discovery_projects").items():
             discoveries[uuid].extend(("reviewed_public_project", reviewed_discovery(row)) for row in rows)
         archived_origins = {uuid: [reviewed_archived_origin(row) for row in rows]
@@ -1254,7 +1299,7 @@ def main():
             builds[row["uuid"], row["version"]] = row
     labels = {}
     release_purpose = by_uuid(RELEASE_PURPOSE_INPUT)
-    for directory in (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X):
+    for directory in (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X, EDITORIAL_Y, EDITORIAL_Z, EDITORIAL_ZA):
         if (path := directory / "release-purpose.jsonl").is_file():
             for uuid, entries in by_uuid(path).items():
                 release_purpose[uuid].extend(entries)
@@ -1428,18 +1473,29 @@ def main():
             readme = record.get("readme") or {}
             add_documentation(record, documentation[uuid], manuals.get((uuid, readme.get("source"), readme.get("oid"))))
             fields = [row for row in release_fields.get(uuid, []) if matches_release(record, row, latest_only=False)]
-            bare = []
+            by_coordinate = {}
             for row in reviewed_fields.get(uuid, []):
                 if row["name"] != record["name"] or not attributable_release(record, row, latest_only=False):
                     continue
                 registration = next(entry for entry in record["registrations"] if entry["registry"]["uuid"] == row["registry"])
                 if (source_key(registration["repository"]), registration.get("subdir")) == (source_key(row["repository"]), row["subdir"]):
-                    bare.append(bare_fields(row))
+                    proof = bare_fields(row)
+                    coordinate = release_coordinate(proof)
+                    if coordinate in by_coordinate:
+                        merge_bare_files(by_coordinate[coordinate], proof)
+                    else:
+                        by_coordinate[coordinate] = proof
+            bare = list(by_coordinate.values())
             if bare:
                 counts["bare_release_fields"] += len(bare)
                 record["bare_release_fields"] = bare
-            existing = {tuple(row[key] for key in ("registry", "version", "tree")) for row in fields}
-            fields.extend(row for row in bare if tuple(row[key] for key in ("registry", "version", "tree")) not in existing)
+            existing = {release_coordinate(row): row for row in fields}
+            for proof in bare:
+                field = existing.get(release_coordinate(proof))
+                if field:
+                    merge_bare_files(field, proof)
+                else:
+                    fields.append(proof)
             for row in matched_projects.get(uuid, ()):
                 if not attributable_release(record, row, latest_only=False):
                     continue
@@ -1452,6 +1508,11 @@ def main():
                     fields.append(row)
                 elif not existing_field.get("project") and not existing_field.get("project_identity"):
                     existing_field["project"] = {**row["project"], "verification": row["verification"]}
+                elif (existing_field.get("verification") == "exact_bare_git_tree"
+                      and (project := existing_field.get("project")) and not project.get("source")
+                      and row["project"].get("source")
+                      and all(project.get(key) == row["project"][key] for key in ("path", "blob"))):
+                    project["source"] = row["project"]["source"]
                 else:
                     continue
                 counts["reviewed_matched_bare_project"] += 1
@@ -1486,6 +1547,7 @@ def main():
             add_community_links(record, community)
             history = [entry for entry in source_history[uuid] if entry["name"] == record["name"]
                        and project_location(entry) == project_location(record)
+                       and entry["kind"] != "historical_publisher_lineage"
                        and (entry["kind"] != "publisher_alternate_origin" or matches_release(record, entry, latest_only=False))
                        and (entry["kind"] != "publisher_package_migration" or attributable_release(record, entry, latest_only=False))]
             if history:
@@ -1540,6 +1602,12 @@ def main():
             else:
                 counts["single_discovery_origin"] += not selected
                 record = publisher_project(record, unregistered_projects[uuid])
+                lineage = [entry for entry in source_history[uuid] if entry["kind"] == "historical_publisher_lineage"
+                           and entry["name"] == record["name"] and project_location(entry) == project_location(record)
+                           and (entry["current"]["commit"], entry["current"]["project_blob"], entry["current"]["module_blob"])
+                           == (project_revision(record), record.get("project_blob"), record.get("module_oid"))]
+                if lineage and location_count == 1:
+                    record["source_history"] = lineage
                 if not record.get("readme"):
                     for row in publisher_readmes.get(uuid, ()):
                         repository = record["repository"]
@@ -1571,8 +1639,8 @@ def main():
                 add_labels(record, labels.get(uuid, {}))
                 add_description(record, reviews)
                 description = record.get("description_evidence") or {}
-                if description.get("method") == "reviewed_package_module_description" and description.get("labels"):
-                    add_topics(record, [dict(description, module=True, labels=[
+                if description.get("method") in {"reviewed_package_module_description", "reviewed_publisher_readme_description"} and description.get("labels"):
+                    add_topics(record, [dict(description, module=description["method"] == "reviewed_package_module_description", labels=[
                         dict(label, confidence="high", method=description["method"], source=description["source"],
                              revision=description["blob"]) for label in description["labels"]])])
                 add_topics(record, reviewed_topics.get(uuid, []))
