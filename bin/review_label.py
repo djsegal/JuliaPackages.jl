@@ -172,6 +172,29 @@ def load_packets(path):
     return packets
 
 
+def grade_batch(packets, taxonomy_text, run):
+    taxonomy = tomllib.loads(taxonomy_text)["subjects"]
+    records, errors = parse(astra(render(packets, taxonomy_text), run), packets, taxonomy)
+    for packet in packets:
+        uuid = packet["uuid"]
+        if uuid not in errors:
+            continue
+        retry = run / f"retry-{uuid}"
+        reply = astra(render([packet], taxonomy_text), retry)
+        try:
+            recovered, retry_errors = parse(reply, [packet], taxonomy)
+        except ValueError as error:
+            recovered, retry_errors = {}, {uuid: str(error)}
+        if retry_errors:
+            records[uuid] = dict(
+                uuid=uuid, name=packet["name"], labels=[],
+                review=dict(state="judge_failed", attempts=2, error=retry_errors[uuid]),
+            )
+        else:
+            records.update(recovered)
+    return [filter_siblings(records[packet["uuid"]]) for packet in packets]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packets", type=Path)
@@ -192,11 +215,9 @@ def main():
             parser.error(json.dumps(errors))
     else:
         args.run_dir.parent.mkdir(parents=True, exist_ok=True)
-        reply = astra(render(packets, taxonomy_text), args.run_dir)
-        records, errors = parse(reply, packets, taxonomy)
-        if errors:
-            parser.error(json.dumps(errors))
-        records = {uuid: filter_siblings(record) for uuid, record in records.items()}
+        for record in grade_batch(packets, taxonomy_text, args.run_dir):
+            print(json.dumps(record, ensure_ascii=False))
+        return
     for packet in packets:
         print(json.dumps(records[packet["uuid"]], ensure_ascii=False))
 

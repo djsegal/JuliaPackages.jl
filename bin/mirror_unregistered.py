@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a bounded bare-history tranche of sized, cataloged unregistered origins."""
+"""Verify a bounded source-history tranche of cataloged unregistered origins."""
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -54,7 +54,14 @@ def main():
         if file_digest(stream, "sha256").hexdigest() != revision:
             parser.error("Catalog snapshot checksum differs")
     feed = json.loads((root / "maintenance/general-feed.json").read_text())
-    census = root / "registry-current" / feed["active"] / "registry.jsonl"
+    generation = root / "registry-current" / feed["active"]
+    snapshot_generation = json.loads((source.parent / "manifest.json").read_text())["registry_generation"]
+    if snapshot_generation != feed["active"]:
+        print(json.dumps({"state": "deferred_registry_advanced", "catalog": revision}))
+        return
+    census = generation / "registry.jsonl"
+    with (generation / "dependencies.tsv").open() as stream:
+        has_dependents = {line.rstrip("\n").split("\t")[1] for line in stream}
     registered_urls = set(repository_urls(census))
     registered = {github_repo(url) for url in registered_urls}
     cohorts = {band: [] for band in ((0, 31), (32, 511), (512, 2048), (2049, 8192), (8193, 32768))}
@@ -64,10 +71,9 @@ def main():
         cohorts = {large_band: []}
     seen = set()
     eligibility = Counter()
+    demanded_origins = set()
     with gzip.open(source, "rt") as catalog:
         for row in map(json.loads, catalog):
-            if args.uuid and row["uuid"] not in args.uuid:
-                continue
             forge = row.get("forge") or {}
             origin = github_repo(row.get("repository"))
             url = forge.get("url") or ""
@@ -75,6 +81,12 @@ def main():
             size = forge.get("diskUsage")
             repository = (row.get("repository") or "").rstrip("/").removesuffix(".git")
             provider, clone = alternate_origin(repository, explicit=bool(args.uuid))
+            if (not row["registrations"] and row.get("status") == "verified"
+                    and (((row.get("downloads") or {}).get("successful_user_requests") or 0) > 0
+                         or row["uuid"] in has_dependents)):
+                demanded_origins.add(origin or repository)
+            if args.uuid and row["uuid"] not in args.uuid:
+                continue
             project = row.get("project_declarations") or {}
             if (not args.large_sample and provider and not row["registrations"] and row.get("status") == "verified"
                     and not row.get("source_authority") and repository not in registered_urls and repository not in seen):
@@ -112,16 +124,17 @@ def main():
                 if lower <= size <= upper:
                     pick = {"uuid": row["uuid"], "url": url, "reported_kib": size, "commit": commit,
                             "budget_kib": max(256 if args.uuid else 128, 2 * size)}
-                    if args.large_sample or args.uuid:
-                        pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
-                                    module_oid=row.get("module_oid") or (project.get("module") or {}).get("blob"),
-                                    project_sha256=row.get("project_sha256") or project.get("sha256"),
-                                    project_blob=row.get("project_blob") or project.get("project_blob"))
+                    pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
+                                module_oid=row.get("module_oid") or (project.get("module") or {}).get("blob"),
+                                project_sha256=row.get("project_sha256") or project.get("sha256"),
+                                project_blob=row.get("project_blob") or project.get("project_blob"))
                     choices.append(pick)
                     break
 
     dest = root / "repos-unregistered"
     dest.mkdir(exist_ok=True)
+    shallow = root / "repos-unregistered-shallow"
+    shallow.mkdir(exist_ok=True)
     receipt = dest / "tranche.json"
     log = receipt.with_suffix(".log")
     git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
@@ -145,32 +158,50 @@ def main():
         for path in history.glob("*.json"):
             previous = json.loads(path.read_text())
             for result in previous["results"]:
-                identity = (result["url"], result.get("queued_commit", result["commit"]))
+                identity = (result["url"], result.get("queued_commit", result["commit"]),
+                            result.get("history_scope", "whole_history"))
                 stamp = previous["observed_at"]
                 retries[identity] += result["status"] in {"timeout", "job_quota"}
                 if identity not in attempts or attempts[identity][0] < stamp:
                     attempts[identity] = (stamp, result["status"], result.get("budget_kib", 0))
 
-        with os.scandir(dest) as entries:
-            partial_keys = {entry.name[:64] for entry in entries if entry.name.endswith(".partial.git")}
+        stores, partial_keys = {}, {}
+        for folder in (dest, shallow, root / "repos"):
+            stores[folder] = {entry.name for entry in folder.iterdir()} if folder.is_dir() else set()
+            partial_keys[folder] = {name[:64] for name in stores[folder] if name.endswith(".partial.git")}
 
         def available(row):
-            key = sha256(row["url"].encode()).hexdigest()
-            if (dest / f"{key}.git").is_dir():
+            full = (github_repo(row["url"]) or row["url"]) in demanded_origins
+            scope = "whole_history" if full else "depth_one_blob_limit_1m"
+            row["history_scope"] = scope
+            if not full and not row["commit"]:
                 return False
-            attempt = attempts.get((row["url"], row["commit"]))
+            row["budget_kib"] = max(256, row["budget_kib"])
+            key = sha256(row["url"].encode()).hexdigest()
+            if any(f"{key}.git" in stores[folder] for folder in (dest, root / "repos")):
+                return False
+            if not full and f"{key}.git" in stores[shallow]:
+                return False
+            identity = (row["url"], row["commit"], scope)
+            attempt = attempts.get(identity)
             if attempt:
                 stamp, outcome, prior_budget = attempt
-                if args.uuid and outcome == "job_quota" and prior_budget < row["budget_kib"] and retries[row["url"], row["commit"]] < 2:
+                if outcome == "shallow_filter_unverified" and not full:
+                    prior_stamp = datetime.fromisoformat(stamp).isoformat().replace(":", "")
+                    previous_partial = f"{key}-{prior_stamp}.partial.git"
+                    if previous_partial in stores[shallow]:
+                        row["resume_partial"] = previous_partial
+                        return True
+                if args.uuid and outcome == "job_quota" and prior_budget < row["budget_kib"] and retries[identity] < 2:
                     return True
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(stamp)
-                due = age.total_seconds() >= 86400 and retries[row["url"], row["commit"]] < 2
+                due = age.total_seconds() >= 86400 and retries[identity] < 2
                 if due and outcome == "job_quota" and row.get("provider") == "sourcehut":
                     row["budget_kib"] = 262_144
                     return True
                 return (outcome == "disk_floor" or
                         outcome == "timeout" and due)
-            return key not in partial_keys
+            return key not in partial_keys[dest if full else shallow]
 
         picks = []
         queues = []
@@ -226,17 +257,46 @@ def main():
             began = monotonic()
             key = sha256(row["url"].encode()).hexdigest()
             stamp = report["observed_at"].replace(":", "")
-            target, partial = dest / f"{key}.git", dest / f"{key}-{stamp}.partial.git"
+            limited = row["history_scope"] == "depth_one_blob_limit_1m"
+            folder = shallow if limited else dest
+            target = folder / f"{key}.git"
+            partial = folder / row.get("resume_partial", f"{key}-{stamp}.partial.git")
             reserve = registered_reserve + build_reserve + tranche
             provider = row.get("provider")
             def over_budget():
                 return partial.exists() and allocated_bytes(partial) > row["budget_kib"] * 1024
-            status = run_guarded(git + ["clone", "--bare", "--quiet", row.get("clone_url", row["url"]), str(partial)],
-                                 root, 90, log=stream, env=git_env, reserve_bytes=reserve,
-                                 quota_check=over_budget if provider or args.large_sample or args.uuid else None)
+            scope = ["--depth=1", "--filter=blob:limit=1m", f'--revision={row["commit"]}'] if limited else []
+            command = git + ["clone", "--bare", "--quiet", *scope, row.get("clone_url", row["url"]), str(partial)]
+            if row.get("resume_partial"):
+                status = "job_quota" if over_budget() else "verified"
+            else:
+                offset = stream.tell()
+                status = run_guarded(command, root, 90, log=stream, env=git_env, reserve_bytes=reserve,
+                                     quota_check=over_budget)
+                if status == "verified" and limited:
+                    with log.open("rb") as clone_log:
+                        clone_log.seek(offset)
+                        if b"filtering not recognized by server" in clone_log.read():
+                            status = "shallow_filter_unavailable"
+            verify_env = {**git_env, "GIT_NO_LAZY_FETCH": "1"}
+            if status == "verified" and limited:
+                def query(*args):
+                    return subprocess.run(git + ["-C", str(partial), *args], env=verify_env,
+                                          capture_output=True, text=True, timeout=10, check=False).stdout.strip()
+
+                try:
+                    valid_scope = (query("rev-parse", "HEAD") == row["commit"]
+                                   and query("rev-list", "--count", "HEAD") == "1"
+                                   and query("config", "--get", "remote.origin.promisor") == "true"
+                                   and query("config", "--get", "remote.origin.partialclonefilter")
+                                   in {"blob:limit=1m", "blob:limit=1048576"})
+                except subprocess.TimeoutExpired:
+                    valid_scope = False
+                if not valid_scope:
+                    status = "shallow_filter_unverified"
             if status == "verified":
                 status = run_guarded(git + ["-C", str(partial), "fsck", "--no-dangling"], root, 90,
-                                     log=stream, env=git_env, reserve_bytes=reserve)
+                                     log=stream, env=verify_env, reserve_bytes=reserve)
             if status == "verified":
                 commit = row["commit"]
                 if provider == "sourcehut" and not commit:
@@ -245,10 +305,10 @@ def main():
                 check = subprocess.run(git + ["-C", str(partial), "cat-file", "-e", commit + "^{commit}"],
                                        stderr=stream, env=git_env, timeout=10)
                 status = "verified" if check.returncode == 0 else "missing_catalog_commit"
-                if status == "verified" and (provider or args.large_sample or args.uuid):
+                if status == "verified":
                     try:
                         prefix = row["subdir"] + "/" if row["subdir"] else ""
-                        outcome, proof = inspect(row, partial, commit, prefix)
+                        outcome, proof = inspect(row, partial, commit, prefix, env=verify_env)
                         if outcome != "confirmed" or any(row.get(expected) and row[expected] != proof[actual]
                                                         for expected, actual in (("project_sha256", "sha256"), ("project_blob", "project_blob"))):
                             status = "pinned_project_proof_mismatch"
@@ -256,9 +316,10 @@ def main():
                         status = "pinned_project_proof_mismatch"
                     if status == "verified":
                         row = {**row, "queued_commit": row["commit"], "commit": commit}
-                        if args.large_sample or args.uuid:
-                            row["scope_proof"] = proof
-            allocated = int(subprocess.check_output(["du", "-sk", str(partial)]).split()[0]) * 1024 if partial.exists() else 0
+                        if limited:
+                            proof["verification"] = "verified_shallow_git_commit"
+                        row["scope_proof"] = proof
+            allocated = allocated_bytes(partial) if partial.exists() else 0
             if status == "verified":
                 partial.rename(target)
             elif status == "worker_exit":

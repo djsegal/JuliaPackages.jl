@@ -965,7 +965,7 @@ def main():
             for path, digest in json.loads(manifest.read_text()).items():
                 if publisher_inputs.setdefault(path, digest) != digest:
                     parser.error(f"Conflicting publisher stage digests: {path}")
-        for checkpoint in ("1377zzd", "1377zzzf"):
+        for checkpoint in ("1377zzd", "1377zzzf", "1377zzzo"):
             additional = REVIEWED_ARCHIVES.parents[1] / checkpoint / "archive-inputs.json"
             if additional.is_file():
                 reviewed.update(json.loads(additional.read_text()))

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Refresh Sandia catalog inputs and publish changes to the loopback preview."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
 from hashlib import file_digest, sha256
@@ -16,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from advisory_feed import projection_path, refresh as refresh_advisories
+from catalog_input_scan import directory_stamps
 from catalog_release import compress, write_checksum
 from catalog_snapshots import retain
 from compose_catalog import (EDITORIAL_V, EDITORIAL_W, EDITORIAL_X, EDITORIAL_Y, EDITORIAL_Z, EDITORIAL_ZA, EDITORIAL_ZB, PUBLISHER_SUITES, SELECTED_ASSERTION, ACADEMIC_REGISTRY, ADVISORY_INPUT, ALTERNATE_SOURCE_HISTORY, CITATION_INPUT, DOCUMENTATION_INPUT, FIXTURE_EXCLUSIONS, PARTIAL_REGISTRY, PROJECT_INPUTS, PROJECT_SCOPE_REVIEWS, REGISTRY_REDIRECTS, RELEASE_PURPOSE_INPUT, SHARED_PURPOSE_REVIEWS,
@@ -173,14 +176,33 @@ def refresh_sources(root):
         print(f"GitHub event refresh failed: {error}", file=sys.stderr)
 
 
-def publish(root, *, wait=False, passage_catch_up=None):
-    with (root / "maintenance/refresh.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
+def publication_lock(stack, root, wait):
+    lock = stack.enter_context((root / "maintenance/refresh.lock").open("a"))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return False
+    return True
+
+
+def publish(root, *, wait=False, passage_catch_up=None, fingerprint_only=False):
+    while _publish(root, wait=wait, passage_catch_up=passage_catch_up, fingerprint_only=fingerprint_only):
+        if not wait or shutil.disk_usage(root).free < STOP_AT:
             return
+
+
+def _publish(root, *, wait, passage_catch_up, fingerprint_only):
+    with ExitStack() as locks:
+        if not fingerprint_only:
+            # Leave an active publication undisturbed. Release this probe before scanning inputs.
+            with ExitStack() as probe:
+                if not publication_lock(locks if passage_catch_up is not None else probe, root, wait):
+                    return
         began = monotonic()
-        active = read_json(root / "maintenance/general-feed.json").get("active")
+        feed = root / "maintenance/general-feed.json"
+        receipt = root / "maintenance/catalog-refresh.json"
+        active = read_json(feed).get("active")
+        prior_receipt = receipt.read_bytes() if receipt.is_file() else None
         if passage_catch_up is not None:
             snapshot = read_json(root / "maintenance/catalog-refresh.json").get("catalog_sha256")
             summary_path = root / "catalog-summary.json"
@@ -215,10 +237,10 @@ def publish(root, *, wait=False, passage_catch_up=None):
         release_receipts = root / "release-trees/receipts"
         publications = raw / "discovery/linked-repositories.json"
         pkgeval = raw / "pkgeval/daily.json"
+        profile = {}
         inputs = [census, downloads, queue, dependencies, labels, SCRIPTS / "compose_catalog.py", SCRIPTS / "binary_artifacts.py",
                   SCRIPTS / "runtime_projection.py", SCRIPTS / "census_full.py", *current_admission_paths(), DIAGNOSTICS,
                   SCRIPTS / "artifact_platforms.jl", SCRIPTS / "catalog_snapshots.py",
-                  *receipt_paths(root / "build-census/offline-general"), *full_receipt_paths(root),
                   RECOVERED_REGISTRY_SOURCES, REGISTRY_ORIGIN_REVIEWS, FIXTURE_EXCLUSIONS, *STDLIB_INPUTS, *PROJECT_INPUTS,
                   DOCUMENTATION_INPUT, PUBLISHER_MANUALS, CITATION_INPUT, ADVISORY_INPUT, STDLIB_LABEL_INPUT, RELEASE_PURPOSE_INPUT,
                   AUTHORITY_INPUT, PROJECT_SCOPE_REVIEWS, SOURCE_RELATIONSHIPS, REVIEWED_SOURCE_HISTORY, SHARED_PURPOSE_REVIEWS,
@@ -271,12 +293,47 @@ def publish(root, *, wait=False, passage_catch_up=None):
             inputs.append(publications)
         if pkgeval.is_file():
             inputs.extend([pkgeval, SCRIPTS / "pkgeval_feed.py"])
-        inputs.extend(path for directory in [builds, metadata, readmes, raw / "reviewed-publisher-readmes", release_readmes, reviewed_release_readmes, release_ci, release_fields,
-                                             release_receipts, *projects]
-                      for path in directory.glob("*.json"))
-        inputs_digest = sha256(json.dumps(sorted(file_stamp(path) for path in inputs)).encode()).hexdigest()
+        started = monotonic()
+        stamps = [file_stamp(path) for path in inputs]
+        profile["explicit_inputs"] = {"paths": len(stamps), "stat_seconds": round(monotonic() - started, 3)}
+        github_projects, github_code_projects, *other_projects = projects
+        # Start the largest stores first so their reads can overlap the smaller scans.
+        directories = [github_code_projects, github_projects, release_fields, release_receipts,
+                       release_readmes, readmes, metadata, builds, raw / "reviewed-publisher-readmes",
+                       reviewed_release_readmes, release_ci, *other_projects]
+
+        def stamp_directory(directory):
+            rows, timings = directory_stamps(directory, file_stamp)
+            scope = str(directory.relative_to(root))
+            print(f"Catalog input scope {scope}: {json.dumps(timings)}.", flush=True)
+            return scope, rows, timings
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            directory_results = executor.map(stamp_directory, directories)
+            for scope, discover in (("general_receipts", lambda: receipt_paths(root / "build-census/offline-general")),
+                                    ("full_receipts", lambda: full_receipt_paths(root))):
+                start = monotonic()
+                paths = discover()
+                profile[scope] = {"paths": len(paths), "glob_seconds": round(monotonic() - start, 3)}
+                start = monotonic()
+                stamps.extend(file_stamp(path) for path in paths)
+                profile[scope]["stat_seconds"] = round(monotonic() - start, 3)
+                print(f"Catalog input scope {scope}: {json.dumps(profile[scope])}.", flush=True)
+            for scope, rows, timings in directory_results:
+                profile[scope] = timings
+                stamps.extend(rows)
+        inputs_digest = sha256(json.dumps(sorted(stamps)).encode()).hexdigest()
         print(f"Catalog input discovery and fingerprint: {monotonic() - began:.3f}s.", flush=True)
-        receipt = root / "maintenance/catalog-refresh.json"
+        print(f"Catalog input profile: {json.dumps(profile, sort_keys=True)}.", flush=True)
+        if fingerprint_only:
+            print(inputs_digest, flush=True)
+            return
+        if not publication_lock(locks, root, wait):
+            return
+        if (active != read_json(feed).get("active") or
+                prior_receipt != (receipt.read_bytes() if receipt.is_file() else None)):
+            print("Catalog publication advanced during fingerprinting. Discarding the input scan.", flush=True)
+            return True
         previous = read_json(receipt)
         catalog = root / "catalog.jsonl"
         rails = SCRIPTS.parent.parent / "julia_packages"
@@ -446,7 +503,13 @@ if __name__ == "__main__":
     parser.add_argument("--probe-registries-only", action="store_true", help="Record one bounded batch of public registry HEAD checks.")
     parser.add_argument("--passage-catch-up", type=int, choices=range(1, 257), metavar="1-256",
                         help="Index missing current ordinary owners from checked local archives and bare trees.")
+    parser.add_argument("--fingerprint-only", action="store_true", help="Measure the current inputs without publishing.")
     args = parser.parse_args()
+    if args.fingerprint_only:
+        if args.registry_replay or args.probe_registries_only or args.local_only or args.passage_catch_up:
+            parser.error("Fingerprint measurement only reads existing inputs")
+        publish(args.root.resolve(), fingerprint_only=True)
+        sys.exit()
     if args.passage_catch_up:
         if args.registry_replay or args.probe_registries_only or args.local_only:
             parser.error("Passage catch-up uses the currently published catalog")

@@ -44,9 +44,9 @@ def static_module_target(body, module_path, name, blob):
     return {"path": target, "blob": oid, "sha256": sha256(source).hexdigest()}
 
 
-def inspect(row, mirror, revision, prefix):
+def inspect(row, mirror, revision, prefix, *, env=None):
     def git(*args):
-        return subprocess.check_output(["git", "--git-dir", mirror, *args], stderr=subprocess.DEVNULL, timeout=10)
+        return subprocess.check_output(["git", "--git-dir", mirror, *args], stderr=subprocess.DEVNULL, timeout=10, env=env)
 
     def blob(path):
         ref = f"{revision}:{path}"

@@ -170,7 +170,7 @@ Continue only if lane pair precision is at least 0.90 against the three-Astra go
 
 ## Astra package judgments and Fable gate
 
-For lane A beginning with 1391f, Astra grades 1–50 UUIDs per fresh call. Give the judge the taxonomy and package evidence inline, with prior labels hidden. `bin/review_label.py` accepts JSONL packets with a UUID, name, evidence attempts, optional context, and an evidence array of source line locators, revisions, and text. It checks citation IDs against the supplied lines for each UUID and writes `astra_evidence_review` records. Beginning with 1391h, a parse failure stops the batch and preserves the reply for inspection. Use one Astra call per group of up to 50 UUIDs.
+For lane A beginning with 1391f, Astra grades 1–50 UUIDs per fresh call. Give the judge the taxonomy and package evidence inline, with prior labels hidden. `bin/review_label.py` accepts JSONL packets with a UUID, name, evidence attempts, optional context, and an evidence array of source line locators, revisions, and text. It checks citation IDs against the supplied lines for each UUID and writes `astra_evidence_review` records. Use one Astra call per group of up to 50 UUIDs. Beginning with 1391k, re-judge a UUID with an invalid grade once in isolation. Record `judge_failed` if its grade still fails validation, and commit the other validated records in the batch.
 
 Before the rollout, give Fable the same inline evidence for a fresh seed-1394 sample of 50 pilot UUIDs, excluding earlier samples and hiding the Astra grades. Count topical package/pair assignments across all 50 to measure precision and recall. Record exact subject-set agreement and all disagreements. Both pair scores must reach 0.85 to continue. A score below 0.75 triggers a stop with examples of the disagreement classes. Repeat the check every 5,000 rollout UUIDs.
 
@@ -186,4 +186,8 @@ Use seed 1395 for development only. Verify the frozen prompt and production filt
 
 The `high-confidence-siblings-v1` filter keeps the highest-confidence pair per subject, breaking ties in the original response order. Additional pairs in that subject require high confidence. The browse-test prompt stays at its 1391g revision. [Dev scores and pilot replay](../data/label-shards/1391h/dev.json)
 
-Write `VERIFIED` with the prompt SHA-256 and filter ID after a pass. Repeat the check on 50 fresh UUIDs every 5,000 rollout UUIDs and stop whenever the gate fails. On seed 1396, precision below 0.75 or recall below 0.85 triggers the kill rule. Report the disagreement classes and provide up to five examples of each.
+Write `VERIFIED` with the prompt SHA-256 and filter ID after a pass. On seed 1396, precision below 0.75 or recall below 0.85 triggers the kill rule. Report the disagreement classes and provide up to five examples of each.
+
+The 1391k continuation ruling sets the periodic stop thresholds at precision below 0.75 or recall below 0.90. Check 50 fresh UUIDs every 5,000 rollout UUIDs using the prompt and filter in `VERIFIED`. Save each check in `1391h/gold-NNN.json` and pool the pair counts from all fresh checks in `1391h/pooled.json`. Tune the deterministic confidence and sibling filter on all gold sets at integration and apply it to stored grades.
+
+Before recording an evidence hold, attempt to fetch the package-local README and documentation index within the source request limits. For a JLL, also seek the wrapped project's README and record the fetch attempts.
