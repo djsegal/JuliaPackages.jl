@@ -122,6 +122,26 @@ def parse(reply, packets, taxonomy):
     return records, errors
 
 
+def repair_hold_rationale_key(reply):
+    return re.subn(
+        r'("hold"\s*:\s*"pending_taxonomy"\s*,\s*"citation"\s*:\s*\d+\s*,)'
+        r'(\s*"(?:[^"\\]|\\.)*"\s*})',
+        r'\1"rationale":\2', reply,
+    )
+
+
+def parse_production(reply, packets, taxonomy, run):
+    try:
+        return parse(reply, packets, taxonomy)
+    except json.JSONDecodeError:
+        fixed, count = repair_hold_rationale_key(reply)
+        if not count:
+            raise
+        records, errors = parse(fixed, packets, taxonomy)
+        (run / "normalized-grade.json").write_text(fixed)
+        return records, errors
+
+
 def astra(prompt, run, model=MODEL):
     run.mkdir()
     with tempfile.TemporaryDirectory(prefix="astra-label-") as directory:
@@ -140,6 +160,11 @@ def astra(prompt, run, model=MODEL):
     if result.returncode:
         # Route failures must stop the run and preserve earlier successful batches.
         raise RuntimeError(f"Astra route exited {result.returncode}. See {run / 'route.log'}")
+    return read_astra_reply(run)
+
+
+def read_astra_reply(run):
+    output = run.resolve() / "reply.json"
     transcript = Path(f"{output}.transcript.jsonl")
     completed = False
     for line in transcript.read_text().splitlines():
@@ -172,17 +197,18 @@ def load_packets(path):
     return packets
 
 
-def grade_batch(packets, taxonomy_text, run):
+def grade_batch(packets, taxonomy_text, run, *, judge=astra):
     taxonomy = tomllib.loads(taxonomy_text)["subjects"]
-    records, errors = parse(astra(render(packets, taxonomy_text), run), packets, taxonomy)
+    reply = judge(render(packets, taxonomy_text), run)
+    records, errors = parse_production(reply, packets, taxonomy, run)
     for packet in packets:
         uuid = packet["uuid"]
         if uuid not in errors:
             continue
         retry = run / f"retry-{uuid}"
-        reply = astra(render([packet], taxonomy_text), retry)
+        reply = judge(render([packet], taxonomy_text), retry)
         try:
-            recovered, retry_errors = parse(reply, [packet], taxonomy)
+            recovered, retry_errors = parse_production(reply, [packet], taxonomy, retry)
         except ValueError as error:
             recovered, retry_errors = {}, {uuid: str(error)}
         if retry_errors:

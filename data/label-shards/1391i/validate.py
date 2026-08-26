@@ -3,7 +3,9 @@
 
 import argparse
 from collections import Counter
+import gzip
 from hashlib import file_digest
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -13,6 +15,7 @@ from uuid import UUID
 LANE = Path(__file__).resolve().parent
 DATA = LANE.parents[1]
 SANDIA = Path("${JULIAPACKAGES_DATA}")
+FROZEN_CATALOG = SANDIA / "snapshots/e79003d2207f4b00538e9706108a1c3e33f82124af27678bc3e07c6b43d31c29/catalog.jsonl.gz"
 LABEL_FIELDS = {"category", "subcategory", "confidence", "method", "source", "revision", "rationale"}
 CONFIDENCES = {"high", "medium", "low"}
 SOURCE_LINE = re.compile(r"#L[1-9]\d*(?:-L[1-9]\d*)?$")
@@ -40,8 +43,11 @@ def scope(catalog, downloads, holdouts):
     requests = read_json(downloads)["counts"]
     inventory = []
     excluded_here = []
-    with catalog.open() as stream:
+    catalog_hash = sha256()
+    open_catalog = gzip.open if catalog.suffix == ".gz" else open
+    with open_catalog(catalog, "rb") as stream:
         for line in stream:
+            catalog_hash.update(line)
             row = json.loads(line)
             uuid = row["uuid"]
             if uuid[0] in "89abcdef":
@@ -51,7 +57,7 @@ def scope(catalog, downloads, holdouts):
                     inventory.append([uuid, row["name"]])
     inventory.sort(key=lambda pair: (-requests.get(pair[0], 0), pair[1].casefold(), pair[0]))
     require(len({uuid for uuid, _ in inventory}) == len(inventory), "duplicate catalog UUID")
-    return dict(catalog_sha256=digest(catalog), downloads_sha256=digest(downloads),
+    return dict(catalog_sha256=catalog_hash.hexdigest(), downloads_sha256=digest(downloads),
                 holdouts_sha256=digest(holdouts), excluded=sorted(excluded_here), ordered=inventory)
 
 
@@ -97,43 +103,68 @@ def validate_record(row, taxonomy):
     return "labeled"
 
 
-def validate(plan, batches=None):
-    taxonomy = tomllib.loads((DATA / "taxonomy.toml").read_text())["subjects"]
-    ordered = plan["ordered"]
-    paths = sorted(LANE.glob("batch-*.jsonl")) if batches is None else batches
-    states, confidence = Counter(), Counter()
+def batch_records(paths, inventory, taxonomy):
+    records = {}
     for number, path in enumerate(paths, 1):
-        expected = ordered[(number - 1) * 50:number * 50]
-        require(path.name == f"batch-{number:03}.jsonl" and bool(expected), f"unexpected batch {path.name}")
-        records = [json.loads(line) for line in path.read_text().splitlines()]
-        require([[row["uuid"], row["name"]] for row in records] == expected, f"wrong cohort in {path.name}")
-        for line, row in enumerate(records, 1):
+        require(path.name == f"batch-{number:03}.jsonl", f"unexpected batch {path}")
+        batch = path.read_text().splitlines()
+        require(1 <= len(batch) <= 50, f"wrong batch size in {path}")
+        for line, text in enumerate(batch, 1):
             try:
-                states[validate_record(row, taxonomy)] += 1
+                row = json.loads(text)
+                uuid = row["uuid"]
+                require(uuid in inventory and inventory[uuid] == row["name"], "outside frozen cohort")
+                require(uuid not in records, "duplicate UUID")
+                records[uuid] = row, validate_record(row, taxonomy)
             except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(f"{path.name}:{line}: {error}") from error
-            confidence.update(label["confidence"] for label in row["labels"])
-    processed = sum(states.values())
+                raise ValueError(f"{path}:{line}: {error}") from error
+    return records
+
+
+def lane_state(plan, batches=None):
+    taxonomy = tomllib.loads((DATA / "taxonomy.toml").read_text())["subjects"]
+    inventory = dict(plan["ordered"])
+    paths = sorted(LANE.glob("batch-*.jsonl")) if batches is None else batches
+    own = batch_records(paths, inventory, taxonomy)
+    peer = batch_records(sorted((LANE.parent / "1391l").glob("batch-*.jsonl")), inventory, taxonomy)
+    require(not own.keys() & peer.keys(), "duplicate UUID across rollout lanes")
+    head = [uuid for uuid in inventory if uuid not in peer]
+    tail = [uuid for uuid in reversed(inventory) if uuid not in own]
+    require(list(own) == head[:len(own)], "head batches differ from frozen queue order")
+    require(list(peer) == tail[:len(peer)], "tail batches differ from frozen queue order")
+    states = Counter(state for _, state in own.values())
+    confidence = Counter(label["confidence"] for row, _ in own.values() for label in row["labels"])
+    pending = head[len(own):]
+    processed = len(own)
     receipt = dict(catalog_sha256=plan["catalog_sha256"], downloads_sha256=plan["downloads_sha256"],
-                holdouts_sha256=plan["holdouts_sha256"], catalog_shard=len(ordered) + len(plan["excluded"]),
-                holdouts=len(plan["excluded"]), batches=len(paths), processed=processed,
-                pending=len(ordered) - processed, done=states["labeled"], insufficient=states["insufficient_evidence"],
-                pending_taxonomy=states["pending_taxonomy"], confidence=dict(sorted(confidence.items())))
-    if states["judge_failed"]:
-        receipt["judge_failed"] = states["judge_failed"]
-    return receipt
+                   holdouts_sha256=plan["holdouts_sha256"], catalog_shard=len(inventory) + len(plan["excluded"]),
+                   holdouts=len(plan["excluded"]), batches=len(paths), processed=processed,
+                   peer_processed=len(peer), overlap=0, pending=len(pending), done=states["labeled"],
+                   insufficient=states["insufficient_evidence"], pending_taxonomy=states["pending_taxonomy"],
+                   judge_failed=states["judge_failed"], confidence=dict(sorted(confidence.items())))
+    return receipt, pending
+
+
+def validate(plan, batches=None):
+    return lane_state(plan, batches)[0]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--catalog", type=Path, default=SANDIA / "catalog.jsonl")
+    parser.add_argument("--catalog", type=Path, default=FROZEN_CATALOG)
     parser.add_argument("--downloads", type=Path, default=SANDIA / "downloads.json")
     parser.add_argument("--holdouts", type=Path, default=SANDIA / "maintenance/labeling-1377b/sample-ids.json")
     parser.add_argument("--complete", action="store_true")
     args = parser.parse_args()
     plan = scope(args.catalog, args.downloads, args.holdouts)
     expected = validate(plan)
-    require(expected == read_json(LANE / "progress.json"), "progress receipt does not match the batches")
+    recorded = read_json(LANE / "progress.json")
+    # Tail batches can land between head checkpoints.
+    peer_at_checkpoint = recorded["peer_processed"]
+    require(0 <= peer_at_checkpoint <= expected["peer_processed"], "invalid peer checkpoint")
+    expected_at_checkpoint = dict(expected, peer_processed=peer_at_checkpoint,
+                                  pending=expected["pending"] + expected["peer_processed"] - peer_at_checkpoint)
+    require(expected_at_checkpoint == recorded, "progress receipt does not match the batches")
     if args.complete:
         require(expected["pending"] == 0, "shard still has pending UUIDs")
         require(len(list(LANE.glob("gold-*.json"))) == expected["processed"] // 5000, "missing periodic gold receipt")

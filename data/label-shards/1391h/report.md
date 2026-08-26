@@ -1,8 +1,8 @@
-Shard 0–7 — 11,000 validated, 10,137 pending through batch-055.
-1391k — 5,000 new UUIDs. Seed 1398 passed. Rollout in progress.
-Outcomes — 9,864 labeled, 1,003 evidence holds, 133 taxonomy holds, 0 judge failures.
-Fresh gold pooled — P 0.793, R 0.941 over 150 UUIDs.
-Latest checked remote tip — `4899ff3d`.
+Shard 0–7 — 21,137 validated, 0 pending through batch-106.
+1391k — 15,137 new UUIDs. Shard queue exhausted.
+Outcomes — 18,601 labeled, 2,273 evidence holds, 263 taxonomy holds, 0 judge failures.
+Fresh gold pooled — P 0.806, R 0.937 over 250 UUIDs.
+Latest checked remote tip — `a8ca6708`.
 
 ## Dev seed 1395
 
@@ -36,10 +36,22 @@ Batches 026–030 were already validated on main. The continuation began at batc
 
 Batch 031 held `cereal_jll` using its original packet. The wrapped README was recovered after that packet was sent. Batches 032 onward resolve GitHub archive tags when preparing wrapped evidence. [Pinned cereal README](https://github.com/USCiLab/cereal/blob/ebef1e929807629befafbb2918ea1a08c7194554/README.md)
 
-Sandia had 225 GiB free when this report was generated.
+Sandia had 223 GiB free when this report was generated.
 
 | Seed | Matched | Extra | Missing | Precision | Recall | Exact subject sets | Decision |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [1398](gold-004.json) | 83 | 20 | 7 | 0.806 | 0.922 | 37/50 | Pass |
+| [1399](gold-005.json) | 74 | 14 | 5 | 0.841 | 0.937 | 37/50 | Pass |
+| [1400](gold-006.json) | 74 | 16 | 6 | 0.822 | 0.925 | 39/50 | Pass |
 
-Seed 1398 Sol omitted 3 taxonomy-hold rationale keys. The restored keys preserved the grade values. [gold-004.json](gold-004.json)
+On seed 1398, Sol omitted 3 taxonomy-hold rationale keys. The format repair preserved the grade values. [gold-004.json](gold-004.json)
+
+On seed 1399, Sol omitted 1 taxonomy-hold rationale key. The format repair preserved the grade values. [gold-005.json](gold-005.json)
+
+On seed 1400, Sol omitted 1 taxonomy-hold rationale key. The format repair preserved the grade values. [gold-006.json](gold-006.json)
+
+Seed 1400 Fable cited TenhouLogs line 2 as a JSON string and supplied the literal rationale `placeholder`. The citation was converted to an integer. Withholding that vote leaves the pair scores unchanged. [gold-006.json](gold-006.json)
+
+A format repair restored omitted taxonomy-hold rationale keys in one saved production reply from batch-086. The grade values were preserved.
+
+The shared catalog refreshed during batch 099. Its new shard contained zero added UUIDs and two removals from the pinned queue. Validation resumed with the recovered original snapshot, verified against catalog SHA-256 `9d021601726ee995462666d5aad50875d9f79beeba1846b1f5d02ef7adfa8496`. The two removed UUIDs retain their reviewed dispositions in the pinned shard.

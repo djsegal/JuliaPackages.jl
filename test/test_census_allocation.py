@@ -38,6 +38,19 @@ class CensusAllocationTest(TestCase):
                 self.run_measurement()
         self.assertEqual(run.call_count, 1)
 
+    def test_removed_child_retries_but_missing_root_fails(self):
+        child = subprocess.CalledProcessError(1, self.command, output="1\t/capsule/depot\n",
+                                              stderr="du: /capsule/work/pack.tmp: No such file or directory\n")
+        with patch("build_census.subprocess.run", side_effect=[child, self.success]) as run:
+            self.assertEqual(self.run_measurement(), 36 * 1024)
+        self.assertEqual(run.call_count, 2)
+
+        root = subprocess.CalledProcessError(1, self.command, stderr="du: /capsule/work: No such file or directory\n")
+        with patch("build_census.subprocess.run", side_effect=root) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_measurement()
+        self.assertEqual(run.call_count, 1)
+
 
 if __name__ == "__main__":
     main()

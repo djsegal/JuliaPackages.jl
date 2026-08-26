@@ -4,6 +4,10 @@ The current taxonomy has independent subjects for mathematics, statistics and ma
 
 `label_review.tsv` records human-readable judgments against package README evidence. The exporter adds the README URL and Git blob hash from the cached host response. A registry record with the JLL package suffix and a dependency on the registered JLLWrappers or LazyJLLWrappers UUID earns a separate operational label. Its evidence records the registry revision and dependency ranges that establish packaging history. Exact release archives can additionally identify the source format, declared platforms, and products shared across platform declarations. The wrapped library's subject requires a separate review.
 
+## Evidence sources
+
+Source code is package-local evidence: module and function docstrings, exported names grouped by purpose, `examples/` and `test/` content, and `docs/src/`. Read files only; never run package code.
+
 ## Multi-label rule
 
 A package gets a category/subcategory pair when its own docs, README, exports or exact wrapped product present that capability as something a user would come to the package for. Interface conformance alone (implements Tables.jl, AbstractArray, plotting recipes for its own types) is not a label unless the package documents it as a primary feature. JLL packages take the pairs of the wrapped library's documented capabilities. Dependencies stay context only.
@@ -191,3 +195,13 @@ Write `VERIFIED` with the prompt SHA-256 and filter ID after a pass. On seed 139
 The 1391k continuation ruling sets the periodic stop thresholds at precision below 0.75 or recall below 0.90. Check 50 fresh UUIDs every 5,000 rollout UUIDs using the prompt and filter in `VERIFIED`. Save each check in `1391h/gold-NNN.json` and pool the pair counts from all fresh checks in `1391h/pooled.json`. Tune the deterministic confidence and sibling filter on all gold sets at integration and apply it to stored grades.
 
 Before recording an evidence hold, attempt to fetch the package-local README and documentation index within the source request limits. For a JLL, also seek the wrapped project's README and record the fetch attempts.
+
+## Agreement for source-derived topical labels
+
+Under the December 13, 2026 owner ruling, a topical pair derived only from package code or upstream text requires two independent judgments. For the 1391o recovery cohort, Sol receives the same frozen evidence packet as Astra, including the source-evidence ruling, and applies the verified browse-test prompt with Astra's labels hidden. Freeze Sol's grades before comparing exact category and subcategory pairs. Retain the Astra citation for each shared pair. For a JLL, the topical claim needs documentation for the exact wrapped product. The registry-backed Binary artifacts label follows its existing operational rule.
+
+For former shard 0–7 holds, record `no_public_description` when review yields no retained topical pair. Preserve the source attempts and any previous taxonomy finding. This state can include public material whose proposed topic did not pass review or whose documented purpose has no pair in the current taxonomy. The coverage page should display **No public description** and count distinct UUIDs in this state from the effective review records. Show that state on the package page in place of inferred topics.
+
+Use the 1391o gold sample for development reporting. Draw a fresh 50 from the filtered labeled UUIDs, excluding earlier samples, and send the same blind packet and prompt to Sol, Gemini, and Grok. A pair enters gold with two votes. The prediction is precision of at least 0.75 and recall of at least 0.85. Stop integration if fresh pair precision is below 0.70. Unfiltered source-derived grades are audit evidence. [Verified prompt](../data/label-shards/1391h/VERIFIED)
+
+The 1391p fresh gold scored 0.624 precision and 0.869 recall and triggered the stop rule. Treat the 1391p candidate replacements as audit evidence. Keep both the unfiltered 1391o labels and the filtered 1391p candidates out of site integration. [1391p report](../data/label-shards/1391p/report.md)

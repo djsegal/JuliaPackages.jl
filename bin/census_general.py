@@ -4,17 +4,19 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import fcntl
+from functools import cache
 from hashlib import sha256
 import json
+import os
 from os import scandir
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from time import monotonic, time
+from time import monotonic, sleep, time
 
-from build_census import GENERAL, RETRY_SECONDS, build_targets, jobs, julia_count, read_receipt, registry_fingerprint, registry_snapshot
+from build_census import GENERAL, RETRY_SECONDS, build_priority, build_targets, jobs, julia_count, read_receipt, registry_fingerprint, registry_snapshot
 from census_capsule import HEX64, JOB_DISK_LIMIT, SOURCE_BUDGET, RegistryOverlap, run
 from registry_census import fixture_registries
 from runtime_projection import receipt_paths
@@ -61,7 +63,14 @@ def release_key(item):
     return tuple(item[key] for key in ('name', 'uuid', 'version', 'tree'))
 
 
-def select_candidates(candidates, limit, historical, last_attempt, explicit, now, ready=()):
+@cache
+def census_receipt(path):
+    # Attempt receipts are published once, and the scheduled cycle reloads between scans.
+    body = path.read_bytes()
+    return json.loads(body), sha256(body).hexdigest(), path.stat().st_mtime
+
+
+def select_candidates(candidates, limit, historical, last_attempt, explicit, now, ready=(), *, ranked=False):
     queues = {'first_observation': [], 'environment_recheck': [], 'due_retry': []}
     classified = []
     seen = set()
@@ -83,7 +92,7 @@ def select_candidates(candidates, limit, historical, last_attempt, explicit, now
         classified.append(choice)
         if not explicit:
             queues[purpose].append(choice)
-    if explicit:
+    if explicit or ranked:
         return classified[:limit]
     reserved = [queue[0] for queue in queues.values() if queue]
     remaining = [choice for queue in queues.values() for choice in queue[1:]]
@@ -101,17 +110,16 @@ def observations(base, eligible, location, *, include_local=False):
         local = path.parent.parent.parent == location
         if local and not include_local:
             continue
-        body = path.read_bytes()
-        receipt = json.loads(body)
+        receipt, checksum, stamp = census_receipt(path)
         for row in receipt['results']:
             key = release_key(row['request'])
             if key not in keys or row['status'] != 'verified':
                 continue
             origin = {
-                'receipt': str(path.relative_to(base)), 'sha256': sha256(body).hexdigest(),
+                'receipt': str(path.relative_to(base)), 'sha256': checksum,
                 'job': row['job'], 'registry_generation': row.get('registry_generation'),
                 'registry_set_sha256': row['registry_set_sha256'], 'queue_scope': row['queue_scope'],
-                'observed_at': receipt.get('observed_at') or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+                'observed_at': receipt.get('observed_at') or datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
                 'julia_revision': row['julia_revision'], 'platform': row['platform'],
             }
             if not local and key not in historical:
@@ -133,10 +141,10 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
     outcomes.mkdir(exist_ok=True)
     previous = {}
     for path in outcomes.glob('*/receipt.json'):
-        for row in json.loads(path.read_text())['results']:
+        receipt, _, stamp = census_receipt(path)
+        for row in receipt['results']:
             target = row['request']
             key = (target['uuid'], target['version'], target['tree'])
-            stamp = path.stat().st_mtime
             before, prior = previous.get(key, (0, {}))
             if (row['status'] == 'verified', stamp) > (prior.get('status') == 'verified', before):
                 previous[key] = (stamp, row)
@@ -162,14 +170,16 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
     if archive_path.is_dir():
         with scandir(archive_path) as entries:
             archives = {entry.name.split('.', 1)[0] for entry in entries if entry.name.endswith(('.tar.gz', '.tar.zst')) and entry.is_file()}
-    candidates.sort(key=lambda item: (release_key(item) not in historical, last_attempt(item),
+    dependency_file = root / ('dependencies.tsv' if not active else f'registry-current/{active}/dependencies.tsv')
+    priority = build_priority(root, dependency_file)
+    candidates.sort(key=lambda item: (*priority(item['uuid']), release_key(item) not in historical, last_attempt(item),
                                       item["tree"] not in archives, item['name']))
     readiness = root / 'maintenance/census-simple-projects.jsonl'
     ready = set()
     if readiness.is_file() and not names:
         with readiness.open() as stream:
             ready = {release_key(item) for item in map(json.loads, stream) if item['tree'] in archives}
-    selections = select_candidates(candidates, limit, historical, last_attempt, bool(names), now, ready)
+    selections = select_candidates(candidates, limit, historical, last_attempt, bool(names), now, ready, ranked=True)
     selected = [item for item, _ in selections]
     purposes = {release_key(item): purpose for item, purpose in selections}
     if names and len(selected) != len(names):
@@ -274,13 +284,17 @@ def alternate_run(root, base, preflight, registry_uuid, limit, fetch, scope='cur
     verified, recent = set(), set()
     now = time()
     for path in outcomes.glob('*/receipt.json'):
-        for row in json.loads(path.read_text())['results']:
+        receipt, _, stamp = census_receipt(path)
+        for row in receipt['results']:
             key = release_key(row['request'])
             if row['status'] == 'verified':
                 verified.add(key)
-            elif now - path.stat().st_mtime < RETRY_SECONDS:
+            elif now - stamp < RETRY_SECONDS:
                 recent.add(key)
-    due = [row for row in selected if release_key(row) not in verified | recent][:limit]
+    dependency_file = root / 'dependencies.tsv' if scope == 'original' else census.with_name('dependencies.tsv')
+    priority = build_priority(root, dependency_file)
+    due = sorted((row for row in selected if release_key(row) not in verified | recent),
+                 key=lambda row: priority(row['uuid']))[:limit]
     if not due:
         return {**identity, 'state': 'no_due_candidates', 'candidate_roots': len(selected),
                 'verified_candidates': sum(release_key(row) in verified for row in selected)}
@@ -399,7 +413,7 @@ def scheduled_full_tail(root, cycle_started):
         if result.returncode:
             break
         started = monotonic()
-        if shard == 1 and started < tail_cutoff:
+        if shard == 1:
             pin = current_admission(generation(root))
             if pin and current_ready(root, pin, 4):
                 result = subprocess.run([sys.executable, Path(__file__).with_name('census_full.py'), '--current', '--next', '4', '--scheduled-tail'])
@@ -447,8 +461,11 @@ def main():
             print(json.dumps(alternate_round_robin(root, base, args.limit, args.fetch,
                                                    'original' if args.scope == 'original' else 'current'), sort_keys=True))
             return
+        work_selected = False
         for scope in ('original', 'current') if args.scope == 'both' else (args.scope,):
-            print(json.dumps(scope_run(root, base, scope, args.limit, set(args.name), args.fetch, args.recheck), sort_keys=True), flush=True)
+            report = scope_run(root, base, scope, args.limit, set(args.name), args.fetch, args.recheck)
+            work_selected |= report.get('selected', 0) > 0
+            print(json.dumps(report, sort_keys=True), flush=True)
         if args.scope == 'both' and args.fetch and not args.name:
             print(json.dumps(alternate_round_robin(root, base, min(args.limit, 2), args.fetch), sort_keys=True), flush=True)
             print(json.dumps(alternate_round_robin(root, base, 1, args.fetch, 'original'), sort_keys=True), flush=True)
@@ -456,6 +473,10 @@ def main():
     # Keep all four incumbent scopes and the first original shard ahead of the current tail.
     if args.scope == 'both' and args.fetch and not args.name and root == Path('${JULIAPACKAGES_DATA}'):
         scheduled_full_tail(root, cycle_started)
+        if work_selected and shutil.disk_usage(root).free >= STOP_AT + SOURCE_BUDGET + JOB_DISK_LIMIT:
+            # Let publication acquire the census lock between cycles and reload the live worker code.
+            sleep(1)
+            os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 if __name__ == '__main__':

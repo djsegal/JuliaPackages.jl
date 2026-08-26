@@ -43,6 +43,18 @@ def jobs(queue):
             yield name, str(UUID(uuid)), version
 
 
+def build_priority(root, dependencies):
+    observations = root / "downloads.json"
+    downloads = json.loads(observations.read_text())["counts"] if observations.is_file() else {}
+    with_dependencies = {}
+    if dependencies.is_file():
+        with dependencies.open() as stream:
+            for line in stream:
+                depender, dependee = line.rstrip("\n").split("\t")
+                with_dependencies.setdefault(dependee, set()).add(depender)
+    return lambda uuid: (-downloads.get(uuid, 0), -len(with_dependencies.get(uuid, ())))
+
+
 def build_targets(census, queue, excluded=()):
     versions = {uuid: version for _, uuid, version in queue}
     targets = {}
@@ -172,13 +184,20 @@ def prepare_registries(root, depot, registries, shared):
 def allocated_bytes(*paths):
     command = ["du", "-sk", *map(str, paths)]
     environment = {**os.environ, "LC_ALL": "C"}
+    descendants = tuple(f"du: {str(path).rstrip('/')}/" for path in paths)
     for attempt in range(3):
         try:
             measurement = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as error:
             diagnostics = error.stderr.splitlines() if error.stderr else []
-            interrupted = diagnostics and all(line.endswith(": Interrupted system call") for line in diagnostics)
-            if error.returncode != 1 or not interrupted or attempt == 2:
+            transient = diagnostics and all(
+                line.endswith(": Interrupted system call")
+                or (line.startswith(descendants) and line.endswith(": No such file or directory"))
+                for line in diagnostics
+            )
+            if error.returncode != 1 or not transient or attempt == 2:
+                if error.stderr:
+                    error.add_note(error.stderr.strip())
                 raise
         else:
             return sum(int(line.split(maxsplit=1)[0]) * 1024 for line in measurement.stdout.splitlines())

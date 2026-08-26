@@ -26,7 +26,7 @@ from compose_catalog import (GENERAL, add_community_links, add_description, add_
                              retain_discovered_publishers, stdlib_authorities)
 from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
 from catalog_summary import linked_discovery
-from census_capsule import matches_shipped_manifest_entry, normalized_version, reusable_runtime, runtime_identity
+from census_capsule import CapsuleRun, matches_shipped_manifest_entry, normalized_version, reusable_runtime, runtime_identity
 from census_offline_pilot import stage_archive
 import census_full
 from build_census import build_targets, matching_outcome, receipt_history, receipt_scope, registry_snapshot, terminal_outcome
@@ -345,11 +345,11 @@ REPL = "repl"
             with self.assertRaisesRegex(ValueError, "reviewed pin"):
                 census_full.next_rows(root, 1)
 
-    def test_scheduled_full_tail_consumes_current_queue_with_time_left(self):
+    def test_scheduled_full_tail_prioritizes_one_current_shard_even_after_cutoff(self):
         root = Path("${JULIAPACKAGES_DATA}")
         for elapsed, returncode, expected in (
             (255, 0, [["--next", "4"], ["--current", "--next", "4", "--scheduled-tail"], ["--next", "4"]]),
-            (300, 0, [["--next", "4"]]),
+            (300, 0, [["--next", "4"], ["--current", "--next", "4", "--scheduled-tail"]]),
             (255, 75, [["--next", "4"]]),
         ):
             with self.subTest(elapsed=elapsed, returncode=returncode), \
@@ -361,6 +361,30 @@ REPL = "repl"
                     redirect_stdout(io.StringIO()):
                 census_general.scheduled_full_tail(root, 0)
                 self.assertEqual(expected, [call.args[0][2:] for call in run.call_args_list])
+
+    def test_new_registry_pair_reuses_each_exact_snapshot(self):
+        alternate = "01251907-5da5-4648-88a5-e27f7a11fa45"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            (root / "toolchains/julia-1.13.5/share/julia/compiled").mkdir(parents=True)
+            store = root / "build-census/offline-general/registries"
+            registries = [{"uuid": uuid, "sha256": checksum} for uuid, checksum in (
+                (GENERAL, "a" * 64), (alternate, "b" * 64))]
+            expected = []
+            for entry in registries:
+                path = store / entry["sha256"] / "registries" / entry["uuid"]
+                path.mkdir(parents=True)
+                (path / ".snapshot").write_text(entry["sha256"])
+                (path / "Registry.toml").write_text("[packages]\n")
+                expected.append(path)
+            attempt = root / "attempt"
+            attempt.mkdir()
+            with patch("census_capsule.digest", return_value="c" * 64):
+                runner = CapsuleRun(root, attempt, registries[0]["sha256"], False, (),
+                                    registry=registries[0], production={"scope": "general_plus_one_admission"},
+                                    alternate=registries[1])
+            self.assertEqual(list(runner.registries), expected)
+            self.assertEqual(list(runner.registry_parameters.values()), expected)
 
     def test_archived_origins_preserve_the_original_host_and_remain_leads(self):
         with tempfile.TemporaryDirectory() as work:

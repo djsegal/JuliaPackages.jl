@@ -18,6 +18,7 @@ import tomllib
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import URLError
+from uuid import UUID
 
 from build_census import allocated_bytes, julia_count, prepare_registries, registry_fingerprint
 from census_offline_pilot import PROFILE, stage_archive, verify_policy
@@ -176,26 +177,39 @@ class CapsuleRun:
             if alternate or not production or not overlap_experiment or allow_fetch:
                 raise ValueError('A full registry set requires a fenced resolver experiment')
             registries.update((entry['uuid'], entry) for entry in resolver_registries)
+        paths = {}
         if production:
             pin = registry_fingerprint(registries) if len(registries) > 1 else fingerprint
-            local = root / 'build-census/offline-general/registries' / pin
-            prepare_registries(root, local, registries, local)
+            store = root / 'build-census/offline-general/registries'
+            local = store / pin
+            for uuid, entry in registries.items():
+                if str(UUID(uuid)) != uuid or not HEX64.fullmatch(entry['sha256']):
+                    raise ValueError('Invalid registry snapshot identity')
+                relative = Path('registries') / uuid
+                pinned = local / relative
+                if (pinned / '.snapshot').is_file():
+                    paths[uuid] = pinned.resolve()
+                else:
+                    depot = store / entry['sha256']
+                    prepare_registries(root, depot, {uuid: entry}, shared)
+                    paths[uuid] = (depot / relative).resolve()
         elif registry is None:
             local = shared
         else:
             local = work / 'metadata'
             prepare_registries(root, local, registries, shared)
-        self.registry = (local / 'registries' / GENERAL).resolve()
-        self.registries = {self.registry: fingerprint}
-        for uuid, entry in registries.items():
-            if uuid != GENERAL:
-                self.registries[(local / 'registries' / uuid).resolve()] = entry['sha256']
+        if not production:
+            paths = {uuid: (local / 'registries' / uuid).resolve() for uuid in registries}
+        self.registry = paths[GENERAL]
+        self.registries = {path: fingerprint if uuid == GENERAL else registries[uuid]['sha256']
+                           for uuid, path in paths.items()}
         self.check_registries()
         self.julia = (root / 'toolchains/julia-1.13.5').resolve()
         self.shipped = self.julia / 'share/julia'
         if self.shipped.resolve() != self.shipped or not (self.shipped / 'compiled').is_dir():
             raise ValueError('Pinned toolchain shipped depot unavailable')
         self.production = production
+        self.optimized = (production or {}).get('compare_no_declarations', False)
         self.full_registry = bool(resolver_registries)
         self.origins = {}
         self.overlapping_uuids = set()
@@ -210,8 +224,13 @@ class CapsuleRun:
         self.sealed = work / 'sealed'
         self.sealed.mkdir()
         self.profile = work / 'capsule.sb'
+        if len(paths) == 1 or all(path.parent == local / 'registries' for path in self.registries):
+            self.registry_parameters = {'REGISTRY_DIR': self.registry.parent if len(paths) > 1 else self.registry}
+        else:
+            self.registry_parameters = {f'REGISTRY_{index}': path for index, path in enumerate(self.registries)}
+        registry_rules = ''.join(f'\n  (subpath (param "{param}"))' for param in self.registry_parameters)
         self.profile.write_text(PROFILE.read_text().replace('(subpath (param "SOURCE_DIR"))',
-            '(subpath (param "SOURCE_DIR"))\n  (subpath (param "REGISTRY_DIR"))'))
+            '(subpath (param "SOURCE_DIR"))' + registry_rules))
         self.runner = self.sealed / 'capsule.jl'
         shutil.copyfile(Path(__file__).with_suffix('.jl'), self.runner)
         self.environment = {
@@ -226,6 +245,8 @@ class CapsuleRun:
         self.archive_dir = work / 'acquired'
         self.archive_dir.mkdir()
         self.downloaded = 0
+        self.download_seconds = 0.0
+        self.receipt_seconds = 0.0
         self.allow_fetch = allow_fetch
         self.archive_caches = archive_caches
         self.opener = build_opener(ProxyHandler({}), PublicArchiveRedirect())
@@ -239,13 +260,15 @@ class CapsuleRun:
 
     def prefix(self, job):
         return ['/usr/bin/sandbox-exec', '-D', f'JOB_DIR={job}', '-D', f'SOURCE_DIR={self.sealed}',
-                '-D', f'REGISTRY_DIR={self.registry.parent if len(self.registries) > 1 else self.registry}', '-D', f'JULIA_ROOT={self.julia}', '-f', str(self.profile)]
+                *(item for name, path in self.registry_parameters.items() for item in ('-D', f'{name}={path}')),
+                '-D', f'JULIA_ROOT={self.julia}', '-f', str(self.profile)]
 
-    def phase(self, job, phase, table, include_sources=True):
+    def phase(self, job, phase, table, include_sources=True, *, minimal_compile=False):
         if julia_count():
             raise RuntimeError('Julia slot busy')
+        resolver_flags = ['--compile=min'] if phase == 'resolve' and (self.optimized or minimal_compile) else []
         command = [*self.prefix(job), str(self.julia / 'bin/julia'), '--startup-file=no', '--pkgimages=existing',
-                   '--compiled-modules=existing', f'--project={job}', str(self.runner), phase,
+                   '--compiled-modules=existing', *resolver_flags, f'--project={job}', str(self.runner), phase,
                    '|'.join(map(str, self.registries)), str(table)]
         manifest = job / 'Manifest.toml'
         before = digest(manifest) if manifest.is_file() else None
@@ -268,6 +291,7 @@ class CapsuleRun:
             status = 'registry_changed'
         return {'status': status, 'wall_seconds': round(elapsed, 3), 'cpu_seconds': round(cpu_seconds()-cpu, 3),
                 **({'mode': PRECOMPILE_MODE} if phase == 'precompile' else {}),
+                **({'compile': 'min' if resolver_flags else 'default'} if phase == 'resolve' else {}),
                 'depot_delta_bytes': allocated_bytes(job / 'depot') - bytes_before,
                  'job_allocated_bytes': allocated_bytes(job), 'job_disk_limit_bytes': JOB_DISK_LIMIT,
                 'manifest_before': before, 'manifest_after': after}
@@ -327,6 +351,7 @@ class CapsuleRun:
         if not storage and not (expected_digest and url.startswith('https://github.com/JuliaBinaryWrappers/')
                                 and '/releases/download/' in url):
             raise Unsupported('unapproved acquisition origin')
+        started = monotonic()
         try:
             with self.opener.open(url, timeout=15) as response:
                 if storage and response.url != url:
@@ -335,6 +360,8 @@ class CapsuleRun:
         except URLError as error:
             raise Unsupported(f'archive_unavailable: {tree}: {error.reason}', blocked_archive=coordinate,
                               reason_code='archive_unavailable') from error
+        finally:
+            self.download_seconds += monotonic() - started
         self.downloaded += len(data)
         if len(data) > COMPRESSED_LIMIT or self.downloaded > SOURCE_BUDGET:
             reason_code = 'archive_wire_limit' if len(data) > COMPRESSED_LIMIT else 'tranche_download_limit'
@@ -347,11 +374,12 @@ class CapsuleRun:
             output.write(data)
         return path, checksum, 'verified_bounded_fetch'
 
-    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT):
+    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False):
         if allocated_bytes(self.sealed, self.archive_dir) + TREE_LIMIT > SOURCE_BUDGET:
             raise Unsupported('sealed input allocation limit')
         staging = Path(tempfile.mkdtemp(prefix='stage-', dir=self.archive_dir)) / tree
-        stage_archive(archive, staging, checksum, tree, limit=limit)
+        # The digest binds the staged bytes to the archive whose tree was checked.
+        stage_archive(archive, staging, checksum, tree, limit=limit, tree_verified=self.optimized and tree_verified)
         return staging
 
     def source(self, entry, slug):
@@ -367,6 +395,7 @@ class CapsuleRun:
             receipt = store / 'receipts' / f'{uuid}-{registry}-{tree}.json'
             proof = json.loads(receipt.read_text()) if receipt.is_file() else {}
             limit = COMPRESSED_LIMIT
+            tree_verified = False
             if ((proof.get('uuid'), proof.get('registry'), proof.get('version'), proof.get('tree'))
                     == (uuid, registry, version, tree) and receipt_limit(proof) > COMPRESSED_LIMIT):
                 archive = receipt_archive_path(store, proof)
@@ -381,9 +410,10 @@ class CapsuleRun:
                     if not fallback:
                         raise
                     archive, checksum, cache = fallback
+                tree_verified = True
             if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
                 raise RuntimeError('disk_floor')
-            staging = self.stage_input(archive, checksum, tree, limit=limit)
+            staging = self.stage_input(archive, checksum, tree, limit=limit, tree_verified=tree_verified)
             declared = package_project(staging)
             if not declared:
                 raise Unsupported(f'{name}: missing project declaration')
@@ -413,7 +443,7 @@ class CapsuleRun:
             archive, actual, cache = self.archive(tree, declared_url, checksum)
             path = self.sealed / 'artifacts' / tree
             if not path.exists():
-                staging = self.stage_input(archive, actual, tree)
+                staging = self.stage_input(archive, actual, tree, tree_verified=True)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 staging.rename(path)
             self.artifact_receipts[key] = {'tree': tree, 'sha256': actual, 'declared_url': declared_url,
@@ -482,8 +512,11 @@ class CapsuleRun:
 
     def runtime(self, job, request, phases, report):
         report['resolved_manifest_sha256'] = digest(job / 'Manifest.toml')
+        started = monotonic()
+        download_before = self.download_seconds
         try:
             table, sources, target, shipped = self.stage(job, request, report)
+            report['source_seal_seconds'] = round(monotonic() - started - (self.download_seconds - download_before), 3)
             report.update(sources=sources, shipped_entries=shipped, artifacts=[])
             self.save_job(job, {**report, 'status': 'source_verified'})
             if 'test' in phases:
@@ -491,31 +524,47 @@ class CapsuleRun:
                 if not entry.is_file():
                     raise Unsupported('upstream_test_entry_unavailable')
                 report['test_entry'] = {'path': 'test/runtests.jl', 'sha256': digest(entry)}
-            report['phases']['artifacts'] = self.phase(job, 'artifacts', table)
-            self.save_job(job, {**report, 'status': 'artifact_inspection'})
-            if report['phases']['artifacts']['status'] != 'verified':
-                message = (job / 'artifacts.log').read_text(errors='replace')
-                reason = re.search(r'unsupported artifact (?:platform|without download): [^\n]+', message)
-                report['status'] = 'artifact_metadata_failed'
-                if reason:
-                    code = 'artifact_platform_unavailable' if 'artifact platform:' in reason[0] else 'artifact_download_undeclared'
-                    report.update(status='unsupported', reason=reason[0], reason_code=code)
-                return None
-            artifact_log = (job / 'artifacts.log').read_text().splitlines()
+            # Install repeats the source tree and package location proofs before Pkg runs.
+            no_declarations = self.optimized and phases[0] == 'install' and not any(
+                (Path(line.split('\t')[-1]) / name).is_file()
+                for line in table.read_text().splitlines() for name in ('Artifacts.toml', 'JuliaArtifacts.toml')
+            )
+            artifact_log = []
+            if no_declarations:
+                report['phases']['artifacts'] = {'status': 'materialization_pending', 'evidence': 'no_declarations'}
+            else:
+                report['phases']['artifacts'] = self.phase(job, 'artifacts', table)
+                self.save_job(job, {**report, 'status': 'artifact_inspection'})
+                if report['phases']['artifacts']['status'] != 'verified':
+                    message = (job / 'artifacts.log').read_text(errors='replace')
+                    reason = re.search(r'unsupported artifact (?:platform|without download): [^\n]+', message)
+                    report['status'] = 'artifact_metadata_failed'
+                    if reason:
+                        code = 'artifact_platform_unavailable' if 'artifact platform:' in reason[0] else 'artifact_download_undeclared'
+                        report.update(status='unsupported', reason=reason[0], reason_code=code)
+                    return None
+                artifact_log = (job / 'artifacts.log').read_text().splitlines()
             report['deferred_lazy_artifacts'] = [
                 line.split('\t', 2)[1:] for line in artifact_log if line.startswith('deferred_lazy_artifact\t')]
             artifact_rows = [line.split('\t')[1:] for line in artifact_log if line.startswith('artifact\t')]
             artifact_phase = report['phases']['artifacts']
             artifact_phase.update(status='materialization_pending', metadata_status='verified')
+            started = monotonic()
+            download_before = self.download_seconds
             for tree, checksum, url in sorted({tuple(row) for row in artifact_rows}):
                 report['artifacts'].append(self.artifact(tree, checksum, url))
             write_table(job / 'artifacts.tsv', [(artifact['tree'], str(self.sealed / 'artifacts' / artifact['tree']))
                                                 for artifact in report['artifacts']])
-            artifact_phase.update(status='verified', materialized=len(report['artifacts']))
+            artifact_phase['seal_seconds'] = round(monotonic() - started - (self.download_seconds - download_before), 3)
+            if not no_declarations:
+                artifact_phase.update(status='verified', materialized=len(report['artifacts']))
             report['status'] = 'verified'
             for phase in phases:
                 result = self.phase(job, phase, table)
                 report['phases'][phase] = result
+                if no_declarations and phase == 'install':
+                    artifact_phase.update(status='verified' if result['status'] == 'verified' else 'materialization_failed',
+                                          materialized=0)
                 self.save_job(job, {**report, 'status': 'running'})
                 if (phase == 'install' and result['status'] == 'verified' and self.environment
                         and phases == ['install', 'precompile', 'load']):
@@ -559,18 +608,29 @@ class CapsuleRun:
 
     def save_job(self, job, report):
         if self.production:
+            started = monotonic()
             path = job / 'outcome.partial'
             path.write_text(json.dumps(report, sort_keys=True) + '\n')
             path.replace(job / 'outcome.json')
+            self.receipt_seconds += monotonic() - started
 
     def resolve(self, batch, plans):
         table = write_table(batch / 'requests.tsv', [(str(job), str(request), str(extras or ''))
                                                     for job, request, extras in plans])
-        return self.phase(batch, 'resolve', table, include_sources=False)
+        first = self.phase(batch, 'resolve', table, include_sources=False)
+        if (first['status'] != 'timeout' or first['cpu_seconds'] >= 15
+                or any((job / 'resolved.txt').exists() or (job / 'resolve-error.log').exists()
+                       for job, _, _ in plans)):
+            return first
+        (batch / 'resolve.log').rename(batch / 'resolve-first.log')
+        # A startup stall can exhaust the deadline before the resolver reaches any root.
+        return {**self.phase(batch, 'resolve', table, include_sources=False, minimal_compile=True),
+                'startup_retry': first}
 
 
 def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
         alternate=None, runtime_candidates=None, *, resolver_registries=()):
+    setup_started = monotonic()
     runner = CapsuleRun(root, work, fingerprint, fetch, archive_caches, registry, production, alternate, runtime_candidates,
                         overlap_experiment=bool(resolver_registries), resolver_registries=resolver_registries)
     verify_job = prepare_job(work, 'fence')
@@ -649,7 +709,10 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
                'observed_at': datetime.now(timezone.utc).isoformat(),
                'fence': 'loopback_denied_source_read_only_sibling_denied', 'resolver_mode': 'batch' if batch_resolver else 'per_request',
                'resolver': resolve_receipts, 'results': results, 'wall_seconds': round(elapsed, 3),
+               'setup_seconds': round(begin - setup_started, 3),
                'requests_per_hour': round(len(results) * 3600 / elapsed, 2), 'completed': dict(Counter(x['status'] for x in results)),
+               'verified_per_hour': round(sum(x['status'] == 'verified' for x in results) * 3600 / elapsed, 2),
+               'download_seconds': round(runner.download_seconds, 3), 'outcome_write_seconds': round(runner.receipt_seconds, 3),
                'downloaded_bytes': runner.downloaded, 'sealed_allocated_bytes': allocated_bytes(runner.sealed),
                'julia_launcher_sha256': digest(runner.julia / 'bin/julia'), 'registry_archive': registry, 'alternate_registry_archive': alternate}
     if resolver_registries:
@@ -662,8 +725,10 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
         receipt['peak_process_limit'] = 2
         receipt['allocated_bytes'] = allocated_bytes(work)
     partial = work / 'receipt.partial'
+    started = monotonic()
     partial.write_text(json.dumps(receipt, indent=2) + '\n')
     partial.replace(work / 'receipt.json')
+    receipt['receipt_write_seconds'] = round(monotonic() - started, 3)
     return receipt
 
 

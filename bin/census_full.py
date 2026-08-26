@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from build_census import build_targets, jobs, julia_count, registry_fingerprint, registry_snapshot
+from build_census import build_priority, build_targets, jobs, julia_count, registry_fingerprint, registry_snapshot
 from census_capsule import CURRENT_FULL_REGISTRY_SCOPE, FULL_REGISTRY_SCOPE, GENERAL, JOB_DISK_LIMIT, SOURCE_BUDGET, digest, run
 from registry_census import fixture_registries
 from storage_guard import STOP_AT
@@ -104,7 +104,8 @@ def current_ready(root, pin, limit):
         ledger = attempted if path.parents[2].name == active else prior
         ledger.update(coordinate(row["request"]) for row in json.loads(path.read_text())["results"])
     ready = [row for row in pin["cohort"] if coordinate(row) not in attempted]
-    return sorted(ready, key=lambda row: coordinate(row) in prior)[:limit]
+    priority = build_priority(root, root / "registry-current" / active / "dependencies.tsv")
+    return sorted(ready, key=lambda row: (*priority(row["uuid"]), coordinate(row) in prior))[:limit]
 
 
 def ready_rows(root):
@@ -121,7 +122,8 @@ def next_rows(root, limit, range_frontier=False, with_dependencies=False, altern
         for row in json.loads(path.read_text())["results"]
     }
     selected = []
-    for row in ready_rows(root):
+    priority = build_priority(root, root / "dependencies.tsv")
+    for row in sorted(ready_rows(root), key=lambda row: priority(row["uuid"])):
         request = {**row, "registry_uuid": row["registry"]}
         if ((range_frontier and not row["range_frontier"])
                 or (with_dependencies and not row["direct_and_weak_dependency_count"])
@@ -173,6 +175,15 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.exit(75, "Shared census lock is busy\n")
+        fixture = root / "maintenance/1377zzzq-census-fixture"
+        if args.next == 4 and not args.current and (fixture / "pending").exists():
+            from runpy import run_path
+            if julia_count() or shutil.disk_usage(root).free < STOP_AT + SOURCE_BUDGET + JOB_DISK_LIMIT:
+                parser.exit(75, "Julia slot or Sandia reserve unavailable\n")
+            (fixture / "pending").rename(fixture / "started")
+            script = ORIGINAL.parents[1] / "1377zzzq/replay.py"
+            run_path(str(script))["replay"](root, fixture, admit, current_admission, sync_receipt)
+            (fixture / "started").rename(fixture / "complete")
         if args.current:
             from census_general import generation
 

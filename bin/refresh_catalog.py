@@ -16,6 +16,7 @@ import tarfile
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 from advisory_feed import projection_path, refresh as refresh_advisories
 from catalog_input_scan import directory_stamps
@@ -197,6 +198,8 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
             # Leave an active publication undisturbed. Release this probe before scanning inputs.
             with ExitStack() as probe:
                 if not publication_lock(locks if passage_catch_up is not None else probe, root, wait):
+                    return
+                if passage_catch_up is None and resume_passage_tail(root):
                     return
         began = monotonic()
         feed = root / "maintenance/general-feed.json"
@@ -427,11 +430,55 @@ def refresh_readmes(rails):
 
 
 def publish_coverage(root, catalog, rails, generation, snapshot, *, base_summary=None):
+    tail = root / "maintenance/passage-tail.json"
+    identity = {"snapshot": snapshot, "registry_generation": generation}
+    atomic_json(tail, {**identity, "state": "pending"})
     stats = {"stage": "failed"}
     try:
-        stats = refresh_passages(root, catalog, rails, missing=passage_gaps(rails))
+        cursor = root / "maintenance/passage-gap-cursor.json"
+        after = read_json(cursor).get("after") or ""
+        page = passage_gap_page(rails, after)
+        print(f"Passage gap page: {len(page['missing'])} missing, through {page['through']}.", flush=True)
+        stats = refresh_passages(root, catalog, rails, missing=set(page["missing"]))
     finally:
         refresh_summary(root, catalog, generation, snapshot, stats, base_summary=base_summary)
+    if stats.get("stage") == "complete":
+        atomic_json(cursor, {"after": page["through"]})
+        atomic_json(tail, {**identity, "state": "complete"})
+    else:
+        raise RuntimeError(f"Passage refresh incomplete: {stats['stage']}")
+
+
+def resume_passage_tail(root):
+    pending = read_json(root / "maintenance/passage-tail.json")
+    if pending.get("state") != "pending":
+        return False
+    snapshot = read_json(root / "maintenance/catalog-refresh.json").get("catalog_sha256")
+    generation = read_json(root / "maintenance/general-feed.json").get("active")
+    if (snapshot, generation) != (pending.get("snapshot"), pending.get("registry_generation")):
+        return False
+    if not snapshot or (root / "catalog.sha256").read_text().split()[0] != snapshot:
+        raise ValueError("Pending passage tail differs from the published catalog")
+    summary = read_json(coverage_path(root, snapshot))
+    if summary.get("catalog_revision") != snapshot:
+        raise ValueError("Pending passage tail has no matching published coverage")
+    print(f"Resuming passage coverage for published catalog {snapshot}.", flush=True)
+    publish_coverage(root, root / "catalog.jsonl", SCRIPTS.parent.parent / "julia_packages",
+                     generation, snapshot, base_summary=summary)
+    return True
+
+
+def passage_gap_page(rails, after):
+    cursor = f"'{UUID(after)}'::uuid" if after else "NULL"
+    sql = (rails / "db/passage_gaps.sql").read_text().strip().removesuffix(";")
+    options = os.environ.get("PGOPTIONS", "")
+    environment = dict(os.environ, PGOPTIONS=f"{options} -c default_transaction_read_only=on -c statement_timeout=90000".strip())
+    return json.loads(subprocess.check_output(
+        ["/bin/sh", "-c", '. ./bin/dev_env.sh && exec psql -X -qAt -v ON_ERROR_STOP=1 '
+         '-h "$JULIAPACKAGES_PG_SOCKET" -d julia_packages_development -c "$1"', "psql",
+         f"PREPARE passage_gaps AS {sql}; EXECUTE passage_gaps({cursor}, 256);"],
+        cwd=rails, text=True, timeout=120, env=environment,
+    ))
 
 
 def passage_task(rails, task):
