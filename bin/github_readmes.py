@@ -40,6 +40,8 @@ def main():
             queries.append(f"""r{index}: repository(owner:{owner}, name:{repo}) {{
               isPrivate url
               markdown: object(expression:"{revision}:README.md") {{ ... on Blob {{ text oid byteSize }} }}
+              lowercaseMarkdown: object(expression:"{revision}:readme.md") {{ ... on Blob {{ text oid byteSize }} }}
+              titlecaseMarkdown: object(expression:"{revision}:Readme.md") {{ ... on Blob {{ text oid byteSize }} }}
               plain: object(expression:"{revision}:README") {{ ... on Blob {{ text oid byteSize }} }}
               rst: object(expression:"{revision}:README.rst") {{ ... on Blob {{ text oid byteSize }} }}
             }}""")
@@ -48,8 +50,9 @@ def main():
             row = results.get(f"r{index}")
             result = {"repository": name, "revision": revision, "status": "missing"}
             if row and row["isPrivate"] is False and github_repo(row["url"]) == name.lower():
-                for key, filename in (("markdown", "README.md"), ("plain", "README"), ("rst", "README.rst")):
-                    evidence = row[key]
+                for key, filename in (("markdown", "README.md"), ("lowercaseMarkdown", "readme.md"),
+                                      ("titlecaseMarkdown", "Readme.md"), ("plain", "README"), ("rst", "README.rst")):
+                    evidence = row.get(key)
                     if evidence and evidence["text"] is not None:
                         result.update(status="observed", source=f'{row["url"]}/blob/{revision}/{filename}',
                                       oid=evidence["oid"], byte_size=evidence["byteSize"],

@@ -14,14 +14,17 @@ import shutil
 import subprocess
 import sys
 from time import monotonic
+from urllib.parse import urlsplit
 
 from build_census import allocated_bytes
 from census_capsule import JOB_DISK_LIMIT, SOURCE_BUDGET
 from confirm_project_sources import inspect
 from github_catalog import github_repo
-from mirror_repositories import repository_urls
+from mirror_repositories import (
+    FETCH_DEFERRALS, MIRROR_FLOOR, MIRROR_RESERVE, exceeds_quota, guarded_fetch, repository_urls,
+)
 from reviewed_intake import UUID
-from storage_guard import STOP_AT, run_guarded
+from storage_guard import run_guarded
 
 
 def alternate_origin(url, *, explicit=False):
@@ -34,10 +37,72 @@ def alternate_origin(url, *, explicit=False):
     return None, None
 
 
+def pinned_project(row, mirror, commit, *, env):
+    prefix = row["subdir"] + "/" if row["subdir"] else ""
+    outcome, proof = inspect(row, mirror, commit, prefix, env=env)
+    if outcome != "confirmed" or any(row.get(expected) and row[expected] != proof[actual]
+                                     for expected, actual in (("project_sha256", "sha256"), ("project_blob", "project_blob"))):
+        return None
+    ref = f"{commit}:{row['subdir']}" if row["subdir"] else f"{commit}^{{tree}}"
+    proof["tree"] = subprocess.check_output(
+        ["git", "--no-lazy-fetch", "-C", str(mirror), "rev-parse", ref],
+        env=env, text=True, timeout=10).strip()
+    if row["history_scope"] == "depth_one_blob_limit_1m":
+        proof["verification"] = "verified_shallow_git_commit"
+    return proof
+
+
+def refresh_mirror(root, row, mirror, git, env, log, reserve):
+    """Retain the new catalog commit without replacing a previously verified ref."""
+    limited = row["history_scope"] == "depth_one_blob_limit_1m"
+    commit = row["commit"]
+    verify_env = {**env, "GIT_NO_LAZY_FETCH": "1"}
+    local = git + ["--no-lazy-fetch", "-C", str(mirror)]
+    origin = subprocess.check_output(local + ["config", "--local", "--get", "remote.origin.url"],
+                                     env=verify_env, text=True, timeout=10).strip()
+    if origin.rstrip("/").removesuffix(".git") != row.get("clone_url", row["url"]).rstrip("/").removesuffix(".git"):
+        return "mirror_origin_mismatch", None, 0
+    present = subprocess.run(local + ["cat-file", "-e", commit + "^{commit}"],
+                             stderr=log, env=verify_env, timeout=10).returncode == 0
+    before = allocated_bytes(mirror)
+    if not present and row.get("backfill_tree"):
+        return "missing_catalog_commit", None, 0
+    if not present:
+        scope = ["--depth=1", "--filter=blob:limit=1m"] if limited else []
+        offset = log.tell()
+        clone_url = row.get("clone_url", row["url"])
+        status = guarded_fetch(git + ["-C", str(mirror), "fetch", "--quiet", "--no-tags",
+                                    "--no-write-fetch-head", "--no-auto-maintenance", *scope,
+                                    clone_url, commit],
+                               root, row["url"], 90, log=log, env=env, reserve_bytes=reserve,
+                               quota_check=lambda: exceeds_quota(mirror, before + row["budget_kib"] * 1024))
+        if status != "verified":
+            return status, None, max(0, allocated_bytes(mirror) - before)
+        if limited:
+            with Path(log.name).open("rb") as clone_log:
+                clone_log.seek(offset)
+                if b"filtering not recognized by server" in clone_log.read():
+                    return "shallow_filter_unavailable", None, max(0, allocated_bytes(mirror) - before)
+    try:
+        proof = pinned_project(row, mirror, commit, env=verify_env)
+        if proof and limited:
+            proof_count = subprocess.check_output(local + ["rev-list", "--count", commit],
+                                                  env=verify_env, text=True, timeout=10).strip()
+            if proof_count != "1":
+                proof = None
+        if proof:
+            subprocess.run(local + ["update-ref", f"refs/juliapackages/catalog/{commit}", commit],
+                           env=verify_env, stderr=log, timeout=10, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        proof = None
+    return ("verified" if proof else "pinned_project_proof_mismatch", proof,
+            max(0, allocated_bytes(mirror) - before))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--per-band", type=int, default=3, choices=range(1, 13), metavar="1-12")
+    parser.add_argument("--per-band", type=int, default=3, choices=range(1, 21), metavar="1-20")
     parser.add_argument("--large-sample", action="store_true", help="Pick one history above 32 through 128 MiB.")
     parser.add_argument("--uuid", action="append", default=[], help="Admit up to twelve exact catalog UUIDs.")
     args = parser.parse_args()
@@ -80,7 +145,7 @@ def main():
             commit = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid", "")
             size = forge.get("diskUsage")
             repository = (row.get("repository") or "").rstrip("/").removesuffix(".git")
-            provider, clone = alternate_origin(repository, explicit=bool(args.uuid))
+            provider, clone = alternate_origin(repository, explicit=True)
             if (not row["registrations"] and row.get("status") == "verified"
                     and (((row.get("downloads") or {}).get("successful_user_requests") or 0) > 0
                          or row["uuid"] in has_dependents)):
@@ -114,16 +179,25 @@ def main():
             if (row["registrations"] or row.get("status") != "verified" or not origin or origin in registered or origin in seen
                     or forge.get("isPrivate") is not False or github_repo(url) != origin
                     or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", url)
-                    or not (re.fullmatch(r"[a-f0-9]{40}", commit) or exact_sha256) or type(size) is not int or size < 0):
+                    or not (re.fullmatch(r"[a-f0-9]{40}", commit) or exact_sha256)):
                 continue
             if args.large_sample and (row.get("source_authority") or row.get("stdlib") or
                                       not re.fullmatch(r"[a-f0-9]{40}", row.get("module_oid") or "")):
                 continue
+            shallow_only = not args.large_sample and (size is None or type(size) is int and size > 32768)
+            if not shallow_only and (type(size) is not int or size < 0):
+                continue
             seen.add(origin)
+            if shallow_only:
+                eligibility["out_of_band_pinned_origins"] += 1
+            queue_size = 32768 if shallow_only else size
+            budget = (8192 if size is None else 65_536) if shallow_only else 2 * size
             for (lower, upper), choices in cohorts.items():
-                if lower <= size <= upper:
+                if lower <= queue_size <= upper:
                     pick = {"uuid": row["uuid"], "url": url, "reported_kib": size, "commit": commit,
-                            "budget_kib": max(256 if args.uuid else 128, 2 * size)}
+                            "budget_kib": max(256, budget)}
+                    if shallow_only:
+                        pick["shallow_only"] = True
                     pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
                                 module_oid=row.get("module_oid") or (project.get("module") or {}).get("blob"),
                                 project_sha256=row.get("project_sha256") or project.get("sha256"),
@@ -138,7 +212,8 @@ def main():
     receipt = dest / "tranche.json"
     log = receipt.with_suffix(".log")
     git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-    git = ["git", "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "gc.auto=0"]
+    git = ["git", "-c", "credential.helper=", "-c", "protocol.file.allow=never",
+           "-c", "http.followRedirects=false", "-c", "gc.auto=0"]
     with (dest / "tranche.lock").open("a") as lock, log.open("a") as stream:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -154,6 +229,8 @@ def main():
             if not saved.exists():
                 shutil.copyfile(receipt, saved)
         attempts = {}
+        verified = set()
+        trees = set()
         retries = Counter()
         for path in history.glob("*.json"):
             previous = json.loads(path.read_text())
@@ -161,7 +238,13 @@ def main():
                 identity = (result["url"], result.get("queued_commit", result["commit"]),
                             result.get("history_scope", "whole_history"))
                 stamp = previous["observed_at"]
-                retries[identity] += result["status"] in {"timeout", "job_quota"}
+                if result["status"] == "verified":
+                    verified.add((result["url"], identity[2]))
+                    if (result.get("scope_proof") or {}).get("tree"):
+                        trees.add(identity)
+                if result["status"] in FETCH_DEFERRALS:
+                    continue
+                retries[identity] += result["status"] != "disk_floor"
                 if identity not in attempts or attempts[identity][0] < stamp:
                     attempts[identity] = (stamp, result["status"], result.get("budget_kib", 0))
 
@@ -172,21 +255,31 @@ def main():
 
         def available(row):
             full = (github_repo(row["url"]) or row["url"]) in demanded_origins
+            if full and row.get("shallow_only"):
+                return False
             scope = "whole_history" if full else "depth_one_blob_limit_1m"
             row["history_scope"] = scope
             if not full and not row["commit"]:
                 return False
             row["budget_kib"] = max(256, row["budget_kib"])
             key = sha256(row["url"].encode()).hexdigest()
-            if any(f"{key}.git" in stores[folder] for folder in (dest, root / "repos")):
+            if f"{key}.git" in stores[root / "repos"]:
                 return False
-            if not full and f"{key}.git" in stores[shallow]:
-                return False
+            if (not full and f"{key}.git" in stores[dest]):
+                scope = row["history_scope"] = "whole_history"
+            folder = dest if scope == "whole_history" else shallow
+            if f"{key}.git" in stores[folder]:
+                if not row["commit"] or (row["url"], scope) not in verified:
+                    return False
+                row["refresh"] = True
             identity = (row["url"], row["commit"], scope)
             attempt = attempts.get(identity)
             if attempt:
                 stamp, outcome, prior_budget = attempt
-                if outcome == "shallow_filter_unverified" and not full:
+                if outcome == "verified" and row.get("refresh") and identity not in trees:
+                    row["backfill_tree"] = True
+                    return True
+                if outcome == "shallow_filter_unverified" and not row.get("refresh") and scope != "whole_history":
                     prior_stamp = datetime.fromisoformat(stamp).isoformat().replace(":", "")
                     previous_partial = f"{key}-{prior_stamp}.partial.git"
                     if previous_partial in stores[shallow]:
@@ -196,18 +289,24 @@ def main():
                     return True
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(stamp)
                 due = age.total_seconds() >= 86400 and retries[identity] < 2
+                if due and outcome == "job_quota" and scope == "depth_one_blob_limit_1m" and prior_budget < 65_536:
+                    row["budget_kib"] = max(row["budget_kib"], min(prior_budget * 2, 65_536))
+                    return True
                 if due and outcome == "job_quota" and row.get("provider") == "sourcehut":
                     row["budget_kib"] = 262_144
                     return True
                 return (outcome == "disk_floor" or
-                        outcome == "timeout" and due)
-            return key not in partial_keys[dest if full else shallow]
+                        outcome in {"timeout", "public_history_unavailable", "worker_exit"} and due)
+            return row.get("refresh", False) or key not in partial_keys[folder]
 
         picks = []
         queues = []
         for choices in cohorts.values():
-            ordered = sorted(choices, key=lambda row: sha256(row["uuid"].encode()).hexdigest())
-            queues.append(iter(row for row in ordered if available(row)))
+            eligible = [row for row in choices if available(row)]
+            eligible.sort(key=lambda row: (row.get("backfill_tree", False),
+                                           row.get("refresh", False),
+                                           sha256(row["uuid"].encode()).hexdigest()))
+            queues.append(iter(eligible))
         limit = len(args.uuid) if args.uuid else (1 if args.large_sample else args.per_band * len(queues))
         while queues and len(picks) < limit:
             for queue in queues[:]:
@@ -231,8 +330,15 @@ def main():
         registered_reserve = registered["remaining_budget_bytes"]
         tranche = sum(row["budget_kib"] for row in picks) * 1024
         free = shutil.disk_usage(root).free
-        if free < STOP_AT + registered_reserve + build_reserve + tranche:
-            raise RuntimeError("The registered reserve and tranche exceed Sandia headroom")
+        # Reduce the tranche to available headroom while keeping census and build reserves intact.
+        selected_before_disk_gate = len(picks)
+        while picks and free < MIRROR_FLOOR + registered_reserve + build_reserve + tranche:
+            tranche -= picks.pop()["budget_kib"] * 1024
+        if not picks:
+            print(json.dumps({"state": "disk_floor" if selected_before_disk_gate or free < MIRROR_FLOOR
+                              else "no_eligible_work",
+                              "catalog": revision, "free_bytes": free}))
+            return
         active_generation = json.loads((root / "maintenance/general-feed.json").read_text())["active"]
         if active_generation != feed["active"]:
             print(json.dumps({"state": "deferred_registry_advanced", "catalog": revision,
@@ -250,6 +356,8 @@ def main():
             partial.replace(receipt)
 
         save()
+        deferred_hosts = {}
+        allocated_total = 0
         for row in picks:
             if json.loads((root / "maintenance/general-feed.json").read_text())["active"] != feed["active"]:
                 report["deferred_reason"] = "registry_generation_advanced"
@@ -263,16 +371,35 @@ def main():
             partial = folder / row.get("resume_partial", f"{key}-{stamp}.partial.git")
             reserve = registered_reserve + build_reserve + tranche
             provider = row.get("provider")
+            clone_url = row.get("clone_url", row["url"])
+            host = urlsplit(clone_url).hostname
+            if host in deferred_hosts and not row.get("backfill_tree"):
+                continue
+            if row.get("refresh"):
+                try:
+                    status, proof, allocated = refresh_mirror(root, row, target, git, git_env, stream, reserve)
+                except (OSError, subprocess.SubprocessError):
+                    status, proof, allocated = "worker_exit", None, 0
+                report["results"].append({**row, "status": status, "allocated_bytes": allocated,
+                                          "scope_proof": proof, "seconds": monotonic() - began})
+                allocated_total += allocated
+                save()
+                if status in FETCH_DEFERRALS - {"forge_busy"}:
+                    deferred_hosts[host] = status
+                if status == "disk_floor" or allocated_total >= tranche:
+                    break
+                continue
+
             def over_budget():
-                return partial.exists() and allocated_bytes(partial) > row["budget_kib"] * 1024
+                return exceeds_quota(partial, row["budget_kib"] * 1024)
             scope = ["--depth=1", "--filter=blob:limit=1m", f'--revision={row["commit"]}'] if limited else []
-            command = git + ["clone", "--bare", "--quiet", *scope, row.get("clone_url", row["url"]), str(partial)]
+            command = git + ["clone", "--bare", "--quiet", *scope, clone_url, str(partial)]
             if row.get("resume_partial"):
                 status = "job_quota" if over_budget() else "verified"
             else:
                 offset = stream.tell()
-                status = run_guarded(command, root, 90, log=stream, env=git_env, reserve_bytes=reserve,
-                                     quota_check=over_budget)
+                status = guarded_fetch(command, root, clone_url, 90, log=stream, env=git_env,
+                                       reserve_bytes=reserve, quota_check=over_budget)
                 if status == "verified" and limited:
                     with log.open("rb") as clone_log:
                         clone_log.seek(offset)
@@ -296,7 +423,7 @@ def main():
                     status = "shallow_filter_unverified"
             if status == "verified":
                 status = run_guarded(git + ["-C", str(partial), "fsck", "--no-dangling"], root, 90,
-                                     log=stream, env=verify_env, reserve_bytes=reserve)
+                                     log=stream, env=verify_env, reserve_bytes=MIRROR_RESERVE + reserve)
             if status == "verified":
                 commit = row["commit"]
                 if provider == "sourcehut" and not commit:
@@ -307,17 +434,13 @@ def main():
                 status = "verified" if check.returncode == 0 else "missing_catalog_commit"
                 if status == "verified":
                     try:
-                        prefix = row["subdir"] + "/" if row["subdir"] else ""
-                        outcome, proof = inspect(row, partial, commit, prefix, env=verify_env)
-                        if outcome != "confirmed" or any(row.get(expected) and row[expected] != proof[actual]
-                                                        for expected, actual in (("project_sha256", "sha256"), ("project_blob", "project_blob"))):
+                        proof = pinned_project(row, partial, commit, env=verify_env)
+                        if not proof:
                             status = "pinned_project_proof_mismatch"
                     except (OSError, ValueError, subprocess.SubprocessError):
                         status = "pinned_project_proof_mismatch"
                     if status == "verified":
                         row = {**row, "queued_commit": row["commit"], "commit": commit}
-                        if limited:
-                            proof["verification"] = "verified_shallow_git_commit"
                         row["scope_proof"] = proof
             allocated = allocated_bytes(partial) if partial.exists() else 0
             if status == "verified":
@@ -325,11 +448,14 @@ def main():
             elif status == "worker_exit":
                 status = "public_history_unavailable"
             report["results"].append({**row, "status": status, "allocated_bytes": allocated, "seconds": monotonic() - began})
+            allocated_total += allocated
             save()
-            if status == "disk_floor" or sum(r["allocated_bytes"] for r in report["results"]) >= tranche:
+            if status in FETCH_DEFERRALS - {"forge_busy"}:
+                deferred_hosts[host] = status
+            if status == "disk_floor" or allocated_total >= tranche:
                 break
         report.update(state="finished", deferred=len(picks) - len(report["results"]), free_after_bytes=shutil.disk_usage(root).free,
-                      allocated_bytes=sum(result["allocated_bytes"] for result in report["results"]),
+                      allocated_bytes=allocated_total, deferred_hosts=deferred_hosts,
                       outcomes=dict(Counter(result["status"] for result in report["results"])))
         save()
 

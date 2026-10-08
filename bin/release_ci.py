@@ -10,6 +10,7 @@ import time
 
 from github_catalog import fetch, github_repo
 from recover_release_trees import cohort_candidates
+from release_tags import accepted as accepted_release_tag, read_projection as read_release_tags
 from storage_guard import STOP_AT
 
 
@@ -23,22 +24,26 @@ COMMIT = """oid committedDate url tree { oid } statusCheckRollup {
 }"""
 
 
-def query(index, repository, version):
+def query(index, repository, version, tagged_commit=None):
     owner, name = map(json.dumps, repository.split("/"))
-    fields = []
-    for number, tag in enumerate((f"v{version}", version)):
-        ref = f"refs/tags/{tag}"
-        fields.append(f"commit{number}:object(expression:{json.dumps(ref + '^{commit}')}) "
-                      f"{{ ... on Commit {{ {COMMIT} }} }}")
+    refs = [tagged_commit] if tagged_commit else []
+    refs.extend(f"refs/tags/{tag}^{{commit}}" for tag in (f"v{version}", version))
+    fields = [f"commit{number}:object(expression:{json.dumps(ref)}) {{ ... on Commit {{ {COMMIT} }} }}"
+              for number, ref in enumerate(refs)]
     return f"r{index}:repository(owner:{owner},name:{name}) {{ isPrivate {' '.join(fields)} }}"
+
+
+def commits(row):
+    return ((key.removeprefix("commit"), value) for key, value in sorted(row.items())
+            if key.startswith("commit") and value and value.get("oid"))
 
 
 def subtree_query(index, repository, subdir, row):
     owner, name = map(json.dumps, repository.split("/"))
     fields = []
-    for number in range(2):
-        if commit := (row.get(f"commit{number}") or {}).get("oid"):
-            fields.append(f"tree{number}:object(expression:{json.dumps(f'{commit}:{subdir}')}) {{ ... on Tree {{ oid }} }}")
+    for number, commit in commits(row):
+        expression = json.dumps(f'{commit["oid"]}:{subdir}')
+        fields.append(f"tree{number}:object(expression:{expression}) {{ ... on Tree {{ oid }} }}")
     if fields:
         return f"r{index}:repository(owner:{owner},name:{name}) {{ isPrivate {' '.join(fields)} }}"
 
@@ -46,10 +51,9 @@ def subtree_query(index, repository, subdir, row):
 def observation(row, tree, subtrees=None):
     if not row or row.get("isPrivate") is not False:
         return {"status": "public_repository_unconfirmed"}
-    for number in range(2):
-        commit = row.get(f"commit{number}") or {}
+    for number, commit in commits(row):
         observed_tree = commit.get("tree") if subtrees is None else subtrees.get(f"tree{number}")
-        if (observed_tree or {}).get("oid") != tree or not commit.get("oid"):
+        if (observed_tree or {}).get("oid") != tree:
             continue
         rollup = commit.get("statusCheckRollup")
         return {"status": "observed" if rollup else "no_visible_checks", "commit": commit["oid"],
@@ -71,21 +75,31 @@ def main():
     with (cache / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pending = []
+        tags = read_release_tags(args.root)
         for package, registration, url, version, tree, _ in cohort_candidates(args.catalog, args.cohort):
             repository = github_repo(url)
             if not repository or (not args.cohort and (package.get("forge") or {}).get("isPrivate") is not False):
                 continue
             uuid, registry = package["uuid"], registration["registry"]["uuid"]
             path = cache / f"{uuid}-{registry}-{tree}.json"
+            tag = accepted_release_tag(package, tags.get(uuid)) or {}
+            tagged_commit = tag.get("commit") if (tag.get("registry"), tag.get("version"), tag.get("tree"),
+                                                   github_repo(tag.get("repository") or "")) == (registry, version, tree, repository) else None
             stamp = path.stat().st_mtime if path.is_file() else 0
             if stamp and time.time() - stamp < 86400:
-                continue
+                if not tagged_commit:
+                    continue
+                previous = json.loads(path.read_text())
+                if (previous.get("status") not in {"no_matching_version_tag", "release_commit_checks_unresolved"} or
+                        previous.get("verified_tag_commit") == tagged_commit):
+                    continue
+                stamp = 0
             requests = (package.get("downloads") or {}).get("successful_user_requests", 0)
-            pending.append((stamp, -requests, repository, registration.get("subdir"), uuid, registry, version, tree, path))
+            pending.append((stamp, -requests, repository, registration.get("subdir"), uuid, registry, version, tree, path, tagged_commit))
         pending = [row[2:] for row in sorted(pending, key=lambda row: (*row[:3], row[4]))[:args.limit]]
         for start in range(0, len(pending), 5):
             batch = pending[start:start + 5]
-            response = fetch([query(i, row[0], row[4]) for i, row in enumerate(batch)])
+            response = fetch([query(i, row[0], row[4], row[7]) for i, row in enumerate(batch)])
             subqueries = []
             for index, (repository, subdir, *_) in enumerate(batch):
                 row = response.get(f"r{index}") or {}
@@ -93,10 +107,14 @@ def main():
                     if subquery := subtree_query(index, repository, subdir, row):
                         subqueries.append(subquery)
             subtrees = fetch(subqueries) if subqueries else {}
-            for index, (_, subdir, uuid, registry, version, tree, path) in enumerate(batch):
+            for index, (_, subdir, uuid, registry, version, tree, path, tagged_commit) in enumerate(batch):
                 subtree = subtrees.get(f"r{index}") or {}
                 result = observation(response.get(f"r{index}"), tree,
                                      (subtree if subtree.get("isPrivate") is False else {}) if subdir else None)
+                if tagged_commit:
+                    result["verified_tag_commit"] = tagged_commit
+                    if result["status"] == "no_matching_version_tag":
+                        result["status"] = "release_commit_checks_unresolved"
                 result.update(uuid=uuid, registry=registry, version=version, tree=tree,
                               observed_at=datetime.now(timezone.utc).isoformat())
                 partial = path.with_suffix(".partial")

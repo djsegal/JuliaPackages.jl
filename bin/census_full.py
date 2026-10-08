@@ -10,7 +10,9 @@ import shutil
 import tempfile
 
 from build_census import build_priority, build_targets, jobs, julia_count, registry_fingerprint, registry_snapshot
-from census_capsule import CURRENT_FULL_REGISTRY_SCOPE, FULL_REGISTRY_SCOPE, GENERAL, JOB_DISK_LIMIT, SOURCE_BUDGET, digest, run
+from census_capsule import (CURRENT_FULL_REGISTRY_SCOPE, FULL_REGISTRY_SCOPE, GENERAL, JOB_DISK_LIMIT, SOURCE_BUDGET,
+                            JuliaSlotBusy, digest, run)
+from census_packed import BuildPaused
 from registry_census import fixture_registries
 from storage_guard import STOP_AT
 
@@ -229,10 +231,14 @@ def main():
             "registry_set_sha256": pin["registry_set_sha256"],
             "eligible_roots": pin["eligible"],
             **({"scheduled_tail": True} if args.scheduled_tail else {}),
-        }, resolver_registries=[registries[uuid] for uuid in sorted(registries) if uuid != GENERAL])
+        }, resolver_registries=[registries[uuid] for uuid in sorted(registries) if uuid != GENERAL], packed=True)
         sync_receipt(work / "receipt.json")
         print(json.dumps(result["completed"]), flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (BuildPaused, JuliaSlotBusy) as error:
+        print(str(error), flush=True)
+        raise SystemExit(75) from None

@@ -64,11 +64,15 @@ def verify_modules(observations, blob_cache):
                                                                f"{revision}:{prefix}Project.toml",
                                                                f"{revision}:{prefix}JuliaProject.toml",
                                                                f"{revision}:{prefix}README.md"))
+        lowercase_readme = json.dumps(f"{revision}:{prefix}readme.md")
+        titlecase_readme = json.dumps(f"{revision}:{prefix}Readme.md")
         queries.append(f"""r{index}: repository(owner:{owner}, name:{repo}) {{
           isPrivate source: object(expression:{module}) {{ ... on Blob {{ oid text }} }}
           project: object(expression:{project}) {{ ... on Blob {{ oid text }} }}
           alternate: object(expression:{alternate}) {{ ... on Blob {{ oid text }} }}
           readme: object(expression:{readme}) {{ ... on Blob {{ oid text }} }}
+          lowercaseReadme: object(expression:{lowercase_readme}) {{ ... on Blob {{ oid text }} }}
+          titlecaseReadme: object(expression:{titlecase_readme}) {{ ... on Blob {{ oid text }} }}
         }}""")
     if queries:
         sources = fetch(queries)
@@ -77,6 +81,12 @@ def verify_modules(observations, blob_cache):
                 repo = sources.get(f"r{index}") or {}
                 source = repo.get("source") or {}
                 project = repo.get("alternate") or repo.get("project") or {}
+                readme = repo.get("readme")
+                if not readme or readme.get("text") is None:
+                    for field, path in (("lowercaseReadme", "readme.md"), ("titlecaseReadme", "Readme.md")):
+                        if (fallback := repo.get(field)) and fallback.get("text") is not None:
+                            readme = {**fallback, "path": path}
+                            break
                 if repo.get("isPrivate") is not False or not source.get("oid"):
                     result["status"] = "missing_module"
                     continue
@@ -98,11 +108,11 @@ def verify_modules(observations, blob_cache):
                         if proof and proof["project_blob"] == project["oid"] and proof["module"].get("static_include"):
                             result.update(status="verified", module_oid=source["oid"], project_blob=project["oid"],
                                           project_declarations=proof)
-                            result["forge"]["readme"] = repo.get("readme")
+                            result["forge"]["readme"] = readme
                 else:
                     result["module_oid"] = source["oid"]
                     result["project_blob"] = project["oid"]
-                    result["forge"]["readme"] = repo.get("readme")
+                    result["forge"]["readme"] = readme
 
 
 def cache_path(cache, name, subdir):
@@ -202,7 +212,7 @@ def main():
     if not args.code_paths and links_path.is_file():
         names.update(name for url in json.loads(links_path.read_text()) if (name := github_repo(url)))
     locations = (set(code_candidates(args.discovery)) if args.code_paths
-                 else {(name, "") for name in names - set(repositories(args.registry))})
+                 else {(name, "") for name in names - set(repositories(args.registry, root_only=True))})
     unseen, stale = confirmation_queue(locations, args.cache, pushes, time.time(), retry=not args.linked_only)
     queue = stale + unseen
     counters = Counter(stale_negatives=len(stale), uncached=len(unseen))

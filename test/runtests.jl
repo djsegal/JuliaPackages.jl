@@ -15,3 +15,18 @@ using Test
         @test only(package_labels(path))["uuid"] == "example"
     end
 end
+
+@testset "Release snapshot provenance" begin
+    jsonl = "{\"uuid\":\"example\",\"name\":\"Example\"}\n{\"op\":\"deleted\",\"uuid\":\"retired\"}\n"
+    revision = repeat("a", 64)
+    mktemp() do manifest, io
+        write(io, "{\"schema_version\":2,\"snapshot\":\"$revision\"}")
+        close(io)
+        rows = catalog(IOBuffer(jsonl); manifest)
+        @test rows.schema_version == 2
+        @test rows.catalog_revision == revision
+        @test collect(rows) == collect(catalog(IOBuffer(jsonl)))
+        write(manifest, "{\"schema_version\":2,\"snapshot\":\"invalid\"}")
+        @test_throws ArgumentError catalog(IOBuffer(jsonl); manifest)
+    end
+end

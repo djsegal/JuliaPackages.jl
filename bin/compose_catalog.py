@@ -11,12 +11,14 @@ from urllib.parse import quote, urlsplit
 from binary_artifacts import normalize_platforms, registry_label
 from check_manual_links import observed_manuals
 from github_catalog import github_repo, matching_metadata
-from pkgeval_feed import RUN_ROOT, STATUSES, read_bounded as read_pkgeval, read_report, report_url
+from pkgeval_feed import (RUN_ROOT, STATUSES, load_snapshot_history, read_bounded as read_pkgeval,
+                          read_report, report_url, restore_historical_results)
 from recover_release_trees import (ARCHIVE_LIMIT_OUTCOMES, exact_archive_project, git_object, open_archive,
                                    receipt_archive_path, receipt_limit)
+from release_tags import accepted as accepted_release_tag, read_projection as read_release_tags
 from reviewed_intake import (CODEBERG, EMSE, GITHUB, HEX40, PROJECT_FILES, SCOPE_MANIFEST, add_topics, bare_fields,
                              match_license_files, merge_bare_files, release_coordinate, reviewed_bare_project, reviewed_discovery, reviewed_archived_origin,
-                             reviewed_project_conflict, reviewed_readme_locator, reviewed_source_scope, staged_paths, staged_rows,
+                             reviewed_project_conflict, reviewed_readme_locator, reviewed_current_readme, reviewed_source_scope, staged_paths, staged_rows,
                              wrapped_software_authority)
 from runtime_projection import observations as runtime_observations
 from registry_census import apply_registry_authority, fixture_registries, reviewed_origins, verified_public_origin
@@ -49,6 +51,7 @@ STABLE_RNG_RUNTIME = CHECKPOINTS / "1377zzu/stable-rng-runtime.json"
 REVIEWED_LABELS = DATA.parent / "docs/evidence/1377y/reviewed-labels.jsonl"
 DOCUMENTATION_INPUT = DATA / "readme-documentation.jsonl"
 PUBLISHER_MANUALS = DATA.parent / "docs/evidence/1377zzf/publisher-manuals.jsonl"
+PKGEVAL_HISTORY_BOOTSTRAP = CHECKPOINTS / "owner-pkgeval-history-37c93170/observations.jsonl"
 CITATION_INPUT = DATA / "citation-metadata.jsonl"
 ADVISORY_INPUT = DATA / "advisories-pilot.jsonl"
 STDLIB_LABEL_INPUT = DATA / "stdlib-labels.jsonl"
@@ -99,10 +102,14 @@ def readme_reference(record):
         return None
     if "oid" in raw and raw.get("text") is not None:
         revision = forge.get("defaultBranchRef", {}).get("target", {}).get("oid")
-        if revision:
+        filename = raw.get("path", "README.md")
+        if revision and isinstance(filename, str) and re.fullmatch(r"readme\.md", filename, re.I | re.ASCII):
             subdir = quote(record["subdir"], safe="/") + "/" if record.get("subdir") else ""
-            return {"source": f'{record["repository"]}/blob/{revision}/{subdir}README.md',
-                    "oid": raw["oid"], "revision": revision, "status": "observed"}
+            result = {"source": f'{record["repository"]}/blob/{revision}/{subdir}{filename}',
+                      "oid": raw["oid"], "revision": revision, "status": "observed"}
+            if filename != "README.md":
+                result["path"] = f'{record["subdir"]}/{filename}' if record.get("subdir") else filename
+            return result
     if "data" in raw:
         data = raw["data"]
         revision = data.get("commit_id")
@@ -127,7 +134,7 @@ def project_revision(record):
 
 
 def publisher_project(record, declarations):
-    result = {key: value for key, value in record.items() if key != "evidence"}
+    result = {key: value for key, value in record.items() if key not in {"evidence", "publisher_head_rechecked"}}
     result["forge"] = dict(record["forge"])
     result["readme"] = readme_reference(result)
     if usage := result.pop("manifest_dependency", None):
@@ -141,6 +148,65 @@ def publisher_project(record, declarations):
                 (not record.get("module_oid") or evidence["module"]["blob"] == record["module_oid"])):
             result["project_declarations"] = evidence
             break
+    return result
+
+
+def add_publisher_archive_proof(record, archived):
+    origin = record["repository"]
+    forge = record.get("forge") or {}
+    if (not archived or record.get("subdir") or not CODEBERG.fullmatch(origin or "")
+            or record.get("status") != "verified" or forge.get("isPrivate") is not False or forge.get("url") != origin):
+        return
+    declaration = record.get("project_declarations") or {}
+    revision = project_revision(record)
+    project_blob, module_blob = declaration.get("project_blob"), record.get("module_oid")
+    if (declaration.get("verification") != "verified_pinned_forge_blobs"
+            or declaration.get("revision") != revision or declaration.get("repository") != origin
+            or (declaration.get("uuid"), declaration.get("name")) != (record["uuid"], record["name"])
+            or (declaration.get("module") or {}).get("blob") != module_blob):
+        return
+    coordinate = (record["uuid"], record["name"], origin, revision, project_blob, module_blob)
+    fields = ("uuid", "name", "repository", "revision", "project_blob", "module_oid")
+    for row in archived:
+        if row["relationship"] == "same_observed_publisher_head" and tuple(row[key] for key in fields) == coordinate:
+            record["tree"] = row["tree"]
+            record["project_blob"] = project_blob
+            record["project_declarations"] = {**declaration, "tree": row["tree"],
+                "verification": "verified_archive_pinned_blobs_at_live_publisher_head"}
+            return
+
+
+def reviewed_publisher_readme(record, row):
+    repository, subdir = record["repository"], record["subdir"]
+    revision = project_revision(record)
+    declaration = record.get("project_declarations") or {}
+    project_blob = declaration.get("project_blob")
+    path = row.get("path", f"{subdir}/README.md" if subdir else "README.md")
+    filename = path.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"readme\.md", filename, re.I | re.ASCII) or path != (f"{subdir}/{filename}" if subdir else filename):
+        return None
+    browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else None
+    if repository.startswith("https://codeberg.org/") and row.get("tree") == record.get("tree") and record.get("tree"):
+        browse = "/src/commit/"
+    if (re.fullmatch(r"https://git\.sr\.ht/~[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            and declaration.get("verification") == "verified_pinned_forge_blobs"
+            and (declaration.get("uuid"), declaration.get("name"), declaration.get("repository"), declaration.get("revision"))
+            == (record["uuid"], record["name"], repository, revision)):
+        browse = "/blob/"
+    if repository.startswith("https://github.com/"):
+        browse = "/blob/"
+        project_blob = record.get("project_blob") or project_blob
+        if not HEX40.fullmatch(project_blob or "") or not HEX40.fullmatch(revision or ""):
+            return None
+    source_path = quote(path, safe="/")
+    if ((row["name"], row["repository"], row["subdir"], row["revision"], row["module_oid"], row["project_blob"])
+            != (record["name"], repository, subdir, revision, record.get("module_oid"), project_blob)
+            or not record.get("module_oid") or not browse or row["status"] != "observed"
+            or not HEX40.fullmatch(row["oid"]) or row["source"] != f"{repository}{browse}{revision}/{source_path}"):
+        return None
+    result = {key: row[key] for key in ("source", "oid", "revision", "status", "tree") if key in row}
+    if filename != "README.md":
+        result["path"] = path
     return result
 
 
@@ -222,11 +288,12 @@ def reviewed_scope_matches(record, proof):
     # Older discovery feeds omit the Project blob. The reviewed Project is
     # still pinned by its immutable commit, scoped path and named module.
     project_blob = proof.get("project_blob", "")
+    declaration = record.get("project_declarations") or {}
     return (
         re.fullmatch(r"[a-f0-9]{40}", project_blob)
         and proof["revision"] == project_revision(record)
         and proof["module_blob"] == record.get("module_oid")
-        and record.get("project_blob", project_blob) == project_blob
+        and record.get("project_blob", declaration.get("project_blob", project_blob)) == project_blob
     )
 
 
@@ -263,9 +330,11 @@ def resolve_discovery(claims, exclusions):
     sources = []
     selected = None
     for _, variants in sorted(locations.items()):
+        rechecked = any(claim.get("publisher_head_rechecked") for _, claim in variants)
         _, record = max(variants, key=lambda pair: (
-            (pair[1].get("forge") or {}).get("pushedAt") or "", bool(pair[1].get("module_oid")),
-            project_revision(pair[1]) or "", pair[0], json.dumps(pair[1], sort_keys=True)))
+            (pair[1].get("forge") or {}).get("pushedAt") or "",
+            ((pair[1].get("project_declarations") or {}).get("observed_at") or "") if rechecked else "",
+            bool(pair[1].get("module_oid")), project_revision(pair[1]) or "", pair[0], json.dumps(pair[1], sort_keys=True)))
         selected = selected or record
         origins = sorted({(project_revision(row) or "", row["name"], row.get("module_oid") or "", feed)
                           for feed, row in variants})
@@ -276,31 +345,42 @@ def resolve_discovery(claims, exclusions):
 
 
 def matching_claim_readmes(claims, origins):
-    def key(record, revision, module):
-        return (*project_location(record), record["name"], revision, module)
+    def key(record, revision):
+        return (*project_location(record), record["name"], revision)
 
-    identities = {(row["name"], row["module_blob"]) for row in origins}
+    keys = {key(row, row["revision"]) for row in origins}
+    verified = [row for row in origins if row["module_blob"]]
+    # Metadata-only rows can repeat the same immutable claim. Each distinct
+    # location, name, and revision still needs its own module proof.
+    if {key(row, row["revision"]) for row in verified} != keys:
+        return None
+    identities = {(row["name"], row["module_blob"]) for row in verified}
     if len(identities) != 1:
         return None
     _, module = next(iter(identities))
-    if not re.fullmatch(r"[a-f0-9]{40}", module or ""):
+    if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", module or ""):
         return None
-    keys = {key(row, row["revision"], row["module_blob"]) for row in origins}
+    object_hash = sha256 if len(module) == 64 else sha1
+    oid_pattern = re.compile(r"[a-f0-9]{%d}" % len(module))
     readmes = {}
     for _, row in claims:
         revision = project_revision(row)
-        locator = key(row, revision, row.get("module_oid"))
+        locator = key(row, revision)
         raw = (row.get("forge") or {}).get("readme") or {}
         text = raw.get("text")
-        if (locator not in keys or row["subdir"] or not isinstance(text, str) or not text
-                or not re.fullmatch(r"[a-f0-9]{40}", revision or "")
+        if (locator not in keys or row.get("module_oid") not in (None, module)
+                or row["subdir"] or not isinstance(text, str) or not text
+                or not oid_pattern.fullmatch(revision or "")
                 or not project_location(row)[0].startswith("https://github.com/")):
             continue
         data = text.encode("utf-8")
-        blob = sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        blob = object_hash(f"blob {len(data)}\0".encode() + data).hexdigest()
         if len(data) > 150_000 or blob != raw.get("oid"):
             continue
-        proof = (blob, f'{row["repository"].rstrip("/").removesuffix(".git")}/blob/{revision}/README.md')
+        filename = raw.get("path", "README.md")
+        if not isinstance(filename, str) or not re.fullmatch(r"readme\.md", filename, re.I | re.ASCII):
+            continue
+        proof = (blob, f'{row["repository"].rstrip("/").removesuffix(".git")}/blob/{revision}/{filename}')
         readmes.setdefault(locator, set()).add(proof)
     if readmes.keys() != keys:
         return None
@@ -331,11 +411,11 @@ def reviewed_descendant(claims, origins, relationships):
     # A new location or revision reopens review instead of inheriting this selection.
     for relation in relationships:
         if relation.get("selection") == "reviewed_primary_origin":
-            scoped = {project_location(row): row for row in relation["locations"] if "module_blob" in row}
-            if scoped and any(
-                row.get("module_oid") not in (None, scoped[project_location(row)]["module_blob"])
-                or row.get("project_blob") not in (None, scoped[project_location(row)]["project_blob"])
-                for _, row in claims if project_location(row) in scoped
+            scoped = {(*project_location(row), row["revision"]): row for row in relation["locations"] if "module_blob" in row}
+            if any(
+                row.get("module_oid") not in (None, proof["module_blob"])
+                or row.get("project_blob") not in (None, proof["project_blob"])
+                for _, row in claims if (proof := scoped.get((*project_location(row), project_revision(row))))
             ):
                 continue
             primary = relation["primary"]
@@ -518,17 +598,29 @@ def apply_description(record, evidence):
         browse = "/-/blob/" if repository.startswith("https://gitlab.com/") or EMSE.fullmatch(record["repository"] or "") else "/blob/"
         project = evidence["method"] == "reviewed_project_self_description"
         module = evidence["method"] == "reviewed_package_module_description"
+        parent_docs = evidence.get("source_scope") == "verified_parent_package_documentation"
         if module and CODEBERG.fullmatch(repository):
             browse = "/src/commit/"
         origin, marker, locator = evidence["source"].partition(browse)
         allowed = {"Project.toml", "JuliaProject.toml"} if project else {"docs/src/index.md", "docs/index.md"}
         if module:
             allowed = {f"src/{record['name']}.jl"}
+        allowed_path = path.startswith(prefix) and path.removeprefix(prefix) in allowed
+        if parent_docs:
+            allowed_path = (evidence["method"] == "reviewed_package_documentation"
+                            and bool(subdir) and path == "README.md"
+                            and not record["registrations"] and not record.get("stdlib")
+                            and record.get("status") == "verified" and not record.get("source_authority")
+                            and evidence.get("uuid") == record["uuid"]
+                            and re.fullmatch(r"[a-f0-9]{40}", evidence.get("project_blob", ""))
+                            and evidence["project_blob"] == record.get("project_blob")
+                            and re.fullmatch(r"[a-f0-9]{40}", evidence.get("module_blob", ""))
+                            and evidence["module_blob"] == record.get("module_oid"))
         current = (
             evidence["name"] == record["name"] and project_location(evidence) == (repository, subdir)
             and commit == evidence["commit"] and re.fullmatch(r"[a-f0-9]{40}", commit or "")
             and re.fullmatch(r"[a-f0-9]{40}", evidence["blob"])
-            and path.startswith(prefix) and path.removeprefix(prefix) in allowed
+            and allowed_path
             and marker and source_key(origin) == repository and locator == f"{commit}/{quote(path, safe='/')}"
             and (not project or (not record.get("stdlib") and
                                  record.get("module_oid") == evidence["module_blob"]))
@@ -544,6 +636,8 @@ def apply_description(record, evidence):
         )
     elif evidence.get("method") == "reviewed_publisher_readme_description":
         subdir = record.get("subdir")
+        prefix = subdir + "/" if subdir else ""
+        path = readme.get("path") or prefix + "README.md"
         declaration = record.get("project_declarations") or {}
         root_identity = (
             evidence.get("scope") == "exact_current_publisher_commit_for_verified_unregistered_package"
@@ -559,7 +653,7 @@ def apply_description(record, evidence):
             and project_revision(record) == readme.get("revision") == evidence["commit"]
             and re.fullmatch(r"[a-f0-9]{40}", evidence["commit"])
             and (record.get("module_oid") or (not subdir and declaration.get("module", {}).get("blob"))) == evidence["module_oid"]
-            and evidence["path"] == (f"{subdir}/README.md" if subdir else "README.md")
+            and evidence["path"] == path and re.fullmatch(re.escape(prefix) + r"(?i:readme\.md)", path, re.ASCII)
             and evidence["source"] == readme.get("source")
             and evidence["blob"] == evidence["revision"] == readme.get("oid")
         )
@@ -576,6 +670,9 @@ def apply_description(record, evidence):
             and evidence["source"] == readme.get("source") and evidence["revision"] == readme.get("oid")
             and evidence.get("version") == record.get("project", {}).get("version")
         )
+    elif evidence.get("method") == "reviewed_readme_excerpt":
+        evidence = reviewed_current_readme(record, evidence)
+        current = bool(evidence)
     else:
         current = evidence["revision"] == readme.get("oid") and evidence["source"] == readme.get("source")
     if current:
@@ -632,6 +729,7 @@ def add_labels(record, review):
     source = readme.get("source"), readme.get("oid")
     accepted = []
     conflict = record.get("readme_source_conflict")
+    blocked_by_publisher = False
     for label in record.get("labels", []):
         if label["method"] == "readme_review":
             source_url = label.get("source") or ""
@@ -644,6 +742,7 @@ def add_labels(record, review):
             publisher = conflict["publisher_readme"]
             if label.get("revision") in (publisher["commit"], publisher["blob"]) or (
                     isinstance(label.get("source"), str) and label["source"].startswith(publisher["source"] + "#")):
+                blocked_by_publisher = True
                 continue
         if label["method"] == "registry_structure" and label["subcategory"] == "Binary artifacts":
             continue
@@ -665,6 +764,18 @@ def add_labels(record, review):
         accepted.append(label)
     if accepted or "labels" in record:
         record["labels"] = accepted
+    if blocked_by_publisher:
+        add_unresolved_label_review(record, review)
+
+
+def add_unresolved_label_review(record, review):
+    if record.get("labels") or record.get("review"):
+        return
+    state = (review.get("review") or {}).get("state")
+    if state in {"no_public_description", "insufficient_evidence"}:
+        record["review"] = {"state": state}
+    elif review.get("labels") or state in {"reviewed", "pending_taxonomy"}:
+        record["review"] = {"state": "pending_source_resolution"}
 
 
 def describe_binary_products(record, fields):
@@ -837,7 +948,9 @@ def add_release_purpose(record, decisions):
                 pairs.add(pair)
         record["labels"] = labels
         summary = decision.get("summary")
-        if current and summary and not record.get("description_evidence") and (record.get("subdir") or not ((record.get("forge") or {}).get("description") or "").strip()):
+        forge_description = ((record.get("forge") or {}).get("description") or "").strip()
+        if (current and summary and not record.get("description_evidence")
+                and (record.get("subdir") or record.get("readme_source_conflict") or not forge_description)):
             record["description_evidence"] = {key: decision[key] for key in ("tree", "version", "registry", "source", "path", "blob", "lines")}
             record["description_evidence"]["excerpt"] = summary
 
@@ -1079,9 +1192,10 @@ def main():
     parser.add_argument("--release-receipts", type=Path)
     parser.add_argument("--downloads", type=Path)
     parser.add_argument("--pkgeval", type=Path)
+    parser.add_argument("--previous-catalog", type=Path)
     parser.add_argument("--build-queue", type=Path)
     parser.add_argument("--build-results", type=Path)
-    parser.add_argument("--labels", type=Path)
+    parser.add_argument("--labels", type=Path, action="append", default=[])
     parser.add_argument("--publication-links", type=Path)
     parser.add_argument("--fixture-tombstones", type=Path)
     parser.add_argument("--description-reviews", type=Path,
@@ -1261,6 +1375,7 @@ def main():
     release_ci = release_observations(args.release_ci)
     runtime = runtime_observations(args.runtime_root, args.registry_generation) if args.runtime_root else {}
     release_fields = release_observations(args.release_fields)
+    release_tags = read_release_tags(args.runtime_root) if args.runtime_root else {}
     if args.runtime_root:
         normalize_platforms(release_fields, args.runtime_root)
     archive_receipts = exact_archive_observations(args.release_receipts)
@@ -1275,6 +1390,11 @@ def main():
     trend_counts = downloads.pop("trend_counts", {})
     daily_counts = downloads.pop("daily_counts", {})
     tests, pkgeval_origin = {}, {}
+    pkgeval_history = load_snapshot_history(args.previous_catalog) if args.previous_catalog else {}
+    if PKGEVAL_HISTORY_BOOTSTRAP.is_file():
+        with PKGEVAL_HISTORY_BOOTSTRAP.open() as stream:
+            for row in map(json.loads, stream):
+                pkgeval_history[row["uuid"]] = [row, *pkgeval_history.get(row["uuid"], ())]
     if args.pkgeval:
         raw = read_pkgeval(args.pkgeval)
         report = read_report(raw)
@@ -1303,8 +1423,8 @@ def main():
         if (path := directory / "release-purpose.jsonl").is_file():
             for uuid, entries in by_uuid(path).items():
                 release_purpose[uuid].extend(entries)
-    if args.labels:
-        with args.labels.open() as stream:
+    for label_file in reversed(args.labels):
+        with label_file.open() as stream:
             for line in stream:
                 row = json.loads(line)
                 labels[row["uuid"]] = {key: row[key] for key in ("labels", "review") if key in row}
@@ -1453,6 +1573,8 @@ def main():
                     counts["release_readme"] += 1
             add_download_observation(record, downloads, download_counts, daily_counts, trend, trend_counts)
             add_pkgeval(record, tests, pkgeval_origin)
+            if uuid in pkgeval_history:
+                restore_historical_results(record, pkgeval_history[uuid])
             counts["pkgeval_latest"] += "pkgeval" in record
             links = set(publication_links.get(normalized, [])) | publication_aliases.get(uuid, set())
             if links and not record["subdir"] and not readme_conflict and not different_publisher:
@@ -1472,6 +1594,9 @@ def main():
                 add_legacy_binary(record, legacy_binary[uuid])
             readme = record.get("readme") or {}
             add_documentation(record, documentation[uuid], manuals.get((uuid, readme.get("source"), readme.get("oid"))))
+            if release_tag := accepted_release_tag(record, release_tags.get(uuid)):
+                record["registered_release_tag"] = release_tag
+                counts["registered_release_tags"] += 1
             fields = [row for row in release_fields.get(uuid, []) if matches_release(record, row, latest_only=False)]
             by_coordinate = {}
             for row in reviewed_fields.get(uuid, []):
@@ -1597,11 +1722,14 @@ def main():
                     record["source_authority"]["shared_readme"] = consensus
                     add_shared_purpose(record, consensus, shared_reviews.get(uuid))
                     counts["reviewed_description"] += "description_evidence" in record
+                add_unresolved_label_review(record, labels.get(uuid, {}))
                 if relationships:
                     record["source_authority"]["relationships"] = relationships
             else:
                 counts["single_discovery_origin"] += not selected
                 record = publisher_project(record, unregistered_projects[uuid])
+                if not authority and not filtered:
+                    add_publisher_archive_proof(record, archived_origins.get(uuid, ()))
                 lineage = [entry for entry in source_history[uuid] if entry["kind"] == "historical_publisher_lineage"
                            and entry["name"] == record["name"] and project_location(entry) == project_location(record)
                            and (entry["current"]["commit"], entry["current"]["project_blob"], entry["current"]["module_blob"])
@@ -1610,20 +1738,8 @@ def main():
                     record["source_history"] = lineage
                 if not record.get("readme"):
                     for row in publisher_readmes.get(uuid, ()):
-                        repository = record["repository"]
-                        revision = project_revision(record)
-                        prefix = quote(record["subdir"], safe="/") + "/" if record["subdir"] else ""
-                        project_blob = (record.get("project_declarations") or {}).get("project_blob")
-                        browse = "/-/blob/" if repository.startswith("https://gitlab.com/") else None
-                        if repository.startswith("https://codeberg.org/") and row.get("tree") == record.get("tree") and row.get("tree"):
-                            browse = "/src/commit/"
-                        if ((row["name"], row["repository"], row["subdir"], row["revision"], row["module_oid"], row["project_blob"])
-                                == (record["name"], repository, record["subdir"], revision, record.get("module_oid"), project_blob)
-                                and record.get("module_oid") and browse
-                                and row["status"] == "observed" and re.fullmatch(r"[a-f0-9]{40}", row["oid"])
-                                and row["source"] == f"{repository}{browse}{revision}/{prefix}README.md"):
-                            record["readme"] = {key: row[key] for key in ("source", "oid", "revision", "status", "tree")
-                                                if key in row}
+                        if readme := reviewed_publisher_readme(record, row):
+                            record["readme"] = readme
                             break
                 related = [(row["repository"], row) for row in related_discoveries.get(uuid, ())
                            if row["name"] == record["name"] and row["observed_with"] == record["repository"]

@@ -6,6 +6,8 @@ from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import re
+from statistics import median
+from time import perf_counter
 
 from build_census import GENERAL, registry_fingerprint, registry_snapshot
 from census_full import (CURRENT_FULL_REGISTRY_SCOPE, FULL_REGISTRY_SCOPE, ORIGINAL,
@@ -40,6 +42,136 @@ ARTIFACT_DIAGNOSTICS = {
     "artifact_platform_unavailable": "The release did not declare a matching artifact for this platform.",
     "artifact_download_undeclared": "The release did not declare a download for a required artifact.",
 }
+WARM_REPETITIONS = 3
+WARM_FLAGS = ["--pkgimages=existing", "--compiled-modules=existing"]
+WARM_MEASUREMENT = """        @assert !haskey(Base.loaded_modules, root)
+        start = time_ns()
+        Base.require(root)
+        elapsed = time_ns() - start
+        println("require_ns=", elapsed)
+        println("hardware=", Sys.CPU_NAME, ":", Sys.ARCH, ":", Sys.CPU_THREADS)
+        println("platform=", Base.BinaryPlatforms.triplet(PLATFORM))
+"""
+
+
+def execution_key(request, manifest, toolchain, method):
+    identity = {key: request[key] for key in ("uuid", "registry_uuid", "version", "tree")}
+    identity["dependency_pins"] = request.get("dependency_pins", [])
+    return sha256(json.dumps([identity, manifest, toolchain, method], sort_keys=True).encode()).hexdigest()
+
+
+def execution_plan(current, previous, dependencies, priority, *, per_stratum=1, dependent_limit=2):
+    """Return bounded exact General targets and explicitly pinned regression jobs."""
+    roots = {row["uuid"]: row for row in current}
+    old = {row["uuid"]: row for row in previous}
+    reverse = defaultdict(set)
+    for depender, dependee in dependencies:
+        if depender in roots and dependee in roots and depender != dependee:
+            reverse[dependee].add(depender)
+
+    def rank(uuid):
+        return (*priority(uuid), uuid)
+
+    selected = []
+    strata = defaultdict(int)
+    for uuid in sorted(roots, key=rank):
+        row = roots[uuid]
+        stratum = ("jll" if row["name"].endswith("_jll") else
+                   "monorepo" if row.get("subdir") else
+                   "with_dependencies" if row.get("dependencies") else "without_dependencies")
+        if strata[stratum] < per_stratum:
+            selected.append({**row, "stratum": stratum, "upstream_test": True, "measure_warm_import": True})
+            strata[stratum] += 1
+    changed = [uuid for uuid in reverse if uuid in old and old[uuid]["tree"] != roots[uuid]["tree"]]
+    changed.sort(key=lambda uuid: (-len(reverse[uuid]), *rank(uuid)))
+    if changed:
+        target = roots[changed[0]]
+        pin = {key: target[key] for key in ("name", "uuid", "version", "tree")}
+        for uuid in sorted(reverse[target["uuid"]], key=rank)[:dependent_limit]:
+            selected.append({**roots[uuid], "dependency_pins": [pin],
+                             "upstream_test": True, "measure_warm_import": True})
+    return selected
+
+
+def registry_execution_input(directory):
+    from build_census import jobs
+
+    versions = {uuid: version for _, uuid, version in jobs(directory / "build.tsv")}
+    with (directory / "dependencies.tsv").open() as stream:
+        edges = [tuple(line.rstrip("\n").split("\t")) for line in stream]
+    with_dependencies = {depender for depender, _ in edges}
+    targets = []
+    with (directory / "registry.jsonl").open() as stream:
+        for package in map(json.loads, stream):
+            uuid = package["uuid"]
+            version = versions.get(uuid)
+            for entry in package["registrations"]:
+                registry = entry["registry"]
+                release = entry["versions"].get(version, {})
+                if registry["uuid"] != GENERAL or not release or release.get("yanked"):
+                    continue
+                tree = release.get("git-tree-sha1")
+                if HEX40.fullmatch(tree or ""):
+                    targets.append(dict(uuid=uuid, name=entry["name"], version=version, tree=tree, registry_uuid=GENERAL,
+                                        subdir=entry.get("subdir"), dependencies=uuid in with_dependencies))
+    return targets, edges
+
+
+def compiled_cache(job):
+    from census_capsule import digest
+
+    directory = job / "depot/compiled"
+    entries = [(str(path.relative_to(directory)), digest(path)) for path in sorted(directory.rglob("*"))
+               if path.is_file() and path.suffix in {".ji", ".dylib", ".so"}]
+    return {"files": len(entries), "sha256": sha256(json.dumps(entries).encode()).hexdigest()}
+
+
+def measure_warm_import(runner, job, report):
+    from build_census import julia_count
+    from census_capsule import SOURCE_BUDGET, digest, private_env
+    from storage_guard import run_guarded
+
+    manifest = job / "Manifest.toml"
+    checksum = digest(manifest)
+    cache = compiled_cache(job)
+    if (not cache["files"] or report.get("runtime_observation") or
+            report["phases"]["load"].get("cache_mode") != "pkg_strict_cache_generated"):
+        return {"status": "compiled_cache_unavailable"}
+    original = runner.runner.read_text()
+    needle = "        Base.require(root)\n"
+    if original.count(needle) != 1:
+        return {"status": "measurement_program_unavailable"}
+    code = original.replace(needle, WARM_MEASUREMENT)
+    command = [*runner.prefix(job), str(runner.julia / "bin/julia"), "--startup-file=no",
+               *WARM_FLAGS, f"--project={job}", "-e", code, "--", "load",
+               "|".join(map(str, runner.registries)), str(job / "packages.tsv")]
+    samples = []
+    for index in range(WARM_REPETITIONS):
+        if julia_count():
+            return {"status": "julia_limit"}
+        path = job / f"warm-import-{index + 1}.log"
+        with path.open("x") as log:
+            started = perf_counter()
+            status = run_guarded(command, runner.root, 30, log=log, julia_count=julia_count, cwd=job,
+                                 env=private_env(job, runner.sealed, runner.shipped), reserve_bytes=SOURCE_BUDGET,
+                                 quota_check=lambda: runner.job_over_quota(job))
+            wall = perf_counter() - started
+        fields = dict(re.findall(r"(?m)^(require_ns|hardware|platform)=(.+)$", path.read_text(errors="replace")))
+        if status != "verified" or fields.keys() != {"require_ns", "hardware", "platform"}:
+            return {"status": status if status != "verified" else "measurement_missing"}
+        if not fields["require_ns"].isdigit() or int(fields["require_ns"]) <= 0:
+            return {"status": "measurement_missing"}
+        samples.append({**fields, "require_ns": int(fields["require_ns"]), "process_wall_s": round(wall, 6),
+                        "status": status, "output_sha256": digest(path)})
+    if digest(manifest) != checksum or compiled_cache(job) != cache:
+        return {"status": "measurement_inputs_changed"}
+    if len({(sample["hardware"], sample["platform"]) for sample in samples}) != 1:
+        return {"status": "hardware_mismatch"}
+    values = [sample["require_ns"] for sample in samples]
+    return {"status": "verified", "manifest_sha256": checksum, "cache_flags": WARM_FLAGS, "compiled_cache": cache,
+            "measurement_program_sha256": sha256(code.encode()).hexdigest(), "samples": samples,
+            "measurement_method_sha256": sha256(json.dumps([code, WARM_FLAGS, WARM_REPETITIONS]).encode()).hexdigest(),
+            "median_require_ns": median(values), "range_require_ns": [min(values), max(values)]}
 
 
 def warm_imports():
@@ -77,14 +209,76 @@ def receipt_paths(base):
     return sorted(path for pattern in patterns for path in base.glob(pattern))
 
 
+def execution_receipt_paths(base):
+    return sorted(base.glob("execution/*/capsules-*/receipt.json"))
+
+
+def execution_observations(path, root, active, archive_hashes=None):
+    body = path.read_bytes()
+    receipt = json.loads(body)
+    if (receipt["scope"] != "bounded_general_pilot" or
+            receipt["fence"] != "loopback_denied_source_read_only_sibling_denied"):
+        return
+    registry = receipt["registry_archive"]
+    if registry["uuid"] != GENERAL or registry["sha256"] != receipt["registry_sha256"]:
+        return
+    archive = root / "raw/registries" / Path(registry["archive"]).name
+    if archive_hashes is None:
+        archive_hashes = {}
+    if archive not in archive_hashes:
+        with archive.open("rb") as stream:
+            archive_hashes[archive] = file_digest(stream, "sha256").hexdigest()
+    if archive_hashes[archive] != registry["sha256"]:
+        return
+    generation = path.parent.parent.name
+    if not HEX64.fullmatch(generation) or not (root / "registry-current" / generation / "ready").is_file():
+        return
+    checksum = sha256(body).hexdigest()
+    for row in receipt["results"]:
+        request = row["request"]
+        if request.get("registry_uuid") != GENERAL or not HEX40.fullmatch(request["tree"]):
+            continue
+        tested = row.get("upstream_test") or {}
+        proof = tested.get("test_entry")
+        phases = {name: phase for name, phase in row["phases"].items() if name in PHASES}
+        timing = row.get("warm_import") or {}
+        entry = {
+            **{name: request[name] for name in ("uuid", "name", "version", "tree")},
+            "registry": GENERAL, "registry_name": registry["name"], "registry_generation": generation,
+            "registry_archive_sha256": registry["sha256"], "registry_set_sha256": registry_fingerprint({GENERAL: registry}),
+            "queue_scope": "stratified_execution", "environment_current": generation == active,
+            **{key: receipt[key] for key in ("julia", "julia_revision", "platform", "profile_sha256", "observed_at")},
+            "receipt_sha256": checksum, "runtime_status": row["status"], "phases": phases,
+            "resolved_manifest_sha256": row.get("resolved_manifest_sha256"),
+            "final_manifest_sha256": phases.get("load", {}).get("manifest_after"),
+            "execution_stratum": request.get("stratum"), "dependency_pins": request.get("dependency_pins", []),
+        }
+        if proof and tested["request"] == request:
+            phase = tested.get("phases", {}).get("test", {})
+            entry["publisher_execution"] = {**proof, "status": tested["status"],
+                                            "manifest_sha256": phase.get("manifest_after")}
+            if phase:
+                phases["test"] = phase
+        elif tested:
+            entry["publisher_execution"] = {"status": tested["status"]}
+        if timing.get("status") == "verified" and timing["manifest_sha256"] == entry["final_manifest_sha256"]:
+            entry["warm_import"] = {**timing, "receipt_sha256": checksum}
+            entry["execution_key"] = row["execution_key"]
+        yield entry
+
+
 def observations(root, active):
     base = root / "build-census/offline-general"
     archives = {}
     output = defaultdict(dict)
     diagnostics = {(row["receipt_sha256"], row["uuid"], row["tree"]): row
                    for row in json.loads(DIAGNOSTICS.read_text())}
-    for path in receipt_paths(base):
+    for path in (*receipt_paths(base), *execution_receipt_paths(base)):
         try:
+            if path.relative_to(base).parts[0] == "execution":
+                for entry in execution_observations(path, root, active, archives):
+                    output[entry["uuid"]][entry["receipt_sha256"], entry["registry"], entry["version"]] = entry
+                continue
             body = path.read_bytes()
             receipt = json.loads(body)
             scope, pin, *tail = path.relative_to(base).parts
@@ -313,3 +507,119 @@ def project(row, receipt, scope, pin, fingerprint, registry, active, digest):
             ("sha256", "observed_at", "registry_set_sha256", "registry_generation")}}
            if row.get("runtime_observation") else {}),
     }
+
+
+def scheduled_generations(root):
+    """Pin one active generation and its preceding ready generation for this run."""
+    active = json.loads((root / "maintenance/general-feed.json").read_text())["active"]
+    if not HEX64.fullmatch(active or ""):
+        raise ValueError("No active content-addressed registry generation")
+    base = root / "registry-current"
+    ready = base / active / "ready"
+    if not ready.is_file():
+        raise ValueError("Active registry generation is not ready")
+    cutoff = ready.stat().st_mtime_ns
+    prior = []
+    for path in base.glob("*/ready"):
+        generation = path.parent.name
+        if generation != active and HEX64.fullmatch(generation):
+            timestamp = path.stat().st_mtime_ns
+            if timestamp < cutoff:
+                prior.append((timestamp, generation))
+    return active, max(prior)[1] if prior else None
+
+
+def run_execution(data, generation, plan, *, wait_for_slot=False):
+    import fcntl
+    import shutil
+    from tempfile import mkdtemp
+    from build_census import julia_count
+    from census_campaign import campaign_lock, campaign_pending
+    from census_capsule import SOURCE_BUDGET, JuliaSlotBusy, current_registry, run
+    from census_full import sync_receipt
+    from storage_guard import STOP_AT
+
+    lock_path = data / "build-census/census.lock"
+    with campaign_lock(data) as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"state": "execution_deferred", "reason": "campaign_active",
+                              "lock_hold_seconds": 0}), flush=True)
+            return 0
+        with lock_path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait_for_slot else fcntl.LOCK_NB))
+            except BlockingIOError:
+                print(json.dumps({"state": "execution_deferred", "reason": "census_lock_busy"}), flush=True)
+                return 0
+            started = perf_counter()
+            pending = campaign_pending(data, generation)
+            held = perf_counter() - started
+        print(json.dumps({"state": "execution_deferred" if pending else "execution_admitted",
+                          "campaign_pending": pending, "lock_hold_seconds": round(held, 6)}), flush=True)
+        if pending:
+            return 0
+        base = data / "registry-current" / generation
+        fingerprint = registry_snapshot(base / "registry.jsonl", ())[GENERAL]["sha256"]
+        registry = current_registry(data, generation, fingerprint, plan)
+        if julia_count() or shutil.disk_usage(data).free < STOP_AT + SOURCE_BUDGET:
+            return 75
+        directory = data / "build-census/offline-general/execution" / generation
+        directory.mkdir(parents=True, exist_ok=True)
+        work = Path(mkdtemp(prefix=".capsules-", dir=directory))
+        try:
+            receipt = run(data, work, plan, fingerprint, False, True, (), registry)
+        except JuliaSlotBusy:
+            return 75
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = perf_counter()
+            published = work.with_name(work.name[1:])
+            work.rename(published)
+            sync_receipt(published / "receipt.json")
+            held = perf_counter() - started
+        print(json.dumps({"state": "execution_published", "path": str(published),
+                          "lock_hold_seconds": round(held, 6), "completed": receipt["completed"]}), flush=True)
+        return 0
+
+
+def main():
+    import argparse
+    import shutil
+    from build_census import build_priority
+    from census_packed import LAPTOP_FLOOR, pause_active
+    from storage_guard import STOP_AT
+
+    parser = argparse.ArgumentParser(description="Plan a bounded execution cohort from two registry generations")
+    parser.add_argument("data", type=Path)
+    parser.add_argument("generation", nargs="?")
+    parser.add_argument("--scheduled", action="store_true",
+                        help="Resolve and measure a fresh bounded cohort on the active registry")
+    parser.add_argument("--previous")
+    parser.add_argument("--execute", action="store_true", help="Run the exact plan with the guarded capsule worker")
+    args = parser.parse_args()
+    args.data = args.data.resolve()
+    if args.scheduled:
+        if args.generation or args.previous or args.execute:
+            parser.error("--scheduled selects the registry generations and enables execution")
+        args.generation, args.previous = scheduled_generations(args.data)
+        args.execute = True
+    if not HEX64.fullmatch(args.generation or "") or (args.previous and not HEX64.fullmatch(args.previous)):
+        parser.error("Expected content-addressed registry generations")
+    base = args.data / "registry-current"
+    current, edges = registry_execution_input(base / args.generation)
+    previous = registry_execution_input(base / args.previous)[0] if args.previous else []
+    plan = execution_plan(current, previous, edges, build_priority(args.data, base / args.generation / "dependencies.tsv"))
+    if not args.execute:
+        print(json.dumps(plan, indent=2))
+        return
+    if (shutil.disk_usage(Path.home()).free < LAPTOP_FLOOR or
+            shutil.disk_usage(args.data).free < STOP_AT or (args.scheduled and pause_active(args.data))):
+        parser.exit(75, "Execution paused at the disk floor\n")
+    if plan:
+        parser.exit(run_execution(args.data, args.generation, plan, wait_for_slot=args.scheduled))
+
+
+if __name__ == "__main__":
+    main()

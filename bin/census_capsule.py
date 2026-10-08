@@ -2,10 +2,12 @@
 """Run bounded General-only evidence capsules outside the production census."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 from platform import mac_ver
 import re
@@ -20,8 +22,11 @@ from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import URLError
 from uuid import UUID
 
-from build_census import allocated_bytes, julia_count, prepare_registries, registry_fingerprint
+from build_census import (AllocationError, allocated_bytes, julia_count, julia_pids, prepare_registries,
+                          registry_fingerprint)
 from census_offline_pilot import PROFILE, stage_archive, verify_policy
+from census_packed import (LAPTOP_FLOOR, SCRATCH_ROOT, SCRATCH_SHARDS, BuildPaused, BuildStorageLimit, authority_tables,
+                           packed_registry, scratch_usage)
 from recover_release_trees import (COMPRESSED_LIMIT, TREE_LIMIT, archive_path, archive_tree, git_object,
                                    receipt_archive_path, receipt_limit)
 from registry_census import public_url
@@ -33,8 +38,15 @@ HEX40 = re.compile(r'[a-f0-9]{40}')
 HEX64 = re.compile(r'[a-f0-9]{64}')
 SOURCE_BUDGET = 256 * 1024**2
 MAX_SOURCE_CLOSURE = 64
+CENSUS_SOURCE_CLOSURE = 512
+CENSUS_ARCHIVE_LIMIT = 64 * 1024**2
+COVERAGE_POLICY = 2
+ARTIFACT_FILES = ('JuliaArtifacts.toml', 'Artifacts.toml')
+ARTIFACT_HOOKS = ('.pkg/select_artifacts.jl', '.pkg/platform_augmentation.jl')
 JOB_DISK_LIMIT = 256 * 1024**2
 PRECOMPILE_MODE = 'pkg_strict_single_worker'
+PHASE_TIMEOUT = 150
+HEAVY_RESOLVER_TIMEOUT = 1200
 FULL_REGISTRY_SCOPE = 'sealed_original_full_registry'
 CURRENT_FULL_REGISTRY_SCOPE = 'sealed_current_full_registry'
 
@@ -49,6 +61,14 @@ class RegistryOverlap(ValueError):
     def __init__(self, uuids):
         self.uuids = sorted(uuids)
         super().__init__(f'Overlapping registry UUID: {self.uuids[0]}')
+
+
+class JuliaSlotBusy(RuntimeError):
+    """Another Julia process took the slot before a phase could start."""
+
+
+class SourceDiskFloor(RuntimeError):
+    """Sandia temporarily lacks the reserve needed for source acquisition."""
 
 
 class PublicArchiveRedirect(HTTPRedirectHandler):
@@ -131,6 +151,7 @@ def private_env(job, source=None, shipped=None):
     return {'PATH': '/usr/bin:/bin', 'HOME': str(job), 'TMPDIR': str(job),
             'JULIA_DEPOT_PATH': depot,
             'JULIA_LOAD_PATH': '@:@stdlib', 'JULIA_PKG_SERVER': '', 'JULIA_PKG_GC_AUTO': 'false',
+            'JULIA_PKG_UNPACK_REGISTRY': 'false',
             'JULIA_PKG_PRECOMPILE_AUTO': '0', 'JULIA_NUM_THREADS': '1', 'JULIA_NUM_PRECOMPILE_TASKS': '1'}
 
 
@@ -166,19 +187,105 @@ def cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
+@contextmanager
+def scratch_lock(scratch):
+    with (scratch / '.usage.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def scratch_directory(scratch):
+    with scratch_lock(scratch):
+        if len(list(scratch.glob('shard-*'))) >= SCRATCH_SHARDS:
+            raise BuildPaused('Census scratch slots are in use')
+        temporary = tempfile.TemporaryDirectory(prefix='shard-', dir=scratch)
+    try:
+        yield Path(temporary.name)
+    finally:
+        # Keep the slot reserved until its scratch is gone.
+        with scratch_lock(scratch):
+            temporary.cleanup()
+
+
+def checked_scratch(root, scratch, *, before_shard=False):
+    with scratch_lock(scratch.parent):
+        try:
+            usage = scratch_usage(root, scratch, before_shard=before_shard)
+        except (AllocationError, OSError) as error:
+            raise BuildPaused(f'Census scratch measurement failed: {error}') from error
+    if usage['laptop_available_bytes'] < LAPTOP_FLOOR:
+        raise BuildPaused('Census paused for laptop free space')
+    return usage
+
+
+def managed_phase(command, root, phase, *, selector=False, **kwargs):
+    # Strict precompile and Pkg's artifact selectors use a child Julia.
+    exclusive = phase == 'precompile' or selector
+    with (root / 'build-census/julia-phases.lock').open('a') as slots:
+        started = monotonic()
+        fcntl.flock(slots, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        waited = monotonic() - started
+        return start_managed_phase(command, root, 2 if exclusive else 1, **kwargs), waited
+
+
+def start_managed_phase(command, root, slots, *, timeout=PHASE_TIMEOUT, **kwargs):
+    # Legacy census workers take this lock and check for Julia before starting.
+    # Release the admission lock as soon as the new Julia is visible to them.
+    with (root / 'build-census/census.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if julia_count() + slots > 2:
+            raise JuliaSlotBusy('Julia slot busy')
+        admitted = False
+        deadline = monotonic() + 2
+
+        def guarded_count():
+            nonlocal admitted
+            if not admitted and julia_pids((os.getpid(),)):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                admitted = True
+            if not admitted and monotonic() >= deadline:
+                return 3
+            return julia_count()
+
+        return run_guarded(command, root, timeout, julia_count=guarded_count, **kwargs)
+
+
 class CapsuleRun:
-    def __init__(self, root, work, fingerprint, allow_fetch, archive_caches, registry=None, production=None, alternate=None, runtime_candidates=None, *, overlap_experiment=False, resolver_registries=()):
+    def __init__(self, root, work, fingerprint, allow_fetch, archive_caches, registry=None, production=None, alternate=None, runtime_candidates=None, *, overlap_experiment=False, resolver_registries=(), scratch=None, managed=False):
         self.root, self.work, self.fingerprint = root, work, fingerprint
+        self.scratch = scratch
+        self.managed = managed
+        self.packed = {}
+        self.registry_tables = {}
         shared = root / 'depot/build-census'
         registries = {GENERAL: registry}
         if alternate:
             registries[alternate['uuid']] = alternate
         if resolver_registries:
-            if alternate or not production or not overlap_experiment or allow_fetch:
+            campaign_fetch = managed and (production or {}).get('coverage_policy') == COVERAGE_POLICY
+            if alternate or not production or not overlap_experiment or (allow_fetch and not campaign_fetch):
                 raise ValueError('A full registry set requires a fenced resolver experiment')
             registries.update((entry['uuid'], entry) for entry in resolver_registries)
         paths = {}
-        if production:
+        if scratch:
+            local = work
+            staging = local / 'registries'
+            staging.mkdir()
+            for uuid, entry in registries.items():
+                if str(UUID(uuid)) != uuid or not HEX64.fullmatch(entry['sha256']):
+                    raise ValueError('Invalid registry snapshot identity')
+                if (root / 'build-census/packed-registries/by-archive' / f"{entry['sha256']}.json").is_file():
+                    descriptor, provenance = packed_registry(root, staging, entry)
+                else:
+                    with (root / 'build-census/packed-registries.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        descriptor, provenance = packed_registry(root, staging, entry)
+                self.packed[descriptor] = provenance
+                paths[uuid] = descriptor
+                self.registry_tables[descriptor] = authority_tables(descriptor)
+                checked_scratch(root, scratch)
+        elif production:
             pin = registry_fingerprint(registries) if len(registries) > 1 else fingerprint
             store = root / 'build-census/offline-general/registries'
             local = store / pin
@@ -198,7 +305,7 @@ class CapsuleRun:
         else:
             local = work / 'metadata'
             prepare_registries(root, local, registries, shared)
-        if not production:
+        if not production and not scratch:
             paths = {uuid: (local / 'registries' / uuid).resolve() for uuid in registries}
         self.registry = paths[GENERAL]
         self.registries = {path: fingerprint if uuid == GENERAL else registries[uuid]['sha256']
@@ -209,12 +316,16 @@ class CapsuleRun:
         if self.shipped.resolve() != self.shipped or not (self.shipped / 'compiled').is_dir():
             raise ValueError('Pinned toolchain shipped depot unavailable')
         self.production = production
+        self.coverage = bool(production and (production.get('coverage_policy') == COVERAGE_POLICY
+                                            or production['scope'] == CURRENT_FULL_REGISTRY_SCOPE))
+        self.archive_limit = CENSUS_ARCHIVE_LIMIT if self.coverage else COMPRESSED_LIMIT
         self.optimized = (production or {}).get('compare_no_declarations', False)
+        self.skip_empty_artifact_scan = self.optimized or (production or {}).get('skip_empty_artifact_scan', False)
         self.full_registry = bool(resolver_registries)
         self.origins = {}
         self.overlapping_uuids = set()
         for registry_path in self.registries:
-            index = tomllib.loads((registry_path / 'Registry.toml').read_text())['packages']
+            index = self.registry_table(registry_path, 'Registry.toml')['packages']
             if overlap := self.origins.keys() & index.keys():
                 if not overlap_experiment:
                     raise RegistryOverlap(overlap)
@@ -224,7 +335,9 @@ class CapsuleRun:
         self.sealed = work / 'sealed'
         self.sealed.mkdir()
         self.profile = work / 'capsule.sb'
-        if len(paths) == 1 or all(path.parent == local / 'registries' for path in self.registries):
+        if scratch:
+            self.registry_parameters = {'REGISTRY_DIR': work / 'registries'}
+        elif len(paths) == 1 or all(path.parent == local / 'registries' for path in self.registries):
             self.registry_parameters = {'REGISTRY_DIR': self.registry.parent if len(paths) > 1 else self.registry}
         else:
             self.registry_parameters = {f'REGISTRY_{index}': path for index, path in enumerate(self.registries)}
@@ -255,56 +368,88 @@ class CapsuleRun:
 
     def check_registries(self):
         for path, fingerprint in self.registries.items():
-            if (path / '.snapshot').read_text().strip() != fingerprint:
+            if self.packed:
+                if digest(path.with_suffix('.tar.gz')) != self.packed[path]['packed_sha256']:
+                    raise ValueError('Packed registry archive changed')
+            elif (path / '.snapshot').read_text().strip() != fingerprint:
                 raise ValueError('Registry fingerprint mismatch')
+
+    def registry_id(self, path):
+        return self.packed[path]['uuid'] if self.packed else path.name
+
+    def registry_table(self, registry, filename):
+        if self.packed:
+            return tomllib.loads(self.registry_tables[registry][filename])
+        path = (registry / filename).resolve()
+        if not path.is_relative_to(registry):
+            raise ValueError('Registry package path escapes snapshot')
+        return tomllib.loads(path.read_text())
+
+    def job_over_quota(self, job):
+        if self.scratch:
+            checked_scratch(self.root, self.scratch)
+        return allocated_bytes(job) > JOB_DISK_LIMIT
 
     def prefix(self, job):
         return ['/usr/bin/sandbox-exec', '-D', f'JOB_DIR={job}', '-D', f'SOURCE_DIR={self.sealed}',
                 *(item for name, path in self.registry_parameters.items() for item in ('-D', f'{name}={path}')),
                 '-D', f'JULIA_ROOT={self.julia}', '-f', str(self.profile)]
 
-    def phase(self, job, phase, table, include_sources=True, *, minimal_compile=False):
-        if julia_count():
-            raise RuntimeError('Julia slot busy')
+    def phase(self, job, phase, table, include_sources=True, *, minimal_compile=False, selector=False):
+        if not self.managed and julia_count():
+            raise JuliaSlotBusy('Julia slot busy')
         resolver_flags = ['--compile=min'] if phase == 'resolve' and (self.optimized or minimal_compile) else []
         command = [*self.prefix(job), str(self.julia / 'bin/julia'), '--startup-file=no', '--pkgimages=existing',
                    '--compiled-modules=existing', *resolver_flags, f'--project={job}', str(self.runner), phase,
                    '|'.join(map(str, self.registries)), str(table)]
+        if self.coverage and phase == 'artifacts':
+            command.append('publisher-hooks')
         manifest = job / 'Manifest.toml'
         before = digest(manifest) if manifest.is_file() else None
         closure = closure_identity(job) if before and phase == 'install' else None
         bytes_before = allocated_bytes(job / 'depot')
         start, cpu = monotonic(), cpu_seconds()
         with (job / f'{phase}.log').open('x') as output:
-            status = run_guarded(command, self.root, 150, log=output, julia_count=julia_count, cwd=job,
-                                 env=private_env(job, self.sealed if include_sources else None, self.shipped),
-                                 reserve_bytes=SOURCE_BUDGET,
-                                 quota_check=lambda: allocated_bytes(job) > JOB_DISK_LIMIT)
+            options = dict(log=output, cwd=job,
+                           env=private_env(job, self.sealed if include_sources else None, self.shipped),
+                           reserve_bytes=SOURCE_BUDGET, quota_check=lambda: self.job_over_quota(job))
+            if self.managed:
+                timeout = (HEAVY_RESOLVER_TIMEOUT
+                           if phase == 'resolve' and (self.production or {}).get('campaign_queue') == 'heavy'
+                           else PHASE_TIMEOUT)
+                if timeout != PHASE_TIMEOUT:
+                    options['timeout'] = timeout
+                status, slot_wait = managed_phase(command, self.root, phase, selector=selector, **options)
+            else:
+                status = run_guarded(command, self.root, PHASE_TIMEOUT, julia_count=julia_count, **options)
         elapsed = monotonic() - start
         after = digest(manifest) if manifest.is_file() else None
-        if before and before != after:
+        if status not in {'julia_limit', 'disk_floor'} and before and before != after:
             if phase != 'install' or not after or closure != closure_identity(job):
                 status = 'manifest_changed'
         try:
             self.check_registries()
         except (ValueError, OSError):
             status = 'registry_changed'
-        return {'status': status, 'wall_seconds': round(elapsed, 3), 'cpu_seconds': round(cpu_seconds()-cpu, 3),
+        result = {'status': status, 'wall_seconds': round(elapsed, 3), 'cpu_seconds': round(cpu_seconds()-cpu, 3),
+                **({'slot_wait_seconds': round(slot_wait, 3)} if self.managed else {}),
                 **({'mode': PRECOMPILE_MODE} if phase == 'precompile' else {}),
                 **({'compile': 'min' if resolver_flags else 'default'} if phase == 'resolve' else {}),
                 'depot_delta_bytes': allocated_bytes(job / 'depot') - bytes_before,
                  'job_allocated_bytes': allocated_bytes(job), 'job_disk_limit_bytes': JOB_DISK_LIMIT,
                 'manifest_before': before, 'manifest_after': after}
+        if phase == 'resolve':
+            result['timeout_seconds'] = options.get('timeout', PHASE_TIMEOUT)
+            if status == 'timeout':
+                result['timeout_cause'] = resolver_timeout_cause(job, result)
+        return result
 
     def mirror_source(self, uuid, tree):
         location = self.origins.get(uuid)
         if not location:
             return None
         registry, relative = location
-        package = (registry / relative / 'Package.toml').resolve()
-        if not package.is_relative_to(registry):
-            raise ValueError('Registry package path escapes snapshot')
-        repository = tomllib.loads(package.read_text()).get('repo')
+        repository = self.registry_table(registry, f'{relative}/Package.toml').get('repo')
         if not repository or not public_url(repository):
             return None
         origin = repository.rstrip('/').removesuffix('.git')
@@ -317,10 +462,12 @@ class CapsuleRun:
                 status = run_guarded(['git', '-C', str(mirror), 'archive', '--format=tar.gz',
                                       f'--output={target}', tree], self.root, 15, log=log,
                                      reserve_bytes=SOURCE_BUDGET,
-                                     quota_check=lambda: target.exists() and target.stat().st_size > COMPRESSED_LIMIT)
+                                     quota_check=lambda: target.exists() and target.stat().st_size > self.archive_limit)
+            if status == 'disk_floor':
+                raise SourceDiskFloor('disk_floor')
             if status != 'verified':
                 return None
-        if target.stat().st_size > COMPRESSED_LIMIT:
+        if target.stat().st_size > self.archive_limit:
             return None
         body = target.read_bytes()
         # Git export-ignore and export-subst can change an otherwise present tree.
@@ -337,7 +484,7 @@ class CapsuleRun:
         candidates = [archive_path(directory, tree)
                       for directory in (self.root / 'release-trees', *self.archive_caches, self.archive_dir)]
         for path in candidates:
-            if not path.is_file() or path.stat().st_size > COMPRESSED_LIMIT:
+            if not path.is_file() or path.stat().st_size > self.archive_limit:
                 continue
             data = path.read_bytes()
             if (not expected_digest or sha256(data).hexdigest() == expected_digest) and archive_tree(data) == tree:
@@ -346,26 +493,25 @@ class CapsuleRun:
             raise Unsupported(f'archive_unavailable: {tree}', blocked_archive=coordinate,
                               reason_code='archive_fetch_disabled')
         if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
-            raise RuntimeError('disk_floor')
+            raise SourceDiskFloor('disk_floor')
         storage = url.startswith('https://storage.julialang.net/')
-        if not storage and not (expected_digest and url.startswith('https://github.com/JuliaBinaryWrappers/')
-                                and '/releases/download/' in url):
+        if not storage and not (expected_digest and self.artifact_origin(url)):
             raise Unsupported('unapproved acquisition origin')
         started = monotonic()
         try:
             with self.opener.open(url, timeout=15) as response:
                 if storage and response.url != url:
                     raise Unsupported('archive_redirect')
-                data = response.read(COMPRESSED_LIMIT + 1)
+                data = response.read(min(self.archive_limit, SOURCE_BUDGET - self.downloaded) + 1)
         except URLError as error:
             raise Unsupported(f'archive_unavailable: {tree}: {error.reason}', blocked_archive=coordinate,
                               reason_code='archive_unavailable') from error
         finally:
             self.download_seconds += monotonic() - started
-        self.downloaded += len(data)
-        if len(data) > COMPRESSED_LIMIT or self.downloaded > SOURCE_BUDGET:
-            reason_code = 'archive_wire_limit' if len(data) > COMPRESSED_LIMIT else 'tranche_download_limit'
+        if len(data) > self.archive_limit or self.downloaded + len(data) > SOURCE_BUDGET:
+            reason_code = 'archive_wire_limit' if len(data) > self.archive_limit else 'tranche_download_limit'
             raise Unsupported('archive acquisition limit', blocked_archive=coordinate, reason_code=reason_code)
+        self.downloaded += len(data)
         checksum = sha256(data).hexdigest()
         if (expected_digest and checksum != expected_digest) or archive_tree(data) != tree:
             raise ValueError(f'archive proof mismatch: {tree}')
@@ -375,6 +521,8 @@ class CapsuleRun:
         return path, checksum, 'verified_bounded_fetch'
 
     def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False):
+        if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
+            raise SourceDiskFloor('disk_floor')
         if allocated_bytes(self.sealed, self.archive_dir) + TREE_LIMIT > SOURCE_BUDGET:
             raise Unsupported('sealed input allocation limit')
         staging = Path(tempfile.mkdtemp(prefix='stage-', dir=self.archive_dir)) / tree
@@ -391,10 +539,10 @@ class CapsuleRun:
         if key not in self.source_receipts:
             url = f'https://storage.julialang.net/package/{uuid}/{tree}'
             store = self.root / 'release-trees'
-            registry = self.origins[uuid][0].name if uuid in self.origins else None
+            registry = self.registry_id(self.origins[uuid][0]) if uuid in self.origins else None
             receipt = store / 'receipts' / f'{uuid}-{registry}-{tree}.json'
             proof = json.loads(receipt.read_text()) if receipt.is_file() else {}
-            limit = COMPRESSED_LIMIT
+            limit = self.archive_limit
             tree_verified = False
             if ((proof.get('uuid'), proof.get('registry'), proof.get('version'), proof.get('tree'))
                     == (uuid, registry, version, tree) and receipt_limit(proof) > COMPRESSED_LIMIT):
@@ -411,8 +559,6 @@ class CapsuleRun:
                         raise
                     archive, checksum, cache = fallback
                 tree_verified = True
-            if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
-                raise RuntimeError('disk_floor')
             staging = self.stage_input(archive, checksum, tree, limit=limit, tree_verified=tree_verified)
             declared = package_project(staging)
             if not declared:
@@ -429,21 +575,27 @@ class CapsuleRun:
         return path, self.source_receipts[key]
 
     def guard_source_scripts(self, coordinate, source):
-        special = [p for p in ('.pkg/select_artifacts.jl', '.pkg/platform_augmentation.jl', 'deps/build.jl') if (source / p).is_file()]
+        guarded = ('deps/build.jl',) if self.coverage else (*ARTIFACT_HOOKS, 'deps/build.jl')
+        special = [path for path in guarded if (source / path).is_file()]
         if special:
-            raise Unsupported(f'{coordinate[0]}: package code required for {", ".join(special)}')
+            raise Unsupported(f'{coordinate[0]}: package code required for {", ".join(special)}',
+                              reason_code='package_script_limit')
+
+    def artifact_origin(self, url):
+        prefix = 'https://github.com/' if self.coverage else 'https://github.com/JuliaBinaryWrappers/'
+        return url.startswith(prefix) and '/releases/download/' in url
 
     def artifact(self, tree, checksum, declared_url):
         if not HEX40.fullmatch(tree) or not HEX64.fullmatch(checksum):
             raise ValueError('Invalid artifact coordinates')
         key = (tree, checksum)
         if key not in self.artifact_receipts:
-            if not (declared_url.startswith('https://github.com/JuliaBinaryWrappers/') and '/releases/download/' in declared_url):
-                raise Unsupported('artifact download origin outside pilot scope')
+            if not self.artifact_origin(declared_url):
+                raise Unsupported('artifact download origin outside approved scope', reason_code='archive_origin_limit')
             archive, actual, cache = self.archive(tree, declared_url, checksum)
             path = self.sealed / 'artifacts' / tree
             if not path.exists():
-                staging = self.stage_input(archive, actual, tree, tree_verified=True)
+                staging = self.stage_input(archive, actual, tree, limit=self.archive_limit, tree_verified=True)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 staging.rename(path)
             self.artifact_receipts[key] = {'tree': tree, 'sha256': actual, 'declared_url': declared_url,
@@ -468,14 +620,11 @@ class CapsuleRun:
                     raise ValueError(f'{entry["name"]}: closure differs from shipped Project')
             if self.production and 'git-tree-sha1' in entry:
                 registry, relative = self.origins[entry['uuid']]
-                versions = (registry / relative / 'Versions.toml').resolve()
-                if not versions.is_relative_to(registry):
-                    raise ValueError('Registry package path escapes snapshot')
-                release = tomllib.loads(versions.read_text())[entry['version']]
+                release = self.registry_table(registry, f'{relative}/Versions.toml')[entry['version']]
                 if release['git-tree-sha1'] != entry['git-tree-sha1'] or release.get('yanked'):
                     raise ValueError(f'{entry["name"]}: closure differs from non-yanked registry release')
                 authorities.append({'name': entry['name'], 'uuid': entry['uuid'], 'version': entry['version'],
-                                    'tree': entry['git-tree-sha1'], 'registry': registry.name,
+                                    'tree': entry['git-tree-sha1'], 'registry': self.registry_id(registry),
                                     'registry_sha256': self.registries[registry]})
         if not any(spec(entry) == request for entry in exact):
             raise ValueError('Manifest lacks exact requested package')
@@ -483,17 +632,22 @@ class CapsuleRun:
 
     def stage(self, job, request, report=None):
         exact, shipped, authorities = self.prove_manifest(job, request)
+        limit = CENSUS_SOURCE_CLOSURE if self.coverage else MAX_SOURCE_CLOSURE
         if report is not None:
             report['closure'] = {'total_entries': len(exact) + shipped, 'publisher_sources': len(exact),
-                                 'verified_shipped_entries': shipped, 'source_limit': MAX_SOURCE_CLOSURE}
+                                 'verified_shipped_entries': shipped,
+                                 'source_limit': limit}
+            if (self.production or {}).get('campaign_queue') == 'normal' and len(exact) > MAX_SOURCE_CLOSURE:
+                report['status'] = 'deferred_heavy_closure'
+                return None, [], None, shipped
             if self.full_registry:
                 if self.production.get('scope') in {FULL_REGISTRY_SCOPE, CURRENT_FULL_REGISTRY_SCOPE}:
                     expected = report['request']['registry_uuid']
                     if not any(row['uuid'] == request[1] and row['registry'] == expected for row in authorities):
                         raise ValueError('Requested registry differs from resolved root authority')
                 report['registry_authorities'] = authorities
-        if len(exact) > MAX_SOURCE_CLOSURE:
-            raise Unsupported('source closure above bounded pilot size', reason_code='source_closure_limit')
+        if len(exact) > limit:
+            raise Unsupported('source closure above capsule limit', reason_code='source_closure_limit')
         slugs = dict(line.split('\t') for line in (job / 'slugs.tsv').read_text().splitlines())
         rows, proof = [], []
         exact.sort(key=lambda entry: (entry['uuid'] != request[1], entry['name']))
@@ -516,6 +670,8 @@ class CapsuleRun:
         download_before = self.download_seconds
         try:
             table, sources, target, shipped = self.stage(job, request, report)
+            if table is None:
+                return None
             report['source_seal_seconds'] = round(monotonic() - started - (self.download_seconds - download_before), 3)
             report.update(sources=sources, shipped_entries=shipped, artifacts=[])
             self.save_job(job, {**report, 'status': 'source_verified'})
@@ -525,15 +681,23 @@ class CapsuleRun:
                     raise Unsupported('upstream_test_entry_unavailable')
                 report['test_entry'] = {'path': 'test/runtests.jl', 'sha256': digest(entry)}
             # Install repeats the source tree and package location proofs before Pkg runs.
-            no_declarations = self.optimized and phases[0] == 'install' and not any(
-                (Path(line.split('\t')[-1]) / name).is_file()
-                for line in table.read_text().splitlines() for name in ('Artifacts.toml', 'JuliaArtifacts.toml')
-            )
+            packages = [Path(line.split('\t')[-1]) for line in table.read_text().splitlines()]
+            hooks = [{'package': package.parent.name, 'path': name, 'sha256': digest(path)}
+                     for package in packages for name in ARTIFACT_HOOKS
+                     if self.coverage and (path := package / name).is_file()]
+            if hooks:
+                report['artifact_hooks'] = hooks
+            selector = any(hook['path'] == ARTIFACT_HOOKS[0] for hook in hooks)
+            no_declarations = self.skip_empty_artifact_scan and phases[0] == 'install' and not any(
+                (package / name).is_file() for package in packages for name in ARTIFACT_FILES
+            ) and not hooks
             artifact_log = []
             if no_declarations:
-                report['phases']['artifacts'] = {'status': 'materialization_pending', 'evidence': 'no_declarations'}
+                manifest = digest(job / 'Manifest.toml')
+                report['phases']['artifacts'] = {'status': 'materialization_pending', 'evidence': 'no_declarations',
+                                                 'manifest_before': manifest, 'manifest_after': manifest}
             else:
-                report['phases']['artifacts'] = self.phase(job, 'artifacts', table)
+                report['phases']['artifacts'] = self.phase(job, 'artifacts', table, selector=selector)
                 self.save_job(job, {**report, 'status': 'artifact_inspection'})
                 if report['phases']['artifacts']['status'] != 'verified':
                     message = (job / 'artifacts.log').read_text(errors='replace')
@@ -560,7 +724,7 @@ class CapsuleRun:
                 artifact_phase.update(status='verified', materialized=len(report['artifacts']))
             report['status'] = 'verified'
             for phase in phases:
-                result = self.phase(job, phase, table)
+                result = self.phase(job, phase, table, selector=selector and phase == 'install')
                 report['phases'][phase] = result
                 if no_declarations and phase == 'install':
                     artifact_phase.update(status='verified' if result['status'] == 'verified' else 'materialization_failed',
@@ -597,6 +761,8 @@ class CapsuleRun:
             return target
         except Unsupported as error:
             report.update(status='unsupported', reason=str(error), **error.details)
+        except SourceDiskFloor as error:
+            report.update(status='disk_floor', reason=str(error))
         except (ValueError, KeyError, EOFError, tarfile.TarError) as error:
             report.update(status='source_or_manifest_proof_failed', reason=str(error))
         except (OSError, RuntimeError) as error:
@@ -618,7 +784,8 @@ class CapsuleRun:
         table = write_table(batch / 'requests.tsv', [(str(job), str(request), str(extras or ''))
                                                     for job, request, extras in plans])
         first = self.phase(batch, 'resolve', table, include_sources=False)
-        if (first['status'] != 'timeout' or first['cpu_seconds'] >= 15
+        if (first['status'] != 'timeout' or first.get('timeout_seconds') == HEAVY_RESOLVER_TIMEOUT
+                or first['cpu_seconds'] >= 15
                 or any((job / 'resolved.txt').exists() or (job / 'resolve-error.log').exists()
                        for job, _, _ in plans)):
             return first
@@ -628,11 +795,61 @@ class CapsuleRun:
                 'startup_retry': first}
 
 
+def resolver_timeout_cause(job, result):
+    log = (job / 'resolve.log').read_text(errors='replace')
+    checkpoints = [line.split('\t', 2)[1] for line in log.splitlines()
+                   if line.startswith('resolver_checkpoint\t')]
+    elapsed = result['wall_seconds'] - result.get('slot_wait_seconds', 0)
+    if result['cpu_seconds'] >= elapsed / 2:
+        return f'{checkpoints[-1] if checkpoints else "startup"}_cpu'
+    return f'{checkpoints[-1] if checkpoints else "startup"}_wait'
+
+
 def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
-        alternate=None, runtime_candidates=None, *, resolver_registries=()):
+        alternate=None, runtime_candidates=None, *, resolver_registries=(), packed=False, managed=False,
+        receipt_name='receipt.json'):
+    args = (cohort, fingerprint, fetch, batch_resolver, archive_caches, registry, production, alternate, runtime_candidates)
+    if not packed:
+        return run_capsule(root, work, *args, resolver_registries=resolver_registries)
+
+    started = monotonic()
+    scratch = SCRATCH_ROOT
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if scratch.resolve() != scratch or scratch.stat().st_dev != Path.home().stat().st_dev:
+        raise BuildStorageLimit("Census scratch must be a real directory on the laptop SSD")
+    with scratch_directory(scratch) as local:
+        opening = checked_scratch(root, local, before_shard=True)
+        receipt = run_capsule(root, local, *args, resolver_registries=resolver_registries, scratch=local,
+                              managed=managed)
+        closing = checked_scratch(root, local)
+        proving = monotonic()
+
+        def omit_depots(path, names):
+            return {'depot'}
+
+        for name in ('fence', 'resolver', 'sealed', 'acquired', *[p.name for p in local.glob('test-resolver-*')]):
+            shutil.copytree(local / name, work / name, symlinks=True,
+                            ignore=omit_depots if name.startswith(('resolver', 'test-resolver', 'fence')) else None)
+        for name in ('capsule.sb', 'sibling-marker'):
+            shutil.copyfile(local / name, work / name)
+        receipt['laptop_scratch'] = {'opening': opening, 'closing': closing,
+                                     'evidence_copy_seconds': round(monotonic() - proving, 3)}
+        receipt['end_to_end_seconds'] = round(monotonic() - started, 3)
+        receipt['verified_per_end_to_end_hour'] = round(
+            receipt['completed'].get('verified', 0) * 3600 / receipt['end_to_end_seconds'], 2)
+        partial = work / 'receipt.partial'
+        partial.write_text(json.dumps(receipt, indent=2) + '\n')
+        partial.replace(work / receipt_name)
+        return receipt
+
+
+def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
+                alternate=None, runtime_candidates=None, *, resolver_registries=(), scratch=None, managed=False):
     setup_started = monotonic()
+    started_at = datetime.now(timezone.utc).isoformat()
     runner = CapsuleRun(root, work, fingerprint, fetch, archive_caches, registry, production, alternate, runtime_candidates,
-                        overlap_experiment=bool(resolver_registries), resolver_registries=resolver_registries)
+                        overlap_experiment=bool(resolver_registries), resolver_registries=resolver_registries,
+                        scratch=scratch, managed=managed)
     verify_job = prepare_job(work, 'fence')
     verify_policy(runner.prefix(verify_job), runner.sealed, verify_job, work / 'sibling-marker', private_env(verify_job))
     begin = monotonic()
@@ -642,7 +859,9 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
     for index, row in enumerate(cohort):
         job = prepare_job(resolver, f'run-{index}')
         request = (row['name'], row['uuid'], row['version'], row['tree'])
-        requests.append((job, write_table(job / 'request.tsv', [request]), None))
+        pins = [tuple(pin[key] for key in ('name', 'uuid', 'version', 'tree'))
+                for pin in row.get('dependency_pins', ())]
+        requests.append((job, write_table(job / 'request.tsv', [request, *pins]), None))
         runtime_jobs.append((job, request, row))
     groups = [requests] if batch_resolver else [[request] for request in requests]
     for index, group in enumerate(groups):
@@ -658,6 +877,8 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
             report.update(production, resolver=resolve_receipts[0 if batch_resolver else index],
                           registry_sha256=fingerprint, julia_revision=REVISION, julia_version='1.13.5',
                           platform='arm64 macOS laptop', profile_sha256=digest(runner.profile))
+        if runner.coverage:
+            report['coverage_policy'] = COVERAGE_POLICY
         results.append(report)
         if not (job / 'resolved.txt').is_file():
             refusal = job / 'resolver-rejection.txt'
@@ -666,12 +887,28 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
             unsupported = job / 'unsupported-dependency.txt'
             if unsupported.is_file():
                 report.update(status='unsupported', reason='dependency: ' + unsupported.read_text())
+            elif (report.get('resolver', {}).get('status') == 'timeout'
+                  and not refusal.is_file() and not (job / 'resolve-error.log').is_file()
+                  and report.get('campaign_queue')):
+                report.update(status='resolver_timeout', reason_code=report['resolver']['timeout_cause'])
             runner.save_job(job, report)
             continue
         report['resolve_seconds'] = round(float((job / 'resolved.txt').read_text()), 3)
         report['status'] = 'resolved_only'
         runner.save_job(job, report)
         source = runner.runtime(job, request, phases, report) if phases else None
+        if source and row.get('measure_warm_import') and report['status'] == 'verified':
+            from runtime_projection import execution_key, measure_warm_import
+            try:
+                report['warm_import'] = measure_warm_import(runner, job, report)
+            except (OSError, RuntimeError, ValueError):
+                report['warm_import'] = {'status': 'infrastructure_error'}
+            measured = report['warm_import']
+            if measured['status'] == 'verified':
+                report['execution_key'] = execution_key(
+                    row, measured['manifest_sha256'],
+                    [REVISION, digest(runner.julia / 'bin/julia'), measured['samples'][0]['platform'],
+                     measured['samples'][0]['hardware']], measured['measurement_method_sha256'])
         runner.save_job(job, report)
         loaded_after_precompile_exit = (report['status'] == 'precompile_worker_exit'
                                         and report['phases'].get('load', {}).get('status') == 'verified')
@@ -703,10 +940,15 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
                 runner.runtime(test, request, ['install', 'test'], tested)
             else:
                 tested['status'] = 'resolve_failed'
+    if runner.coverage:
+        for report in results:
+            if report['status'] == 'unsupported' and report.get('reason_code') != 'artifact_platform_unavailable':
+                report['status'] = 'coverage_gap'
+                runner.save_job(work / report['job'], report)
     elapsed = monotonic() - begin
     receipt = {'scope': production['scope'] if production else 'bounded_general_pilot', 'registry_sha256': fingerprint, 'julia': '1.13.5',
                'julia_revision': REVISION, 'platform': 'arm64 macOS laptop', 'profile_sha256': digest(runner.profile),
-               'observed_at': datetime.now(timezone.utc).isoformat(),
+               'started_at': started_at, 'observed_at': datetime.now(timezone.utc).isoformat(),
                'fence': 'loopback_denied_source_read_only_sibling_denied', 'resolver_mode': 'batch' if batch_resolver else 'per_request',
                'resolver': resolve_receipts, 'results': results, 'wall_seconds': round(elapsed, 3),
                'setup_seconds': round(begin - setup_started, 3),
@@ -715,6 +957,10 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
                'download_seconds': round(runner.download_seconds, 3), 'outcome_write_seconds': round(runner.receipt_seconds, 3),
                'downloaded_bytes': runner.downloaded, 'sealed_allocated_bytes': allocated_bytes(runner.sealed),
                'julia_launcher_sha256': digest(runner.julia / 'bin/julia'), 'registry_archive': registry, 'alternate_registry_archive': alternate}
+    if runner.coverage:
+        receipt['coverage_policy'] = COVERAGE_POLICY
+    if runner.packed:
+        receipt['packed_registry_trees'] = list(runner.packed.values())
     if resolver_registries:
         if 'registry_generation' in production:
             receipt['registry_generation'] = production['registry_generation']
@@ -740,7 +986,8 @@ def current_registry(root, generation, fingerprint, requests):
         raise ValueError("Registry generation is no longer active")
     census = root / "registry-current" / generation / "registry.jsonl"
     eligible = set()
-    requested = {(row["name"], row["uuid"], row["version"], row["tree"]) for row in requests}
+    requested = {tuple(target[key] for key in ("name", "uuid", "version", "tree"))
+                 for row in requests for target in (row, *row.get("dependency_pins", ()))}
     registry = None
     with census.open() as stream:
         for record in map(json.loads, stream):
@@ -774,8 +1021,11 @@ def main():
     args = parser.parse_args()
     root, scratch = args.data.resolve(), args.scratch.resolve()
     cohort = json.loads(args.cohort.read_text())
-    if not scratch.is_relative_to(root / 'maintenance') or not (root / 'SPACE_READY').is_file():
-        parser.error('Sandia maintenance and SPACE_READY required')
+    execution_directory = root / 'build-census/offline-general/execution'
+    execution_run = (args.registry_generation and HEX64.fullmatch(args.registry_generation)
+                     and scratch == execution_directory / args.registry_generation)
+    if not (scratch.is_relative_to(root / 'maintenance') or execution_run) or not (root / 'SPACE_READY').is_file():
+        parser.error('Sandia maintenance or an exact execution directory, and SPACE_READY required')
     archive_caches = [path.resolve() for path in args.archive_cache]
     if any(not path.is_relative_to(root) or not path.is_dir() for path in archive_caches):
         parser.error('Archive caches must be directories on Sandia Julia storage')
@@ -785,6 +1035,17 @@ def main():
         phases = row.get('phases', ['install', 'precompile', 'load'])
         if phases != [phase for phase in ('install', 'precompile', 'load') if phase in phases]:
             parser.error('Unsupported requested execution phases')
+        pins = row.get('dependency_pins', [])
+        if (len(pins) > 4 or len({pin["uuid"] for pin in pins}) != len(pins)
+                or any(pin['uuid'] == row['uuid'] for pin in pins)):
+            parser.error('Execution requires at most four distinct dependency pins per root')
+        if pins and not args.registry_generation:
+            parser.error('Dependency pins require an exact active registry generation')
+        for request in (row, *pins):
+            if (not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', request['name'])
+                    or str(UUID(request['uuid'])) != request['uuid'] or not HEX40.fullmatch(request['tree'])
+                    or not re.fullmatch(r'[0-9][A-Za-z0-9.+-]{0,62}', request['version'])):
+                parser.error('Invalid exact release coordinates')
     with (root / 'build-census/census.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if args.wait_for_slot else fcntl.LOCK_NB))
         if julia_count() or shutil.disk_usage(root).free < STOP_AT + SOURCE_BUDGET:

@@ -4,7 +4,8 @@ const REVISION = "f7631d187504626452bee31f4609bbd0ffbcad16"
 @assert VERSION == v"1.13.5" && Base.GIT_VERSION_INFO.commit == REVISION
 const GENERAL = Base.UUID("23338594-aafe-5451-b93e-139f81909106")
 const PLATFORM = Base.BinaryPlatforms.HostPlatform()
-phase, registry_path, input = ARGS
+phase, registry_path, input = ARGS[1:3]
+const PUBLISHER_HOOKS = length(ARGS) == 4 && ARGS[4] == "publisher-hooks"
 
 function registry_instances(paths)
     registries = Pkg.Registry.RegistryInstance.(String.(split(paths, '|')))
@@ -13,11 +14,46 @@ function registry_instances(paths)
     return registries
 end
 
+function inspect_artifact_file(path, platform, source; selected=nothing)
+    declarations = Pkg.TOML.parsefile(path)
+    if selected !== nothing
+        @assert keys(selected) ⊆ keys(declarations) "artifact selector returned an undeclared name"
+    end
+    for (name, declared) in declarations
+        variants = declared isa Vector ? declared : [declared]
+        meta = selected === nothing ? Pkg.Artifacts.artifact_meta(name, path; platform) : get(selected, name, nothing)
+        if meta === nothing
+            if !isempty(variants) && all(row -> get(row, "lazy", false) === true, variants)
+                println("deferred_lazy_artifact\t", basename(source), '\t', name)
+                continue
+            end
+            if selected !== nothing && Pkg.Artifacts.artifact_meta(name, path; platform) !== nothing
+                error("artifact selector omitted required artifact: $name")
+            end
+            error("unsupported artifact platform: $name")
+        end
+        downloads = get(meta, "download", [])
+        isempty(downloads) && error("unsupported artifact without download: $name")
+        if selected !== nothing
+            declared_download = any(variants) do variant
+                get(variant, "git-tree-sha1", nothing) == meta["git-tree-sha1"] &&
+                    all(download -> download in get(variant, "download", []), downloads)
+            end
+            @assert declared_download "artifact selector returned an undeclared tree or download"
+        end
+        download = first(downloads)
+        println("artifact\t", meta["git-tree-sha1"], '\t', download["sha256"], '\t', download["url"])
+    end
+end
+
 if phase == "resolve"
     # The OS denies network. Pkg's offline resolver would exclude unstaged source.
     Pkg.offline(false)
+    checkpoint(stage) = (println("resolver_checkpoint\t", stage, '\t', time()); flush(stdout))
+    checkpoint("registry_read")
     registries = registry_instances(registry_path)
     for line in eachline(input)
+        checkpoint("request_setup")
         project, request, extras = split(line, '\t'; keepempty=true)
         start = time()
         try
@@ -52,6 +88,7 @@ if phase == "resolve"
                     push!(specs, Pkg.PackageSpec(; name, uuid))
                 end
             end
+            checkpoint("resolution")
             resolved, dependencies = Pkg.Operations._resolve(
                 context.io, env, context.registries, specs, Pkg.Types.PRESERVE_NONE, VERSION
             )
@@ -65,6 +102,7 @@ if phase == "resolve"
                 chosen = only(filter(pkg -> pkg.uuid == id, resolved))
                 @assert string(chosen.tree_hash) == tree "resolved tree mismatch"
             end
+            checkpoint("manifest_write")
             Pkg.Operations.update_manifest!(env, resolved, dependencies, VERSION, context.registries)
             Pkg.Operations.record_project_hash(env, VERSION)
             Pkg.Types.write_env(env; update_undo=false)
@@ -75,6 +113,7 @@ if phase == "resolve"
                 end
             end
             write(joinpath(project, "resolved.txt"), string(time() - start))
+            checkpoint("resolved")
         catch err
             open(io -> showerror(io, err, catch_backtrace()), joinpath(project, "resolve-error.log"), "w")
             if err isa Pkg.Resolve.ResolverError
@@ -100,22 +139,26 @@ else
         end
     end
     if phase == "artifacts"
-        for (_, _, _, source) in rows, file in ("Artifacts.toml", "JuliaArtifacts.toml")
-            path = joinpath(source, file)
-            isfile(path) || continue
-            for (name, declared) in Pkg.TOML.parsefile(path)
-                meta = Pkg.Artifacts.artifact_meta(name, path; platform=PLATFORM)
-                if meta === nothing
-                    variants = declared isa Vector ? declared : [declared]
-                    if !isempty(variants) && all(row -> get(row, "lazy", false) === true, variants)
-                        println("deferred_lazy_artifact\t", basename(source), '\t', name)
-                        continue
-                    end
-                    error("unsupported artifact platform: $name")
+        for (_, _, _, source) in rows
+            hook_dir = joinpath(source, ".pkg")
+            if PUBLISHER_HOOKS && isfile(joinpath(hook_dir, "select_artifacts.jl"))
+                for (path, selected) in Pkg.Operations.collect_artifacts(String(source); platform=PLATFORM)
+                    inspect_artifact_file(path, PLATFORM, source; selected)
                 end
-                download = first(get(meta, "download", []), 1)
-                isempty(download) && error("unsupported artifact without download: $name")
-                println("artifact\t", meta["git-tree-sha1"], '\t', only(download)["sha256"], '\t', only(download)["url"])
+                continue
+            end
+            platform = PLATFORM
+            augmentation = joinpath(hook_dir, "platform_augmentation.jl")
+            if PUBLISHER_HOOKS && isfile(augmentation)
+                publisher = Module()
+                platform = redirect_stdout(devnull) do
+                    Base.include(publisher, augmentation)
+                    Base.invokelatest(publisher.augment_platform!, deepcopy(PLATFORM))
+                end
+            end
+            for file in ("Artifacts.toml", "JuliaArtifacts.toml")
+                path = joinpath(source, file)
+                isfile(path) && inspect_artifact_file(path, platform, source)
             end
         end
     elseif phase == "install"

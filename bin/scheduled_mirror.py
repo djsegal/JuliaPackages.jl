@@ -11,8 +11,7 @@ import sys
 import time
 
 from github_catalog import github_repo, repositories
-from mirror_repositories import UNKNOWN_BATCH, UNKNOWN_QUOTA, repository_urls
-from storage_guard import FLOOR
+from mirror_repositories import MIRROR_FLOOR, UNKNOWN_BATCH, UNKNOWN_QUOTA, repository_urls
 
 
 def save_receipt(receipt, report):
@@ -81,7 +80,7 @@ def main():
                 remaining = max(reported * 2 - allocated, 1)
             free = shutil.disk_usage(root).free
             report = {
-                "state": "eligible" if remaining <= free - FLOOR else "waiting_for_disk_headroom",
+                "state": "eligible" if remaining <= free - MIRROR_FLOOR else "waiting_for_disk_headroom",
                 "reported_github_bytes": reported, "remaining_budget_bytes": remaining, "free_bytes": free,
                 "github_origin_count": len(wanted),
                 "github_unavailable": sum(observations[name] is None for name in wanted),

@@ -1,5 +1,7 @@
 """Refresh the public PkgEvalFarm daily report, keeping the last valid run."""
 from datetime import date, datetime, timedelta, timezone
+import gzip
+import io
 from hashlib import sha256
 import json
 import math
@@ -12,6 +14,52 @@ MAX_BYTES = 4 * 1024 * 1024
 STATUSES = {"test", "fail", "skip", "crash", "kill"}
 CONDITIONAL = {"ETag": "If-None-Match", "Last-Modified": "If-Modified-Since"}
 RECHECK = timedelta(hours=4)
+SNAPSHOT_HISTORY = "pkgeval-history.jsonl.gz"
+GENERAL = "23338594-aafe-5451-b93e-139f81909106"
+HEX_TREE = re.compile(r"[a-f0-9]{40}")
+
+
+def load_snapshot_history(snapshot):
+    if not re.fullmatch(r"[a-f0-9]{64}", snapshot.name):
+        raise ValueError("Invalid PkgEval history snapshot")
+    manifest_path = snapshot / "manifest-compact.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    if manifest and manifest.get("snapshot") != snapshot.name:
+        raise ValueError("PkgEval history manifest does not match the snapshot")
+    checksum = manifest.get("pkgeval_history_sha256")
+    source = snapshot / (SNAPSHOT_HISTORY if checksum else "catalog.jsonl.gz")
+    if not checksum and not source.is_file():
+        return {}
+    raw = source.read_bytes()
+    if sha256(raw).hexdigest() != (checksum or snapshot.name):
+        raise ValueError("PkgEval history source checksum mismatch")
+    with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8") as stream:
+        return {package["uuid"]: list(observations) for package in map(json.loads, stream)
+                if (observations := history_observations(package))}
+
+
+def history_observations(package):
+    current = package.get("pkgeval")
+    return [*package.get("historical_pkgeval", ()), *([current] if current else [])]
+
+
+def restore_historical_results(package, previous):
+    general = next((entry for entry in package["registrations"] if entry["registry"]["uuid"] == GENERAL), None)
+    if not general:
+        return
+    history = {}
+    for observation in (*previous, *package.get("historical_pkgeval", ())):
+        version = observation["version"]
+        release = general["versions"].get(version, {})
+        if (observation["registry"] != GENERAL or observation["uuid"] != package["uuid"]
+                or version == package.get("latest_version") or observation["status"] not in STATUSES
+                or not HEX_TREE.fullmatch(observation.get("tree") or "")
+                or release.get("git-tree-sha1") != observation["tree"] or release.get("yanked")):
+            continue
+        if version not in history or observation["run"] >= history[version]["run"]:
+            history[version] = observation
+    if history:
+        package["historical_pkgeval"] = sorted(history.values(), key=lambda row: (row["run"], row["version"], row["tree"]), reverse=True)
 
 
 def report_url(run):

@@ -9,6 +9,9 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import tomllib
 from uuid import UUID
 
@@ -16,6 +19,9 @@ LANE = Path(__file__).resolve().parent
 DATA = LANE.parents[1]
 SANDIA = Path("${JULIAPACKAGES_DATA}")
 FROZEN_CATALOG = SANDIA / "snapshots/e79003d2207f4b00538e9706108a1c3e33f82124af27678bc3e07c6b43d31c29/catalog.jsonl.gz"
+FROZEN_REQUESTS = SANDIA / "raw/pkgserver/sha256-c4dcba3affd4a91110ce9d0d93b4c39cfb4385aa3a96ad871e0d81b937ef8715.csv.gz"
+SUPPLEMENT_CATALOG = SANDIA / "snapshots/37c9317071fb6324e5d6412491414d3547ef56fdc1f6dc98ec6fe56af3a3bc10/catalog.jsonl.gz"
+SUPPLEMENT_REQUESTS = SANDIA / "raw/pkgserver/sha256-64a7d4df2b1df2586b5d7883cf5d85932eebf6a3efbb6b79a8aa5fdb3cc74025.csv.gz"
 LABEL_FIELDS = {"category", "subcategory", "confidence", "method", "source", "revision", "rationale"}
 CONFIDENCES = {"high", "medium", "low"}
 SOURCE_LINE = re.compile(r"#L[1-9]\d*(?:-L[1-9]\d*)?$")
@@ -59,6 +65,31 @@ def scope(catalog, downloads, holdouts):
     require(len({uuid for uuid, _ in inventory}) == len(inventory), "duplicate catalog UUID")
     return dict(catalog_sha256=catalog_hash.hexdigest(), downloads_sha256=digest(downloads),
                 holdouts_sha256=digest(holdouts), excluded=sorted(excluded_here), ordered=inventory)
+
+
+def archived_scope(catalog, requests, holdouts):
+    with TemporaryDirectory(prefix="shard-8-f-downloads-") as directory:
+        downloads = Path(directory) / "downloads.json"
+        script = DATA.parent / "bin/package_downloads.py"
+        subprocess.run([sys.executable, script, requests, downloads],
+                       check=True, stdout=subprocess.DEVNULL)
+        return scope(catalog, downloads, holdouts)
+
+
+def production_scope(catalog, holdouts, downloads=None):
+    primary = (archived_scope(catalog, FROZEN_REQUESTS, holdouts) if downloads is None
+               else scope(catalog, downloads, holdouts))
+    closing = archived_scope(SUPPLEMENT_CATALOG, SUPPLEMENT_REQUESTS, holdouts)
+    original = {uuid for uuid, _ in primary["ordered"]}
+    additions = [entry for entry in closing["ordered"] if entry[0] not in original]
+    primary["ordered"].extend(additions)
+    primary["excluded"] = sorted(set(primary["excluded"]) | set(closing["excluded"]))
+    primary["supplement"] = dict(
+        catalog_sha256=closing["catalog_sha256"],
+        downloads_sha256=closing["downloads_sha256"],
+        uuids=[uuid for uuid, _ in additions],
+    )
+    return primary
 
 
 def nonempty(value):
@@ -126,10 +157,13 @@ def lane_state(plan, batches=None):
     inventory = dict(plan["ordered"])
     paths = sorted(LANE.glob("batch-*.jsonl")) if batches is None else batches
     own = batch_records(paths, inventory, taxonomy)
-    peer = batch_records(sorted((LANE.parent / "1391l").glob("batch-*.jsonl")), inventory, taxonomy)
+    supplement = plan.get("supplement")
+    supplemental_ids = set(supplement["uuids"]) if supplement else set()
+    peer_inventory = {uuid: name for uuid, name in inventory.items() if uuid not in supplemental_ids}
+    peer = batch_records(sorted((LANE.parent / "1391l").glob("batch-*.jsonl")), peer_inventory, taxonomy)
     require(not own.keys() & peer.keys(), "duplicate UUID across rollout lanes")
     head = [uuid for uuid in inventory if uuid not in peer]
-    tail = [uuid for uuid in reversed(inventory) if uuid not in own]
+    tail = [uuid for uuid in reversed(peer_inventory) if uuid not in own]
     require(list(own) == head[:len(own)], "head batches differ from frozen queue order")
     require(list(peer) == tail[:len(peer)], "tail batches differ from frozen queue order")
     states = Counter(state for _, state in own.values())
@@ -142,6 +176,8 @@ def lane_state(plan, batches=None):
                    peer_processed=len(peer), overlap=0, pending=len(pending), done=states["labeled"],
                    insufficient=states["insufficient_evidence"], pending_taxonomy=states["pending_taxonomy"],
                    judge_failed=states["judge_failed"], confidence=dict(sorted(confidence.items())))
+    if supplement:
+        receipt["supplement"] = supplement
     return receipt, pending
 
 
@@ -152,11 +188,11 @@ def validate(plan, batches=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path, default=FROZEN_CATALOG)
-    parser.add_argument("--downloads", type=Path, default=SANDIA / "downloads.json")
+    parser.add_argument("--downloads", type=Path, help="Override the frozen download summary")
     parser.add_argument("--holdouts", type=Path, default=SANDIA / "maintenance/labeling-1377b/sample-ids.json")
     parser.add_argument("--complete", action="store_true")
     args = parser.parse_args()
-    plan = scope(args.catalog, args.downloads, args.holdouts)
+    plan = production_scope(args.catalog, args.holdouts, args.downloads)
     expected = validate(plan)
     recorded = read_json(LANE / "progress.json")
     # Tail batches can land between head checkpoints.

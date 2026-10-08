@@ -29,15 +29,35 @@ const decibans_db = snapshot("decibans")
 const packages_db = snapshot("packages")
 const trending_db = snapshot("trending")
 
+struct SnapshotCatalog{Rows}
+    rows::Rows
+    schema_version::Int
+    catalog_revision::String
+end
+
+Base.IteratorSize(::Type{<:SnapshotCatalog}) = Base.SizeUnknown()
+Base.iterate(catalog::SnapshotCatalog, state...) = iterate(catalog.rows, state...)
+
 """
-    catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl"))
+    catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl"); manifest=nothing)
 
 Stream JSON Lines from a snapshot path or readable IO. For a compressed
 snapshot or delta, pass a decompressed stream. Delta records carry the
 published `op` and `uuid` fields, including deletions.
+
+Pass the matching retained manifest path to expose `schema_version` and
+`catalog_revision` on the iterator. The revision is the SHA-256 of the
+compressed catalog. Verify the archive checksum before decompressing it.
 """
-catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl")) =
-    (JSON.parse(line) for line in eachline(source))
+function catalog(source=joinpath(ENV["JULIAPACKAGES_DATA"], "catalog.jsonl"); manifest=nothing)
+    manifest === nothing && return (JSON.parse(line) for line in eachline(source))
+
+    metadata = snapshot_manifest(manifest)
+    version, revision = metadata["schema_version"], metadata["snapshot"]
+    version isa Int && version > 0 || throw(ArgumentError("Invalid catalog schema version"))
+    revision isa String && occursin(r"\A[a-f0-9]{64}\z", revision) || throw(ArgumentError("Invalid catalog snapshot ID"))
+    return SnapshotCatalog((JSON.parse(line) for line in eachline(source)), version, revision)
+end
 
 """
     package_labels(path=joinpath(DATA, "labels.jsonl"))

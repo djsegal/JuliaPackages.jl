@@ -25,6 +25,10 @@ DAY = 86400
 PUBLICATION_FRESHNESS = 7 * DAY
 DISCOURSE_LIST_FRESHNESS = 23 * 3600
 DISCOURSE_POST_FRESHNESS = 30 * DAY
+DISCOURSE_BASE = "https://discourse.julialang.org"
+DISCOURSE_ROUTE = "/c/package-announcements/60"
+DISCOURSE_RECENT_PAGES = 3
+DISCOURSE_ARCHIVE_TOPIC_LIMIT = 4
 
 
 
@@ -61,6 +65,27 @@ def forge_url(url):
     parts[-1] = parts[-1].removesuffix(".git")
     if all(re.fullmatch(r"~?[\w.-]+", part) and part not in {".", ".."} for part in parts):
         return f"https://{parsed.hostname}/{'/'.join(parts)}"
+
+
+def general_registration_requests(cache, refresh=False):
+    api = "https://api.github.com/repos/JuliaRegistries/General/issues"
+    query = urlencode({"labels": "new package", "state": "open", "sort": "created",
+                       "direction": "desc", "per_page": 20})
+    def collect():
+        leads = []
+        for issue in json.loads(fetch(f"{api}?{query}", limit=350_000)):
+            source = issue.get("html_url") or ""
+            if not issue.get("pull_request") or not re.fullmatch(r"https://github\.com/JuliaRegistries/General/pull/[0-9]+", source):
+                continue
+            repository = re.search(r"^\s*(?:[-*]\s*)?repo(?:sitory)?:\s*`?(https://[\w./-]+)",
+                                   issue.get("body") or "", re.IGNORECASE | re.MULTILINE)
+            if repository and (repo := exact_forge_root(repository[1])):
+                leads.append([repo, source])
+        return leads
+
+    for repo, source in cache_json(cache / "general-registration-requests.json", collect,
+                                   max_age=DISCOURSE_LIST_FRESHNESS if refresh else None):
+        yield repo, source
 
 
 def joss(cache, refresh=False):
@@ -126,9 +151,13 @@ def juliacon_schedule(cache, refresh=False):
 
 def zenodo(cache, refresh=False):
     query = '(keywords:julia OR keywords:"Julia language") AND resource_type.type:software'
-    url = "https://zenodo.org/api/records?" + urlencode({"q": query, "size": 25})
+    parameters = {"q": query, "size": 25}
+    prefix = "zenodo-julia-newest" if refresh else "zenodo-julia"
+    if refresh:
+        parameters["sort"] = "newest"
+    url = "https://zenodo.org/api/records?" + urlencode(parameters)
     for page in range(1, 3 if refresh else 41):
-        payload = cache_json(cache / f"zenodo-julia-{page}.json", lambda: json.loads(fetch(url)),
+        payload = cache_json(cache / f"{prefix}-{page}.json", lambda: json.loads(fetch(url)),
                              max_age=PUBLICATION_FRESHNESS if refresh else None)
         for item in payload["hits"]["hits"]:
             metadata = item["metadata"]
@@ -243,17 +272,26 @@ def verify_sourcehut(repo, sources):
     return verify_project(repo, sources, f"{repo}/blob/{revision}", {"url": repo}, revision)
 
 
+def discourse_repositories(cache, topic, *, max_age=None):
+    url = f"{DISCOURSE_BASE}/t/{topic}"
+    posts = cache_json(cache / f"discourse-topic-{topic}.json", lambda: json.loads(fetch(url + ".json")),
+                       max_age=max_age)
+    for link in Links(posts["post_stream"]["posts"][0]["cooked"]).urls:
+        if repo := forge_url(link):
+            yield repo, url
+
+
+def discourse_listing(cache, page, *, max_age=None):
+    path = cache / f"discourse-announcement-page-{page}.json"
+    url = f"{DISCOURSE_BASE}{DISCOURSE_ROUTE}.json?page={page}"
+    return cache_json(path, lambda: json.loads(fetch(url)), max_age=max_age)["topic_list"]
+
+
 def discourse(cache, refresh=False):
-    base = "https://discourse.julialang.org"
-    route = "/c/package-announcements/60"
     seen = set()
     remaining = 8
-    for page in range(3 if refresh else 1):
-        path = cache / f"discourse-announcement-page-{page}.json"
-        url = f"{base}{route}.json?page={page}"
-        payload = cache_json(path, lambda: json.loads(fetch(url)),
-                             max_age=DISCOURSE_LIST_FRESHNESS if refresh else None)
-        listing = payload["topic_list"]
+    for page in range(DISCOURSE_RECENT_PAGES if refresh else 1):
+        listing = discourse_listing(cache, page, max_age=DISCOURSE_LIST_FRESHNESS if refresh else None)
         for item in listing["topics"]:
             topic = item["id"]
             if not isinstance(topic, int) or item.get("pinned") or topic in seen:
@@ -266,34 +304,90 @@ def discourse(cache, refresh=False):
                     if not remaining:
                         continue
                     remaining -= 1
-            url = f"{base}/t/{topic}"
-            posts = cache_json(topic_path, lambda: json.loads(fetch(url + ".json")),
-                               max_age=DISCOURSE_POST_FRESHNESS if refresh else None)
-            for link in Links(posts["post_stream"]["posts"][0]["cooked"]).urls:
-                if repo := forge_url(link):
-                    yield repo, url
+            yield from discourse_repositories(cache, topic, max_age=DISCOURSE_POST_FRESHNESS if refresh else None)
             if not refresh and len(seen) == 8:
                 return
         if not listing.get("more_topics_url"):
             break
 
 
-def main(root, refresh=False):
+def discourse_archive(cache, progress):
+    cursor = cache / "discourse-announcement-archive.json"
+    state = json.loads(cursor.read_text()) if cursor.is_file() else {}
+    page = state.get("next_page", DISCOURSE_RECENT_PAGES)
+    if type(page) is not int or page < DISCOURSE_RECENT_PAGES:
+        raise ValueError("Invalid Discourse archive page")
+    listing = discourse_listing(cache, page, max_age=DISCOURSE_LIST_FRESHNESS)
+    topics = dict.fromkeys(item["id"] for item in listing["topics"]
+                           if type(item.get("id")) is int and item["id"] > 0 and not item.get("pinned"))
+    unavailable = state.get("unavailable", {})
+    remaining = DISCOURSE_ARCHIVE_TOPIC_LIMIT
+    deferred = observed = unavailable_here = 0
+    now = time.time()
+    unavailable = {topic: until for topic, until in unavailable.items() if until > now}
+    for topic in topics:
+        if str(topic) in unavailable:
+            unavailable_here += 1
+            continue
+        if not (cache / f"discourse-topic-{topic}.json").is_file():
+            if not remaining:
+                deferred += 1
+                continue
+            remaining -= 1
+        try:
+            yield from discourse_repositories(cache, topic)
+        except HTTPError as error:
+            if error.code not in {404, 410}:
+                raise
+            unavailable[str(topic)] = now + DISCOURSE_POST_FRESHNESS
+            unavailable_here += 1
+        else:
+            observed += 1
+    passes = state.get("completed_passes", 0)
+    next_page = page
+    if not deferred:
+        if listing.get("more_topics_url"):
+            next_page += 1
+        else:
+            next_page = DISCOURSE_RECENT_PAGES
+            passes += 1
+    progress.update(page=page, next_page=next_page, attempts=DISCOURSE_ARCHIVE_TOPIC_LIMIT - remaining,
+                    observed_topics=observed, unavailable_topics=unavailable_here, deferred_topics=deferred,
+                    completed_passes=passes)
+    partial = cursor.with_suffix(".partial")
+    partial.write_text(json.dumps({"next_page": next_page, "completed_passes": passes, "unavailable": unavailable}, sort_keys=True) + "\n")
+    partial.replace(cursor)
+
+
+def main(root, refresh=False, archive_batches=1):
     cache = root / "raw/discovery"
     cache.mkdir(parents=True, exist_ok=True)
     links = cache / "linked-repositories.json"
     previous = json.loads(links.read_text()) if links.is_file() else {}
     sources = {repo: set(locators) for repo, locators in previous.items()}
     status = {}
-    source_clocks = {sourcehut: "sourcehut-*-*.json", zenodo: "zenodo-julia-1.json", joss: "joss-julia-1.json",
+    zenodo_clock = "zenodo-julia-newest-1.json" if refresh else "zenodo-julia-1.json"
+    source_clocks = {sourcehut: "sourcehut-*-*.json", zenodo: zenodo_clock, joss: "joss-julia-1.json",
                      discourse: "discourse-announcement-page-0.json",
-                     juliacon_proceedings: "jcon-published-1.json", juliacon_schedule: "juliacon*-schedule.json"}
+                     juliacon_proceedings: "jcon-published-1.json", juliacon_schedule: "juliacon*-schedule.json",
+                     general_registration_requests: "general-registration-requests.json"}
     for collect in source_clocks:
         seen = set()
+        archive = {}
         try:
             for repo, source in collect(cache, refresh):
                 sources.setdefault(repo, set()).add(source)
                 seen.add((repo, source))
+            if collect is discourse and refresh:
+                attempts = 0
+                for batch in range(archive_batches):
+                    for repo, source in discourse_archive(cache, archive):
+                        sources.setdefault(repo, set()).add(source)
+                        seen.add((repo, source))
+                    attempts += archive["attempts"]
+                    archive.update(batches=batch + 1, total_attempts=attempts)
+                    if archive["next_page"] == DISCOURSE_RECENT_PAGES and not archive["deferred_topics"]:
+                        break
         except (OSError, ValueError, KeyError, IndexError) as error:
             print(f"{collect.__name__}: {error}")
             outcome = f"http_{error.code}" if isinstance(error, HTTPError) else type(error).__name__
@@ -301,6 +395,10 @@ def main(root, refresh=False):
             outcome = "observed"
         status[collect.__name__] = {"status": outcome, "links": len(seen),
                                     "new_links": sum(link not in previous.get(repo, []) for repo, link in seen)}
+        if archive:
+            status[collect.__name__]["archive"] = archive
+        if collect is zenodo and refresh:
+            status[collect.__name__]["ordering"] = "newest"
         fetched = max((path.stat().st_mtime for path in cache.glob(source_clocks[collect])), default=None)
         if fetched is not None:
             status[collect.__name__]["listing_fetched_at"] = datetime.fromtimestamp(fetched, timezone.utc).isoformat()
@@ -356,5 +454,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_root", type=Path)
     parser.add_argument("--refresh", action="store_true", help="Refresh a bounded recent window and retain prior links.")
+    parser.add_argument("--archive-batches", type=int, default=1, help="Advance this many bounded Discourse archive batches during refresh.")
     args = parser.parse_args()
-    main(args.data_root, args.refresh)
+    if args.archive_batches < 1:
+        parser.error("Expected at least one archive batch")
+    main(args.data_root, args.refresh, args.archive_batches)

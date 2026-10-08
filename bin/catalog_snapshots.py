@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 
+from pkgeval_feed import SNAPSHOT_HISTORY, history_observations
 from storage_guard import STOP_AT
 from registry_census import public_url
 from compose_catalog import GENERAL
@@ -73,12 +74,15 @@ def runtime_milestones(package):
                    "status": result["status"], "result": result}
 
 
-def dated_observations(archive, root, *, per_package=False):
+def dated_observations(archive, root, *, per_package=False, pkgeval_history=None):
     seen_repositories = set()
     activity = root / "repository-activity"
     for uuid, line in records(archive):
         package = json.loads(line)
         name = package.get("name")
+        if pkgeval_history is not None and history_observations(package):
+            selected = {key: package[key] for key in ("uuid", "pkgeval", "historical_pkgeval") if key in package}
+            pkgeval_history.write(json.dumps(selected, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
         if package.get("runtime_observations"):
             yield from runtime_milestones(package)
         for observation in package.get("release_observations", []):
@@ -275,7 +279,7 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
     return checksums
 
 
-def retain(source, root, previous=None, registry_generation=None):
+def retain(source, root, previous=None, registry_generation=None, *, tombstones=None):
     if shutil.disk_usage(root).free < STOP_AT:
         raise OSError("Reached the catalog snapshot disk floor")
     if previous and not re.fullmatch(r"[a-f0-9]{64}", previous):
@@ -312,7 +316,8 @@ def retain(source, root, previous=None, registry_generation=None):
                     compressed.write(json.dumps({"op": kind, "uuid": uuid, "package": json.loads(line)},
                                                 ensure_ascii=False).encode() + b"\n")
             for uuid in sorted(prior):
-                compressed.write(json.dumps({"op": "deleted", "uuid": uuid}).encode() + b"\n")
+                reason = "reviewed_fixture_exclusion" if uuid in (tombstones or {}) else "absent_from_catalog"
+                compressed.write(json.dumps({"op": "deleted", "uuid": uuid, "reason": reason}).encode() + b"\n")
                 counts["deleted"] += 1
         delta = {"from": previous, "sha256": digest(delta_path), "counts": counts}
     else:
@@ -320,7 +325,9 @@ def retain(source, root, previous=None, registry_generation=None):
 
     observed_at = datetime.now(timezone.utc).isoformat()
     grouped = {"release": [], "mirror": [], "registry_addition": [], "registry_yank": [], "runtime_observation": []}
-    package_events = list(dated_observations(retained, root, per_package=True))
+    history_path = partial / SNAPSHOT_HISTORY
+    with history_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
+        package_events = list(dated_observations(retained, root, per_package=True, pkgeval_history=compressed))
     mirrors = set()
     for event in package_events:
         if event["kind"] == "mirror":
@@ -355,6 +362,7 @@ def retain(source, root, previous=None, registry_generation=None):
     evidence_path.write_text(json.dumps(observations, ensure_ascii=False) + "\n")
     document = {"schema_version": 1, "snapshot": checksum, "packages": count, "delta": delta,
                 "observations_sha256": digest(evidence_path),
+                "pkgeval_history_sha256": digest(history_path),
                 "observed_at": observed_at}
     if registry_generation:
         document["registry_generation"] = registry_generation.name

@@ -1,4 +1,5 @@
 """Stop a catalog worker before it consumes Sandia's disk reserve."""
+from contextlib import suppress
 import os
 import shutil
 import signal
@@ -17,10 +18,22 @@ def run_guarded(command, path, timeout, log=None, julia_count=None, cwd=None, en
     started = time.monotonic()
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT if log else None,
                                start_new_session=True, cwd=cwd, env=env)
+
+    def exit_status():
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+    def signal_group(signum):
+        with suppress(ProcessLookupError):
+            try:
+                os.killpg(process.pid, signum)
+            except PermissionError:
+                if exit_status() is None:
+                    os.kill(process.pid, signum)
+
     failure = None
     next_quota_check = started
     try:
-        while process.poll() is None:
+        while (status := exit_status()) is None:
             if shutil.disk_usage(path).free < stop_at:
                 failure = "disk_floor"
             elif julia_count is not None and julia_count() > 2:
@@ -36,14 +49,12 @@ def run_guarded(command, path, timeout, log=None, julia_count=None, cwd=None, en
             time.sleep(0.5)
         if quota_check and quota_check():
             return "job_quota"
-        return "verified" if process.returncode == 0 else "worker_exit"
+        return "verified" if status.si_code == os.CLD_EXITED and status.si_status == 0 else "worker_exit"
     finally:
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=5)
-            except ProcessLookupError:
-                process.wait()
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        # Keep the original PID reserved until its process group is cleaned up.
+        signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while exit_status() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal_group(signal.SIGKILL)
+        process.wait()

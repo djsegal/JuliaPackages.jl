@@ -17,7 +17,8 @@ import tempfile
 from time import monotonic, sleep, time
 
 from build_census import GENERAL, RETRY_SECONDS, build_priority, build_targets, jobs, julia_count, read_receipt, registry_fingerprint, registry_snapshot
-from census_capsule import HEX64, JOB_DISK_LIMIT, SOURCE_BUDGET, RegistryOverlap, run
+from census_capsule import HEX64, JOB_DISK_LIMIT, SOURCE_BUDGET, JuliaSlotBusy, RegistryOverlap, run
+from census_packed import BuildPaused, laptop_ready
 from registry_census import fixture_registries
 from runtime_projection import receipt_paths
 from storage_guard import STOP_AT
@@ -197,7 +198,8 @@ def scope_run(root, base, scope, limit, names, fetch, recheck=False):
         if active and generation(root) != active:
             return {**report, 'state': 'registry_advanced'}
         work = Path(tempfile.mkdtemp(prefix='tranche-', dir=outcomes))
-        result = run(root, work, selected, fingerprint, fetch, True, [], registry, identity, runtime_candidates=runtime)
+        result = run(root, work, selected, fingerprint, fetch, True, [], registry, identity,
+                     runtime_candidates=runtime, packed=True)
         outcomes_by_purpose = defaultdict(Counter)
         for row in result['results']:
             target = row['request']
@@ -302,7 +304,7 @@ def alternate_run(root, base, preflight, registry_uuid, limit, fetch, scope='cur
     try:
         result = run(root, work, due, general['sha256'], fetch, True,
                      [root / 'maintenance/owner-after-1377u-census-admission/archive-sample'],
-                     general, identity, alternate)
+                     general, identity, alternate, packed=True)
     except RegistryOverlap as error:
         return {**identity, 'state': 'blocked_registry_overlap', 'overlapping_registry_uuids': len(error.uuids),
                 'conflicting_package_uuids': error.uuids, 'candidate_roots': len(selected), 'selected': 0,
@@ -443,6 +445,23 @@ def main():
     root = args.root.resolve()
     if not root.is_relative_to(Path('${JULIAPACKAGES_DATA}')) or not Path('${DATA_VOLUME}').is_mount():
         parser.error('Sandia Julia storage is required')
+    scheduled = args.scope == 'both' and args.fetch and not args.name and root == Path('${JULIAPACKAGES_DATA}')
+    if not scheduled:
+        return run_census(args, root, cycle_started, scheduled=False)
+    from census_campaign import campaign_lock, campaign_pending
+    with campaign_lock(root) as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({'state': 'campaign_active'}), flush=True)
+            return
+        if campaign_pending(root, generation(root)):
+            print(json.dumps({'state': 'campaign_pending'}), flush=True)
+            return
+        return run_census(args, root, cycle_started, scheduled=True)
+
+
+def run_census(args, root, cycle_started, *, scheduled):
     base = root / 'build-census/offline-general'
     with (base.parent / 'census.lock').open('a') as lock:
         try:
@@ -452,6 +471,9 @@ def main():
             return
         if julia_count() or shutil.disk_usage(root).free < STOP_AT + SOURCE_BUDGET + JOB_DISK_LIMIT:
             print(json.dumps({'state': 'julia_slot_or_disk_reserve'}))
+            return
+        if not laptop_ready(root):
+            print(json.dumps({'state': 'laptop_paused'}), flush=True)
             return
         if args.alternate:
             print(json.dumps(alternate_run(root, base, json.loads(args.preflight.read_text()), args.alternate,
@@ -471,7 +493,7 @@ def main():
             print(json.dumps(alternate_round_robin(root, base, 1, args.fetch, 'original'), sort_keys=True), flush=True)
 
     # Keep all four incumbent scopes and the first original shard ahead of the current tail.
-    if args.scope == 'both' and args.fetch and not args.name and root == Path('${JULIAPACKAGES_DATA}'):
+    if scheduled:
         scheduled_full_tail(root, cycle_started)
         if work_selected and shutil.disk_usage(root).free >= STOP_AT + SOURCE_BUDGET + JOB_DISK_LIMIT:
             # Let publication acquire the census lock between cycles and reload the live worker code.
@@ -480,4 +502,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (BuildPaused, JuliaSlotBusy) as error:
+        print(str(error), flush=True)

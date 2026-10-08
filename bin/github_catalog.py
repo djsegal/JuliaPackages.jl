@@ -19,12 +19,14 @@ def github_repo(url):
         return name.lower()
 
 
-def repositories(census):
+def repositories(census, *, root_only=False):
     reviews = reviewed_origins()
     with census.open() as source:
         for line in source:
             package = json.loads(line)
             for registration in package["registrations"]:
+                if root_only and registration.get("subdir"):
+                    continue
                 name = github_repo(registry_repository(registration, reviews))
                 if name:
                     yield name

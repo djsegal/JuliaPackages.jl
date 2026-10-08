@@ -1,24 +1,28 @@
-Labeled 8,893
-Insufficient evidence 898
-Pending taxonomy 209, judge failed 0
-Gold checks 2
-Last confirmed main checkpoint `df7782e2badd9f82b532266fd1df46b5844f7382`
+Shard 8–f complete. 21,944 validated UUIDs. No pending UUIDs or overlap.
+Labeled 19,093. Evidence holds 2,424.
+Taxonomy holds 427. Judge failures 0. Frozen holdouts 132.
+Gold pooled precision 0.801, recall 0.929 across 8 checks.
+Last confirmed main checkpoint `b81a82c0fadf7b9a2f7ef11c06c0691c3ba94ccf`
 
-Head rollout stopped after batch 200. Seed 1405 recall was 0.890, below the 0.90 floor. Shard counts include tail records through batch-114.
+This continuation added 3,294 head records in batches 201–267. It labeled 2,829 UUIDs and recorded 411 evidence holds (12.5%), 54 taxonomy holds, and 0 judge failures. Evidence holds exceeded 15% after recovery in 20 batches. The table records the missing sources.
 
-Shard 8–f has 10,000 head records, 5,700 tail records, 0 shared UUIDs, 6,233 pending UUIDs, and 132 frozen holdouts. Head batches follow descending downloads, then case-folded name and UUID.
+Batch 267 covers the 11 UUIDs added by closing catalog `37c9317071fb6324e5d6412491414d3547ef56fdc1f6dc98ec6fe56af3a3bc10`. It preserves the frozen batch order and dispositions for 2 removed UUIDs.
 
-Production uses the 1391h verified prompt and `high-confidence-siblings-v1` filter. Batches 001–003 predate mandatory evidence recovery. Seed 1400 originally stopped at the former gate and cleared the revised thresholds.
+The live downloads summary refreshed during the rollout. The validator rebuilds the pinned summary from the retained request archive and verifies its recorded digest.
+
+The pooled gate and all single-check floors passed. 3 earlier checks missed both original rules (a) and (b). The head lane completed below its next 15,000-UUID gold checkpoint. [Gold and pooled counts](pooled.json)
+
+Shard 8–f has 13,294 head records, 8,650 tail records, 0 shared UUIDs, 0 pending UUIDs, and 132 frozen holdouts. Head batches follow descending downloads, then case-folded name and UUID.
+
+Production uses the 1391h verified prompt and `high-confidence-siblings-v1` filter. Batches 001–003 predate mandatory evidence recovery. The 1391q ruling resumed rollout after batch 200. It requires pooled precision of at least 0.75 and recall of at least 0.90. A single check stops rollout below 0.70 precision or 0.85 recall.
 
 The frozen catalog snapshot matches `9d021601726ee995462666d5aad50875d9f79beeba1846b1f5d02ef7adfa8496`. The live catalog advanced after batch 100. Batch 107's saved re-judgments validated after restoring the outer closing bracket.
 
-Seed 1400 yielded precision 0.790, recall 0.902, and 37/50 exact subject sets. Clears the 1391m thresholds. [Gold receipt](gold-001.json)
+Seed 1405 stopped the previous continuation with recall 0.890 under its 0.90 single-check floor. Production missed nine pairs within assigned subjects and Ocean science for EchogramPyPlot. [Gold comparisons](gold-002.json)
 
-Seed 1405 yielded precision 0.786, recall 0.890, and 37/50 exact subject sets. Stop. [Gold receipt](gold-002.json)
+Seed 1400 yielded precision 0.790, recall 0.902, and 37/50 exact subject sets. Clears the single-check floors. [Gold receipt](gold-001.json)
 
-Batches 101–200 added 5,000 validated records with 4,186 labels, 640 evidence holds (12.8%), and 174 taxonomy holds. The evidence hold rate exceeded 15% in 27 batches after recovery. Batch 164 peaked at 20 of 50. Nine of those holds lacked a docs index, eight lacked a README, and six lacked both. Nine had both sources.
-
-For seed 1405, Sol froze first and the three judges each made one blind call with the same inline evidence and zero tool calls. Production matched 81 pairs, added 22, and missed 10. Nine missing pairs belonged to subjects already assigned. The other missing pair was Ocean science for EchogramPyPlot. [Gold comparisons](gold-002.json)
+Seed 1405 yielded precision 0.786, recall 0.890, and 37/50 exact subject sets. Clears the single-check floors. [Gold receipt](gold-002.json)
 
 ## Evidence holds by batch
 
@@ -224,5 +228,72 @@ For seed 1405, Sol froze first and the three judges each made one blind call wit
 | 198 | 3/50 (6.0%) | — |
 | 199 | 4/50 (8.0%) | — |
 | 200 | 10/50 (20.0%) | package docs index (10), package readme (8) |
+| 201 | 5/50 (10.0%) | — |
+| 202 | 0/50 (0.0%) | — |
+| 203 | 1/50 (2.0%) | — |
+| 204 | 2/50 (4.0%) | — |
+| 205 | 7/50 (14.0%) | — |
+| 206 | 0/50 (0.0%) | — |
+| 207 | 2/50 (4.0%) | — |
+| 208 | 5/50 (10.0%) | — |
+| 209 | 3/50 (6.0%) | — |
+| 210 | 8/50 (16.0%) | package docs index (7), package readme (6), wrapped readme or homepage (1) |
+| 211 | 5/50 (10.0%) | — |
+| 212 | 2/50 (4.0%) | — |
+| 213 | 10/50 (20.0%) | package docs index (6), package readme (3) |
+| 214 | 8/50 (16.0%) | package docs index (8), package readme (7) |
+| 215 | 4/50 (8.0%) | — |
+| 216 | 4/50 (8.0%) | — |
+| 217 | 7/50 (14.0%) | — |
+| 218 | 4/50 (8.0%) | — |
+| 219 | 6/50 (12.0%) | — |
+| 220 | 3/50 (6.0%) | — |
+| 221 | 8/50 (16.0%) | package docs index (7), package readme (3), wrapped readme or homepage (1) |
+| 222 | 7/50 (14.0%) | — |
+| 223 | 2/50 (4.0%) | — |
+| 224 | 18/50 (36.0%) | package docs index (18), package readme (10), wrapped readme or homepage (7) |
+| 225 | 4/50 (8.0%) | — |
+| 226 | 4/50 (8.0%) | — |
+| 227 | 7/50 (14.0%) | — |
+| 228 | 10/50 (20.0%) | package docs index (7), package readme (6) |
+| 229 | 3/50 (6.0%) | — |
+| 230 | 6/50 (12.0%) | — |
+| 231 | 7/50 (14.0%) | — |
+| 232 | 10/50 (20.0%) | package docs index (10), package readme (7) |
+| 233 | 2/50 (4.0%) | — |
+| 234 | 6/50 (12.0%) | — |
+| 235 | 9/50 (18.0%) | package docs index (9), package readme (8) |
+| 236 | 5/50 (10.0%) | — |
+| 237 | 7/50 (14.0%) | — |
+| 238 | 8/50 (16.0%) | package docs index (8), package readme (6), wrapped readme or homepage (2) |
+| 239 | 5/50 (10.0%) | — |
+| 240 | 8/50 (16.0%) | package docs index (7), package readme (7) |
+| 241 | 5/50 (10.0%) | — |
+| 242 | 5/50 (10.0%) | — |
+| 243 | 10/50 (20.0%) | package docs index (7), package readme (6) |
+| 244 | 1/50 (2.0%) | — |
+| 245 | 12/50 (24.0%) | package docs index (12), package readme (10) |
+| 246 | 12/50 (24.0%) | package docs index (9), package readme (8) |
+| 247 | 9/50 (18.0%) | package docs index (7), package readme (5) |
+| 248 | 11/50 (22.0%) | package docs index (11), package readme (8) |
+| 249 | 6/50 (12.0%) | — |
+| 250 | 11/50 (22.0%) | package docs index (11), package readme (10) |
+| 251 | 7/50 (14.0%) | — |
+| 252 | 10/50 (20.0%) | package docs index (9), package readme (7), wrapped readme or homepage (1) |
+| 253 | 7/50 (14.0%) | — |
+| 254 | 4/50 (8.0%) | — |
+| 255 | 7/50 (14.0%) | — |
+| 256 | 5/50 (10.0%) | — |
+| 257 | 6/50 (12.0%) | — |
+| 258 | 7/50 (14.0%) | — |
+| 259 | 7/50 (14.0%) | — |
+| 260 | 8/50 (16.0%) | package docs index (8), package readme (2), wrapped readme or homepage (6) |
+| 261 | 13/50 (26.0%) | package docs index (13), package readme (2), wrapped readme or homepage (11) |
+| 262 | 6/50 (12.0%) | — |
+| 263 | 3/50 (6.0%) | — |
+| 264 | 6/50 (12.0%) | — |
+| 265 | 5/50 (10.0%) | — |
+| 266 | 5/33 (15.2%) | package docs index (5), package readme (5) |
+| 267 | 1/11 (9.1%) | — |
 
-Pooled precision 0.788, recall 0.896 over 100 UUIDs. [Pooled counts](pooled.json)
+Pooled precision 0.801, recall 0.929 over 400 UUIDs across 8 fresh checks. Production matched 658 pairs, added 163, and missed 50. [Pooled counts](pooled.json)

@@ -1,9 +1,10 @@
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from unittest.mock import patch
 
-from build_census import allocated_bytes
+from build_census import AllocationError, allocated_bytes
 
 
 class CensusAllocationTest(TestCase):
@@ -25,7 +26,7 @@ class CensusAllocationTest(TestCase):
         interrupted = subprocess.CalledProcessError(1, self.command,
                                                     stderr="du: /capsule/work: Interrupted system call\n")
         with patch("build_census.subprocess.run", side_effect=interrupted) as run:
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(AllocationError):
                 self.run_measurement()
         self.assertEqual(run.call_count, 3)
 
@@ -34,22 +35,38 @@ class CensusAllocationTest(TestCase):
             "du: /capsule/work: Interrupted system call\n"
             "du: /capsule/depot: Permission denied\n"))
         with patch("build_census.subprocess.run", side_effect=mixed) as run:
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(AllocationError):
                 self.run_measurement()
         self.assertEqual(run.call_count, 1)
 
-    def test_removed_child_retries_but_missing_root_fails(self):
-        child = subprocess.CalledProcessError(1, self.command, output="1\t/capsule/depot\n",
+    def test_removed_child_is_zero_but_missing_root_fails(self):
+        child = subprocess.CalledProcessError(1, self.command, output=self.success.stdout,
                                               stderr="du: /capsule/work/pack.tmp: No such file or directory\n")
-        with patch("build_census.subprocess.run", side_effect=[child, self.success]) as run:
+        with patch("build_census.subprocess.run", side_effect=child) as run:
             self.assertEqual(self.run_measurement(), 36 * 1024)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 1)
 
         root = subprocess.CalledProcessError(1, self.command, stderr="du: /capsule/work: No such file or directory\n")
         with patch("build_census.subprocess.run", side_effect=root) as run:
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(AllocationError):
                 self.run_measurement()
         self.assertEqual(run.call_count, 1)
+
+    def test_sibling_disappears_during_measurement(self):
+        real_run = subprocess.run
+        with TemporaryDirectory() as parent, TemporaryDirectory(dir=parent) as sibling:
+            own = Path(parent) / "shard-own"
+            own.mkdir()
+            (own / "payload").write_bytes(b"sample")
+            expected = allocated_bytes(own)
+
+            def measure(command, **options):
+                self.assertEqual(command, ["du", "-sk", str(own)])
+                Path(sibling).rmdir()
+                return real_run(command, **options)
+
+            with patch("build_census.subprocess.run", side_effect=measure):
+                self.assertEqual(allocated_bytes(own), expected)
 
 
 if __name__ == "__main__":

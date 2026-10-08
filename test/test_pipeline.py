@@ -10,8 +10,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
-from hashlib import sha256
+from hashlib import sha1, sha256
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -21,11 +22,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from binary_artifacts import WRAPPERS, registry_label, source_evidence
 from confirm_github import verify_modules
 from confirm_project_sources import inspect_local_sources, inspect_workspace, static_module_target
-from compose_catalog import (GENERAL, add_community_links, add_description, add_documentation, add_download_observation, add_example, add_legacy_binary, add_pkgeval, add_recovered_registry_source, add_release_purpose,
-                             apply_readme_source_review, apply_stdlib, downstream_references, project_location, resolve_discovery,
+from compose_catalog import (GENERAL, add_community_links, add_description, add_documentation, add_download_observation, add_labels,
+                             add_example, add_legacy_binary, add_pkgeval, add_recovered_registry_source,
+                             add_release_purpose, add_unresolved_label_review,
+                             apply_readme_source_review, apply_stdlib, downstream_references, matching_claim_readmes,
+                             project_location, readme_reference, resolve_discovery, reviewed_publisher_readme,
                              retain_discovered_publishers, stdlib_authorities)
 from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
-from catalog_summary import linked_discovery
+from catalog_summary import label_review_disposition, linked_discovery, unregistered_tree_coverage
 from census_capsule import CapsuleRun, matches_shipped_manifest_entry, normalized_version, reusable_runtime, runtime_identity
 from census_offline_pilot import stage_archive
 import census_full
@@ -52,6 +56,79 @@ import refresh_general
 
 
 class PipelineTest(unittest.TestCase):
+    def test_mirror_history_scope_matches_the_current_publisher_commit(self):
+        repository, revision = "https://github.com/owner/Demo.jl", "a" * 40
+        proof = {"subdir": "lib/Demo", "observed_at": "2026-12-13T10:00:00+00:00"}
+        receipt = {"status": "verified", "scope_proof": proof, "url": repository, "uuid": "uuid",
+                   "commit": revision, "history_scope": "depth_one_blob_limit_1m"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = sha256(repository.encode()).hexdigest() + ".git"
+            mirror = root / "repos-unregistered-shallow" / name
+            (mirror / "objects").mkdir(parents=True)
+            (mirror / "HEAD").touch()
+            (root / "repos-unregistered").mkdir()
+            (root / "repos-unregistered/tranche.json").write_text(json.dumps({"results": [receipt]}))
+            records = [("uuid", repository, "lib/Demo", revision), ("uuid", repository, "lib/Demo", "b" * 40)]
+            result = unregistered_tree_coverage(root, records)["github.com"]
+        self.assertEqual({"depth_one_blob_limit_1m": 1}, result["current_by_history_scope"])
+        self.assertEqual(1, result["latest"]["awaiting_matching_mirror_receipt"])
+
+    def test_shared_readmes_require_module_proof_at_each_distinct_location(self):
+        text = "A simulation package.\n"
+        oid = sha1(f"blob {len(text)}\0{text}".encode()).hexdigest()
+        module = "a" * 40
+        left = dict(name="Example", repository="https://github.com/left/Example.jl", subdir=None,
+                    revision="1" * 40, module_blob=module)
+        right = {**left, "repository": "https://github.com/right/Example.jl", "revision": "2" * 40}
+        metadata = {**right, "module_blob": None}
+
+        def claim(origin):
+            return ("feed", {**origin, "module_oid": origin["module_blob"], "forge": {
+                "defaultBranchRef": {"target": {"oid": origin["revision"]}},
+                "readme": {"text": text, "oid": oid},
+            }})
+
+        origins = [left, right, metadata]
+        result = matching_claim_readmes(list(map(claim, origins)), origins)
+        self.assertEqual((result["module_blob"], result["readme_blob"], len(result["readmes"])), (module, oid, 2))
+
+        for variant in ([left, metadata], [*origins, {**metadata, "revision": "3" * 40}],
+                        [*origins, {**right, "module_blob": "b" * 40}]):
+            with self.subTest(origins=variant):
+                self.assertIsNone(matching_claim_readmes(list(map(claim, variant)), variant))
+
+    def test_unresolved_publisher_retains_review_status_without_importing_disputed_labels(self):
+        negative = {"source_authority": {"status": "unresolved"}}
+        add_unresolved_label_review(negative, {"review": {"state": "no_public_description", "source": "disputed"}})
+        self.assertEqual(negative["review"], {"state": "no_public_description"})
+        self.assertEqual(label_review_disposition(negative, set()), "without_public_description")
+
+        positive = {"source_authority": {"status": "unresolved"}}
+        add_unresolved_label_review(positive, {"labels": [{"source": "disputed"}]})
+        self.assertNotIn("labels", positive)
+        self.assertEqual(label_review_disposition(positive, set()), "pending_source_resolution")
+
+        shared = {"labels": [{"source": "verified shared documentation"}], "review": {"state": "reviewed"}}
+        original = deepcopy(shared)
+        add_unresolved_label_review(shared, {"review": {"state": "no_public_description"}})
+        self.assertEqual(shared, original)
+
+    def test_registered_readme_conflict_keeps_its_review_pending_source_resolution(self):
+        publisher = {"commit": "d" * 40, "blob": "b" * 40, "source": "https://example.org/readme"}
+        wrong = {"category": "Data", "subcategory": "Tabular data", "method": "reviewed_publisher",
+                 "revision": publisher["commit"], "source": publisher["source"] + "#L1"}
+        record = {"name": "Example", "registrations": [{}], "readme_source_conflict": {"publisher_readme": publisher}}
+        add_labels(record, {"labels": [wrong]})
+        self.assertEqual(record["labels"], [])
+        self.assertEqual(label_review_disposition(record, set()), "pending_source_resolution")
+
+        supported = wrong | {"revision": "c" * 40, "source": "https://example.org/verified"}
+        record = {"name": "Example", "registrations": [{}], "readme_source_conflict": {"publisher_readme": publisher}}
+        add_labels(record, {"labels": [wrong, supported]})
+        self.assertEqual(record["labels"], [supported])
+        self.assertNotIn("review", record)
+
     def test_linked_discovery_retains_last_success_when_a_provider_fails(self):
         with tempfile.TemporaryDirectory() as root:
             maintenance = Path(root) / "maintenance"
@@ -72,6 +149,41 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(result["discourse"]["last_success"], {
                 "checked_at": observations[0][0], "repository_link_pairs": 12,
                 "listing_fetched_at": observations[0][1]["listing_fetched_at"],
+            })
+
+    def test_linked_project_checks_include_pending_and_verified_alternate_forge_leads(self):
+        from catalog_summary import linked_project_checks
+        from hashlib import sha256
+
+        checked = "https://git.sr.ht/~example/JuliaPackage"
+        pending = "https://bitbucket.org/example/missing"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            listing = root / "raw/discovery"
+            listing.mkdir(parents=True)
+            (listing / "linked-repositories.json").write_text(json.dumps({checked: [], pending: []}))
+            observations = root / "raw/sourcehut-projects"
+            observations.mkdir()
+            (observations / f"{sha256(checked.encode()).hexdigest()}.json").write_text(
+                json.dumps({"status": "verified", "uuid": "package-uuid"}))
+            checks, verified = linked_project_checks(root)
+            self.assertEqual(checks["bitbucket.org"]["observations"], {"pending": 1})
+            self.assertEqual(checks["git.sr.ht"]["observations"], {"verified": 1})
+            self.assertEqual(verified, {"package-uuid": [("git.sr.ht", checked)]})
+
+    def test_registry_catalog_reconciliation_requires_the_current_registry_archive(self):
+        from catalog_summary import registry_catalog_reconciliation
+
+        registry = {"uuid": GENERAL, "sha256": "a" * 64}
+        input_rows = [{"uuid": uuid, "registrations": [{"registry": registry}]} for uuid in ("current", "stale")]
+        current = {("current", GENERAL, "a" * 64), ("stale", GENERAL, "b" * 64)}
+        with tempfile.TemporaryDirectory() as temporary:
+            inventory = Path(temporary) / "registry.jsonl"
+            inventory.write_text("".join(json.dumps(row) + "\n" for row in input_rows))
+            self.assertEqual(registry_catalog_reconciliation(inventory, current), {
+                "eligible_uuids": 2, "cataloged_uuids": 1, "active_registration_claims": 2,
+                "matched_registration_claims": 1, "missing_registration_claims": 1,
+                "catalog_claims_outside_active_inventory": 1,
             })
 
     def test_exact_bare_file_enrichment_is_idempotent_and_preserves_prior_locators(self):
@@ -492,6 +604,44 @@ REPL = "repl"
                 self.assertEqual(2, build.call_count)
             blocked.close()
 
+    def test_verified_forge_heads_refresh_under_the_same_package_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            discovery, cache = root / "discovery", root / "codeberg-projects"
+            discovery.mkdir()
+            cache.mkdir()
+            old, new = "f" * 40, "a" * 40
+            old_date, new_date = "2026-12-10T00:00:00+00:00", "2026-12-12T00:00:00+00:00"
+            now = time.time()
+            packages, targets = [], []
+            for name in ("Example", "Other"):
+                origin = f"https://codeberg.org/owner/{name}.jl"
+                row = dict(uuid=name, name=name, status="verified", revision=old, repository=origin, subdir=None,
+                           registrations=[], module_oid="c" * 40, discovery_sources=["https://example.org/community"],
+                           forge={"defaultBranchRef": {"target": {"oid": old}}},
+                           project_declarations={"revision": old, "observed_at": old_date})
+                file = cache / f"{sha256(origin.encode()).hexdigest()}.json"
+                file.write_text(json.dumps(row))
+                os.utime(file, (now - 90000, now - 90000))
+                packages.append(row)
+                targets.append(file)
+            first = dict(packages[0], revision=new, forge={"defaultBranchRef": {"target": {"oid": new}}},
+                         project_declarations={"revision": new, "observed_at": new_date})
+            foreign = dict(packages[1], uuid="different", revision=new)
+            with (patch.object(confirm_forges, "publisher_head", return_value=new) as head,
+                  patch.object(confirm_forges, "public_project", side_effect=lambda *args: {"private": False}),
+                  patch.object(confirm_forges, "build_record", side_effect=[first, foreign]) as verify):
+                self.assertEqual(({"updated": 1, "identity_changed": 1}, 0),
+                                 confirm_forges.recheck_publishers("codeberg", discovery, cache, packages, now))
+                self.assertEqual(({}, 0), confirm_forges.recheck_publishers("codeberg", discovery, cache, packages, now))
+            self.assertEqual(2, head.call_count)
+            self.assertEqual(2, verify.call_count)
+            updated = json.loads(targets[0].read_text())
+            self.assertEqual(new, updated["revision"])
+            self.assertEqual(packages[1], json.loads(targets[1].read_text()))
+            previous_review = ("reviewed_public_project", packages[0])
+            self.assertEqual(updated, resolve_discovery([previous_review, ("codeberg-projects", updated)], {})[0])
+
     def test_census_reserves_distinct_first_recheck_and_retry_slots(self):
         rows = [dict(name=name, uuid=name, version="1", tree="a" * 40) for name in "ABCDEF"]
         historical = {census_general.release_key(row) for row in rows[:4]}
@@ -589,16 +739,16 @@ REPL = "repl"
     def test_subproject_readme_description_requires_current_package_scope(self):
         repository, subdir = "https://github.com/example/monorepo", "packages/Example"
         commit, readme, entrypoint = (char * 40 for char in "abc")
-        path = f"{subdir}/README.md"
+        path = f"{subdir}/readme.md"
         source = f"{repository}/blob/{commit}/{path}"
         record = dict(uuid="exact", name="Example", status="verified", repository=repository, subdir=subdir,
                       registrations=[], module_oid=entrypoint,
                       forge={"defaultBranchRef": {"target": {"oid": commit}}},
-                      readme={"oid": readme, "revision": commit, "source": source})
+                      readme={"oid": readme, "revision": commit, "source": source, "path": path})
         review = dict(uuid="exact", name="Example", repository=repository, subdir=subdir, commit=commit,
                       module_oid=entrypoint, blob=readme, revision=readme, path=path, source=source,
                       method="reviewed_publisher_readme_description")
-        for wrong in (dict(uuid="other"), dict(subdir="other"), dict(path="README.md"),
+        for wrong in (dict(uuid="other"), dict(subdir="other"), dict(path="README.md"), dict(path=f"{subdir}/README.md"),
                       dict(commit="0" * 40), dict(module_oid="0" * 40), dict(blob="0" * 40)):
             add_description(record, {"exact": [{**review, **wrong}]})
             self.assertNotIn("description_evidence", record)
@@ -1106,6 +1256,61 @@ type = "executable"
             self.assertEqual("pinned", state["active"])
             self.assertTrue(all(source["outcome"] == "URLError" for source in state["sources"].values()))
 
+    def test_registry_inventory_is_reused_when_a_julia_slot_opens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "maintenance").mkdir()
+            (root / "build-census").mkdir()
+            raw = root / "raw/registries"
+            raw.mkdir(parents=True)
+            active = root / "registry-current/pinned"
+            active.mkdir(parents=True)
+            intake = root / "empty-intake.jsonl"
+            intake.touch()
+            old_commit, new_commit = "a" * 40, "b" * 40
+            old_archive = f"general-{old_commit}.tar.gz"
+            new_archive = f"general-{new_commit}.tar.gz"
+            (raw / old_archive).touch()
+            (raw / new_archive).touch()
+
+            def inventory(archive):
+                return json.dumps({"registrations": [{"registry": {
+                    "uuid": GENERAL, "archive": archive, "url": "https://github.com/JuliaRegistries/General",
+                }}]}) + "\n"
+
+            (root / "registry-v3.jsonl").write_text(inventory(old_archive))
+            (active / "registry.jsonl").write_text(inventory(old_archive))
+            feed = root / "maintenance/general-feed.json"
+            feed.write_text(json.dumps({"active": active.name, "sources": {GENERAL: {"archive": new_archive}}}))
+            commands = []
+
+            def run(command, **_options):
+                commands.append(command)
+                if Path(command[1]).name == "registry_census.py":
+                    Path(command[4]).write_text(inventory(new_archive))
+                else:
+                    for output in command[-2:]:
+                        output.touch()
+
+            with (patch.object(refresh_general, "INTAKE", intake),
+                  patch.object(refresh_general, "STOP_AT", 0),
+                  patch.object(refresh_general, "update_registry_leads"),
+                  patch.object(refresh_general, "poll_commit", return_value={"commit": new_commit}),
+                  patch.object(refresh_general, "julia_count", side_effect=[2, 1]),
+                  patch.object(refresh_general.subprocess, "run", side_effect=run)):
+                self.assertEqual(active, refresh_general.refresh_general(root))
+                desired = json.loads(feed.read_bytes())["desired_generation"]
+                next_generation = root / "registry-current" / desired
+                self.assertTrue((next_generation / "inventory-ready").is_file())
+                self.assertFalse((next_generation / "ready").exists())
+                self.assertEqual(1, len(commands))
+                self.assertEqual(next_generation, refresh_general.refresh_general(root))
+
+            self.assertEqual(2, len(commands))
+            self.assertTrue((next_generation / "ready").is_file())
+            self.assertEqual(desired, json.loads(feed.read_bytes())["active"])
+            self.assertEqual(inventory(old_archive), (active / "registry.jsonl").read_text())
+
     def test_discovery_source_order_and_exact_fixture_tombstone(self):
         project = {"uuid": "shared", "name": "Example", "repository": "https://github.com/julia/fixture",
                    "subdir": "tests/Example", "module_oid": "fixture-blob",
@@ -1137,7 +1342,10 @@ type = "executable"
         self.assertEqual(root, resolve_discovery([metadata_only, ("root", root), ("test", project)], exact)[0])
         self.assertEqual(metadata_only[1], resolve_discovery([metadata_only], exact)[0])
         self.assertEqual(alternate, resolve_discovery([metadata_only, ("alt", alternate), ("test", project)], exact)[0])
+        nested = dict(project, project_declarations={"project_blob": "a" * 40})
+        self.assertEqual(root, resolve_discovery([("root", root), ("test", nested)], exact)[0])
         for changed in (dict(project, module_oid="changed"), dict(project, project_blob="b" * 40),
+                        dict(project, project_declarations={"project_blob": "b" * 40}),
                         dict(project, forge={"defaultBranchRef": {"target": {"oid": "changed"}}})):
             self.assertEqual(2, resolve_discovery([("root", root), ("test", changed)], exact)[1])
 
@@ -1323,6 +1531,229 @@ type = "executable"
             self.assertEqual(12, len(calls))
             self.assertEqual(10, len(list(discourse(cache, refresh=True))))
             self.assertEqual(12, len(calls))
+
+    def test_archive_custody_only_enriches_the_same_verified_publisher_commit(self):
+        from compose_catalog import add_publisher_archive_proof
+
+        repo = "https://codeberg.org/owner/Example.jl"
+        commit, project_blob, module_blob, tree = [digit * 40 for digit in "abcd"]
+        identity = {"uuid": "fixture", "name": "Example", "repository": repo}
+        declaration = dict(identity, revision=commit, project_blob=project_blob, module={"blob": module_blob},
+                           verification="verified_pinned_forge_blobs")
+        current = dict(identity, status="verified", project_declarations=declaration, module_oid=module_blob,
+                       forge={"isPrivate": False, "url": repo, "defaultBranchRef": {"target": {"oid": commit}}})
+        archived = dict(identity, relationship="same_observed_publisher_head", revision=commit,
+                        tree=tree, project_blob=project_blob, module_oid=module_blob)
+        checked = dict(current)
+        add_publisher_archive_proof(checked, [archived])
+        self.assertEqual(tree, checked["tree"])
+        self.assertEqual(tree, checked["project_declarations"]["tree"])
+        self.assertEqual("verified_archive_pinned_blobs_at_live_publisher_head",
+                         checked["project_declarations"]["verification"])
+        for field in ("revision", "project_blob", "module_oid", "relationship"):
+            with self.subTest(field=field):
+                unchanged = dict(current)
+                add_publisher_archive_proof(unchanged, [{**archived, field: "different"}])
+                self.assertEqual(current, unchanged)
+
+    def test_alternate_forge_readme_coordinates_require_current_package_proof(self):
+        from publisher_readme_passages import current_coordinates, line_fragment
+
+        commit, blob, tree = "a" * 40, "b" * 40, "c" * 40
+        for host, browse in (("gitlab.com/group", "/-/blob/"), ("codeberg.org", "/src/commit/")):
+            with self.subTest(host=host):
+                repository = f"https://{host}/owner/Example.jl"
+                proof = {"uuid": "fixture", "name": "Example", "repository": repository, "revision": commit,
+                         "verification": "verified_archive_pinned_blobs_at_live_publisher_head"}
+                readme = {"source": f"{repository}{browse}{commit}/readme.md", "path": "readme.md",
+                          "revision": commit, "oid": blob, "tree": tree}
+                package = {"status": "verified", "uuid": "fixture", "name": "Example", "repository": repository,
+                           "forge": {"isPrivate": False, "url": repository},
+                           "readme": readme, "project_declarations": proof}
+                self.assertEqual((repository, None, commit, blob, "readme.md"), current_coordinates(package))
+                self.assertIsNone(current_coordinates(dict(package, source_authority={"status": "contested"})))
+                self.assertIsNone(current_coordinates(dict(package, readme=dict(readme, source=readme["source"] + "?raw=1"))))
+                if host == "codeberg.org":
+                    self.assertIsNone(current_coordinates(dict(package, project_declarations=dict(proof, revision="d" * 40))))
+                    self.assertIsNone(current_coordinates(dict(package, readme=dict(readme, tree=None))))
+                    self.assertEqual("#L2-L2", line_fragment(repository, 2, 2))
+                else:
+                    self.assertEqual("#L2", line_fragment(repository, 2, 2))
+                    self.assertEqual("#L2-4", line_fragment(repository, 2, 4))
+
+    def test_label_coverage_distinguishes_the_deployed_fresh_test_from_tuning(self):
+        from catalog_summary import label_review_sample
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            baseline = directory / "1392/coverage.json"
+            fresh = directory / "1394/coverage.json"
+            baseline.parent.mkdir()
+            fresh.parent.mkdir()
+            counts = {"labeled": 10, "no_public_description": 1, "pending_taxonomy": 1}
+            baseline.write_text(json.dumps({**counts, "catalog_sha256": "baseline",
+                "pooled_gold": {"uuids": 400, "after": {"precision": 0.84, "recall": 0.90}}}))
+            self.assertEqual("tuning_set", label_review_sample(directory)["evaluation"])
+            spot = {"seed": 1395, "sampled_uuids": 200, "precision": 0.544, "recall": 0.893, "rule": "1392"}
+            fresh.write_text(json.dumps({**counts, "catalog_sha256": "baseline", "deployed_filter": "1392",
+                                         "reported_spot_check": spot}))
+            result = label_review_sample(directory)
+            self.assertEqual(("fresh_test", 200, 0.544), (result["evaluation"], result["sampled_uuids"], result["precision"]))
+            strict = {**spot, "precision": 0.813, "recall": 0.790, "rule": "astra-high-or-strongest"}
+            pending = {**counts, "catalog_sha256": "strict", "deployed_filter": strict["rule"],
+                       "reported_spot_check": strict, "deployment_gate": {"deployed": False}}
+            fresh.write_text(json.dumps(pending))
+            self.assertEqual("tuning_set", label_review_sample(directory)["evaluation"])
+            fresh.write_text(json.dumps({**pending, "deployment_gate": {"deployed": True}}))
+            result = label_review_sample(directory)
+            self.assertEqual((0.813, 0.790, "strict"), (result["precision"], result["recall"], result["review_export_catalog_sha256"]))
+
+    def test_description_candidates_require_the_verified_current_release_readme(self):
+        from description_candidates import cached_excerpts, current_readme
+        from recover_release_trees import git_object
+
+        text = "# Example\n\nProcesses sampled audio streams and converts them between sampling rates.\n"
+        tree = "a" * 40
+        blob = git_object(b"blob", text.encode()).hex()
+        coordinates = {"registry": GENERAL, "version": "1.0.0", "tree": tree}
+        readme = dict(coordinates, source_kind="release_tree", path="README.md", oid=blob)
+        package = {"name": "Example", "uuid": "fixture", "latest_version": "1.0.0", "readme": readme,
+                   "registrations": [{"registry": {"uuid": GENERAL}, "versions": {"1.0.0": {"git-tree-sha1": tree}}}],
+                   "release_observations": [dict(coordinates, status="verified_exact_tree")]}
+        self.assertEqual(readme, current_readme(package))
+        self.assertIsNone(current_readme(dict(package, release_observations=[])))
+        self.assertIsNone(current_readme(dict(package, latest_version="2.0.0")))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = root / "raw/release-readmes"
+            cache.mkdir(parents=True)
+            file = cache / f"fixture-{GENERAL}-{tree}.json"
+            file.write_text(json.dumps({"text": text}))
+            self.assertEqual([{"lines": [3, 3], "excerpt": text.splitlines()[2]}], cached_excerpts(root, package, readme))
+            file.write_text(json.dumps({"text": text + "Different source"}))
+            self.assertEqual([], cached_excerpts(root, package, readme))
+
+    def test_publisher_readme_planning_sections_respect_heading_levels_and_fences(self):
+        from publisher_readme_passages import planning_lines
+
+        text = "\n".join(("# Package", "Current text", "## Roadmap", "### Tasks", "Future work only",
+                          "```julia", "# This code comment cannot close the roadmap", "```",
+                          "## Usage", "```julia", "# Todo", "```", "Current example", "## ToDos:", "A planned change"))
+        self.assertEqual(set(range(3, 9)) | {14, 15}, planning_lines(text))
+
+    def test_publisher_readme_batches_preserve_order_and_resume_with_unseen_coordinates(self):
+        from publisher_readme_passages import refresh_publisher_readmes
+        from types import SimpleNamespace
+
+        packages = [{"uuid": uuid} for uuid in ("one", "two", "three")]
+        origin, commit, blob = "https://github.com/julia/Example", "a" * 40, "b" * 40
+        receipts = {(row["uuid"], origin.casefold(), commit, None): ({}, "receipt-digest") for row in packages}
+        coords = origin, None, commit, blob, "README.md"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "maintenance").mkdir()
+            catalog = root / "catalog.jsonl"
+            catalog.write_text("".join(json.dumps(row) + "\n" for row in packages))
+            shard = root / "maintenance/publisher-readme-refresh.jsonl"
+            with (patch("publisher_readme_passages.shutil.disk_usage", return_value=SimpleNamespace(free=10**12)),
+                  patch("publisher_readme_passages.mirror_receipts", return_value=receipts),
+                  patch("publisher_readme_passages.current_coordinates", return_value=coords),
+                  patch("publisher_readme_passages.extract", side_effect=lambda _, row, coords, receipt: [row]),
+                  patch("publisher_readme_passages.subprocess.check_output", return_value="{}")):
+                first = refresh_publisher_readmes(root, catalog, root, limit=2)
+                self.assertEqual(list(map(json.loads, shard.read_text().splitlines())), packages[:2])
+                self.assertEqual(first["attempts"], 2)
+                second = refresh_publisher_readmes(root, catalog, root, limit=2)
+                self.assertEqual(list(map(json.loads, shard.read_text().splitlines())), packages[2:])
+                self.assertEqual(second["attempts"], 1)
+
+    def test_publisher_readme_opening_prose_keeps_exact_source_lines(self):
+        from publisher_readme_passages import readme_units
+
+        purpose = "A proof-of-concept implementation of delimited continuations for Julia."
+        text = f"# Example.jl\n\n{purpose}\n\n```julia\napi_key = ENV[\"DEMO\"]\n```\n"
+        rows = list(readme_units("Example", "README.md", text))
+        self.assertIn(("paragraph", 3, 3, purpose), rows)
+        self.assertFalse(any("api_key" in row[3] for row in rows))
+
+    def test_general_registration_requests_require_a_general_pull_request_and_root_origin(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from discover_links import general_registration_requests
+
+        source = "https://github.com/JuliaRegistries/General/pull/42"
+        candidate = "https://github.com/example/Demo.jl"
+        request = {"pull_request": {"html_url": source}, "html_url": source,
+                   "body": f"- Repo: `{candidate}.git`"}
+        payload = [request, {**request, "pull_request": None},
+                   {**request, "html_url": "https://github.com/example/General/pull/42"},
+                   {**request, "body": f"Repo: {candidate}/tree/main"}]
+        with TemporaryDirectory() as directory, patch("discover_links.fetch", return_value=json.dumps(payload)) as fetch:
+            cache = Path(directory)
+            self.assertEqual(list(general_registration_requests(cache, refresh=True)), [(candidate, source)])
+            self.assertEqual(list(general_registration_requests(cache, refresh=True)), [(candidate, source)])
+            fetch.assert_called_once()
+            self.assertIn("labels=new+package", fetch.call_args.args[0])
+            self.assertIn("per_page=20", fetch.call_args.args[0])
+            self.assertEqual(json.loads((cache / "general-registration-requests.json").read_text()), [[candidate, source]])
+
+    def test_zenodo_refresh_uses_newest_order_and_separate_page_cache(self):
+        from urllib.parse import parse_qs, urlsplit
+        from discover_links import zenodo
+
+        calls = []
+
+        def fetch(url):
+            args = parse_qs(urlsplit(url).query)
+            calls.append(args)
+            page = int(args.get("page", ["1"])[0])
+            return json.dumps({"hits": {"hits": [{"id": page, "metadata": {
+                "related_identifiers": [{"identifier": f"https://github.com/Test/Package{page}.jl"}]}}]},
+                "links": {"next": f"https://zenodo.org/api/records?sort=newest&page={page + 1}"}})
+
+        with tempfile.TemporaryDirectory() as directory, patch("discover_links.fetch", side_effect=fetch):
+            cache = Path(directory)
+            historical = cache / "zenodo-julia-1.json"
+            historical.write_text("{}")
+            self.assertEqual(len(list(zenodo(cache, refresh=True))), 2)
+            self.assertEqual([row["sort"] for row in calls], [["newest"], ["newest"]])
+            self.assertTrue((cache / "zenodo-julia-newest-1.json").is_file())
+            self.assertEqual(historical.read_text(), "{}")
+
+    def test_discourse_archive_resumes_the_bounded_page_and_wraps_at_the_end(self):
+        from urllib.error import HTTPError
+        from urllib.parse import parse_qs, urlsplit
+        from discover_links import discourse_archive
+
+        calls = []
+
+        def fetch(url):
+            parsed = urlsplit(url)
+            if parsed.path.startswith("/c/"):
+                page = int(parse_qs(parsed.query)["page"][0])
+                calls.append(("page", page))
+                ids = [1, 2, 3, 4, 5, 6, 6] if page == 3 else [7]
+                return json.dumps({"topic_list": {"more_topics_url": "/next" if page == 3 else None,
+                                                  "topics": [{"id": topic} for topic in ids]}})
+            topic = int(parsed.path.rsplit("/", 1)[-1].removesuffix(".json"))
+            calls.append(("topic", topic))
+            if topic == 2:
+                raise HTTPError(url, 410, "gone", {}, None)
+            return json.dumps({"post_stream": {"posts": [{"cooked": f'<a href="https://github.com/Test/Package{topic}.jl">'}]}})
+
+        with tempfile.TemporaryDirectory() as directory, patch("discover_links.fetch", side_effect=fetch):
+            cache = Path(directory)
+            first = {}
+            self.assertEqual(len(list(discourse_archive(cache, first))), 3)
+            self.assertEqual((first["page"], first["next_page"], first["attempts"], first["deferred_topics"]), (3, 3, 4, 2))
+            second = {}
+            self.assertEqual(len(list(discourse_archive(cache, second))), 5)
+            self.assertEqual((second["next_page"], second["attempts"], second["unavailable_topics"]), (4, 2, 1))
+            third = {}
+            self.assertEqual(len(list(discourse_archive(cache, third))), 1)
+            self.assertEqual((third["next_page"], third["completed_passes"]), (3, 1))
+            self.assertEqual(calls, [("page", 3), ("topic", 1), ("topic", 2), ("topic", 3), ("topic", 4),
+                                     ("topic", 5), ("topic", 6), ("page", 4), ("topic", 7)])
 
     def test_runtime_events_keep_exact_receipts_and_exclude_reuse(self):
         tree = "a" * 40
@@ -1786,14 +2217,46 @@ type = "executable"
     def test_require_package_local_module_at_project_revision(self):
         registration = {"status": "verified", "candidate": "owner/mono", "subdir": "lib/Demo",
                         "name": "Demo", "project": {"name": "Demo"},
+                        "repository": "https://github.com/owner/mono",
                         "forge": {"defaultBranchRef": {"target": {"oid": "tree"}}}}
         source = {"isPrivate": False, "source": {"oid": "module", "text": "module Demo\nend"},
-                  "project": {"oid": "project", "text": 'name = "Demo"'}}
+                  "project": {"oid": "project", "text": 'name = "Demo"'},
+                  "lowercaseReadme": {"oid": "readme", "text": "Demo package."}}
         with patch("confirm_github.fetch", return_value={"r0": source}) as fetch:
             verify_modules([registration], None)
         self.assertIn("tree:lib/Demo/src/Demo.jl", fetch.call_args.args[0][0])
         self.assertIn("tree:lib/Demo/Project.toml", fetch.call_args.args[0][0])
+        self.assertIn("tree:lib/Demo/readme.md", fetch.call_args.args[0][0])
         self.assertEqual("module", registration["module_oid"])
+        self.assertEqual({"oid": "readme", "revision": "tree", "status": "observed", "path": "lib/Demo/readme.md",
+                          "source": "https://github.com/owner/mono/blob/tree/lib/Demo/readme.md"},
+                         readme_reference(registration))
+
+    def test_sourcehut_readme_requires_the_pinned_current_identity(self):
+        repository = "https://git.sr.ht/~owner/Example.jl"
+        commit, project_blob, module_blob, readme_blob = [digit * 40 for digit in "abcd"]
+        identity = {"uuid": "fixture", "name": "Example", "repository": repository, "subdir": None}
+        record = dict(identity, module_oid=module_blob, forge={"defaultBranchRef": {"target": {"oid": commit}}},
+                      project_declarations=dict(identity, revision=commit, project_blob=project_blob,
+                                                 verification="verified_pinned_forge_blobs"))
+        readme = dict(identity, module_oid=module_blob, project_blob=project_blob, revision=commit,
+                      oid=readme_blob, status="observed", source=f"{repository}/blob/{commit}/README.md")
+        self.assertEqual(readme["source"], reviewed_publisher_readme(record, readme)["source"])
+        self.assertIsNone(reviewed_publisher_readme(dict(record, project_declarations={}), readme))
+        self.assertIsNone(reviewed_publisher_readme(record, dict(readme, source=f"{repository}/blob/HEAD/README.md")))
+
+    def test_reviewed_readme_requires_exact_github_project_scope_and_filename(self):
+        revision, project, module, oid = (c * 40 for c in "abcd")
+        repository = "https://github.com/owner/mono"
+        source = f"{repository}/blob/{revision}/lib/Demo/Readme.md"
+        record = dict(name="Demo", repository=repository, subdir="lib/Demo", module_oid=module,
+                      project_blob=project, forge={"defaultBranchRef": {"target": {"oid": revision}}})
+        proof = dict(name="Demo", repository=repository, subdir="lib/Demo", revision=revision,
+                     module_oid=module, project_blob=project, oid=oid, path="lib/Demo/Readme.md",
+                     source=source, status="observed")
+        self.assertEqual(reviewed_publisher_readme(record, proof)["source"], source)
+        self.assertIsNone(reviewed_publisher_readme(record, {**proof, "source": source.replace("Readme.md", "README.md")}))
+        self.assertIsNone(reviewed_publisher_readme(record, {**proof, "project_blob": "e" * 40}))
 
     def test_static_entrypoint_requires_one_local_include_and_leading_module(self):
         shim = b'# Loader shim\nBase.include(@__MODULE__, "julia/Demo.jl")\n'

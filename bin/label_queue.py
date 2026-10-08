@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare UUID review packets from a pinned catalog and cached package-local evidence."""
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import re
@@ -177,8 +177,10 @@ def release_packets(catalog, eligible, root, limit, changed=False):
             "citations": fields.get("citations", []), "test_entry": fields.get("test_entry"),
             "files": sorted(files, key=lambda item: item["path"]),
         })
+    with catalog.open("rb") as stream:
+        catalog_hash = file_digest(stream, "sha256").hexdigest()
     return results, {"eligible": len(eligible), "indexed_exact_release_candidates": matched,
-                     "packets": len(results), "catalog_sha256": sha256(catalog.read_bytes()).hexdigest()}
+                     "packets": len(results), "catalog_sha256": catalog_hash}
 
 
 def correction_packets(catalog, corrections, raw, limit):

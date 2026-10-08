@@ -3,10 +3,13 @@
 import argparse
 from collections import defaultdict
 import csv
+import gzip
 import json
 import re
+from tempfile import TemporaryDirectory
 import tomllib
 from pathlib import Path
+from uuid import UUID
 
 from binary_artifacts import registry_label
 
@@ -45,6 +48,66 @@ def declared_labels(readme):
 
 
 
+def integrated_records(path):
+    with path.open() as stream:
+        records = {}
+        for line in stream:
+            row = json.loads(line)
+            uuid = row["uuid"]
+            if uuid in records or uuid != str(UUID(uuid)):
+                raise ValueError(f"{path}: duplicate or invalid UUID {uuid}")
+            records[uuid] = row
+    return records
+
+
+def export_integrated(catalog, judgments, output, taxonomy):
+    records = integrated_records(judgments)
+    if not records:
+        raise ValueError("Integrated judgments are empty")
+    opener = gzip.open if catalog.suffix == ".gz" else open
+    counts = defaultdict(int)
+    with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}.") as directory:
+        partial = Path(directory) / output.name
+        with opener(catalog, "rt") as stream, partial.open("w", encoding="utf-8") as target:
+            for package in map(json.loads, stream):
+                uuid = package["uuid"]
+                if uuid not in records:
+                    raise ValueError(f"{uuid}: missing judgment or duplicate catalog UUID")
+                row = records.pop(uuid)
+                name = package["name"]
+                labels = row["labels"]
+                if not isinstance(labels, list) or row["name"] != name:
+                    raise ValueError(f"{uuid}: invalid label array or catalog name")
+                seen = set()
+                for label in labels:
+                    category, subcategory = label["category"], label["subcategory"]
+                    pair = category, subcategory
+                    if pair in seen or subcategory not in taxonomy.get(category, ()):
+                        raise ValueError(f"{name} ({uuid}): invalid or duplicate label {pair}")
+                    revision = label.get("revision")
+                    legacy_unpinned = (label["method"] in {"package_evidence_review", "metadata_only_review"}
+                                       and revision is None and isinstance(label.get("evidence"), dict))
+                    if (label["confidence"] not in {"high", "medium", "low"}
+                            or not all(isinstance(label.get(key), str) and label[key].strip()
+                                       for key in ("method", "source"))
+                            or not (legacy_unpinned or isinstance(revision, str) and revision.strip())):
+                        raise ValueError(f"{name} ({uuid}): invalid evidence fields for {pair}")
+                    seen.add(pair)
+                state = row.get("review", {}).get("state")
+                if ((not labels and state not in {"no_public_description", "pending_taxonomy"})
+                        or (labels and state in {"no_public_description", "pending_taxonomy"})):
+                    raise ValueError(f"{name} ({uuid}): invalid integrated review state")
+                if state == "pending_taxonomy" and not all(row["review"].get(key)
+                                                           for key in ("source", "revision", "rationale")):
+                    raise ValueError(f"{name} ({uuid}): taxonomy hold has no documented purpose")
+                counts["labeled" if labels else state] += 1
+                target.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if records:
+            raise ValueError(f"{len(records)} judgment UUIDs are outside the catalog")
+        partial.replace(output)
+    print(json.dumps(counts, sort_keys=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("census", type=Path)
@@ -52,10 +115,14 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--cached-readmes", type=Path)
     parser.add_argument("--candidate-cache", type=Path)
+    parser.add_argument("--integrated", type=Path, help="Export exact integrated judgments for every catalog UUID")
     args = parser.parse_args()
     data_dir = Path(__file__).parent.parent / "data"
     with (data_dir / "taxonomy.toml").open("rb") as source:
         taxonomy = tomllib.load(source)["subjects"]
+    if args.integrated:
+        export_integrated(args.census, args.integrated, args.output, taxonomy)
+        return
     cached = {}
     if args.cached_readmes:
         for path in sorted(args.cached_readmes.glob("*.json")):
@@ -86,7 +153,8 @@ def main():
         with args.output.open() as stream:
             for line in stream:
                 row = json.loads(line)
-                if row.get("review") or any(label["method"] in {"package_evidence_review", "metadata_only_review"}
+                if row.get("review") or any(label["method"] in {"package_evidence_review", "metadata_only_review",
+                                                               "astra_evidence_review"}
                                             for label in row["labels"]):
                     judgments[row["uuid"]] = row
     counts = defaultdict(int)

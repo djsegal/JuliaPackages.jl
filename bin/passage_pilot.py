@@ -30,7 +30,7 @@ ARCHIVE_SCAN_SECONDS = 3
 REFRESH_SECONDS = 90
 DOC_LIMIT = 12
 EXTRACTOR_VERSION = "mirror-prose-5"
-ARCHIVE_EXTRACTOR_VERSION = "archive-prose-6"
+ARCHIVE_EXTRACTOR_VERSION = "archive-prose-7"
 MARKDOWN = re.compile(r"^(#{1,4})\s+(.+)$")
 DECLARATION = re.compile(
     r"^\s*(?:(?:mutable )?struct|abstract type|function|macro)\s+([\w.!]+)|^\s*([\w.!]+)\([^=]*\)\s*="
@@ -317,6 +317,10 @@ def extract_archive(root, package, limit=None):
         passages = text_units(path, text, entrypoint=path == f'src/{package["name"]}.jl')
         if path.lower().endswith(".md"):
             passages = chain(passages, prose_units(text))
+        elif path.startswith("examples/"):
+            lines = text.splitlines()
+            passages = (("example", first, last, excerpt, None)
+                        for first, last, excerpt in example_units(lines, 0, len(lines)))
         for kind, first, last, excerpt, symbol, *span in passages:
             yield {"uuid": package["uuid"], "name": package["name"], "version": version,
                    "registry": registry, "tree": tree, "commit": None, "blob": blob,
@@ -341,15 +345,16 @@ def extract_archive(root, package, limit=None):
         sources = []
         for member in sorted(archive.getmembers(), key=discovery_order):
             path = member.name.removeprefix("./")
-            script = path.startswith("src/") and path.endswith(".jl")
-            doc = path.lower() == "readme.md" or path.startswith("docs/src/") and path.endswith(".md")
+            script = path.startswith(("src/", "ext/")) and path.endswith(".jl")
+            doc = path.lower() == "readme.md" or path.startswith(("docs/src/", "examples/")) and path.endswith(".md")
             file_max = ARCHIVE_SOURCE_BYTES if limit is not None and script else SOURCE_BYTES
-            if not (doc or script) or not member.isfile() or not 0 < member.size <= file_max:
+            example = path.startswith("examples/") and path.endswith(".jl")
+            if not (doc or script or example) or not member.isfile() or not 0 < member.size <= file_max:
                 continue
             if limit is not None:
                 if files_read >= ARCHIVE_SCAN_FILES or monotonic() >= deadline:
                     break
-                if (doc and len(units) >= limit // 2) or bytes_read + member.size > ARCHIVE_SCAN_BYTES:
+                if ((doc or example) and len(units) >= limit // 2) or bytes_read + member.size > ARCHIVE_SCAN_BYTES:
                     continue
                 files_read += 1
                 bytes_read += member.size

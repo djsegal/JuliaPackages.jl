@@ -3,8 +3,10 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+from functools import cache
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 from urllib.parse import urlsplit
@@ -22,6 +24,7 @@ from storage_guard import FLOOR
 PRIOR_GITHUB_SHORTFALLS = Path(__file__).resolve().parents[1] / "data/github-leaf-reconciliation.json"
 LINKED_SOURCE_SCOPES = {
     "discourse": ("Julia Discourse", "First three Package Announcements pages, up to eight topic refreshes"),
+    "general_registration_requests": ("General registration requests", "Newest 20 open new-package requests"),
     "joss": ("Journal of Open Source Software", "First two pages of the Julia paper listing"),
     "juliacon_proceedings": ("JuliaCon Proceedings", "Up to 12 pages of published proceedings"),
     "juliacon_schedule": ("JuliaCon schedule", "2024–2026 conference schedules"),
@@ -44,6 +47,11 @@ def linked_discovery(root):
             checked_at = receipt["observed_at"]
             source = sources.setdefault(key, {"name": name, "scope": scope, "checked_at": checked_at,
                                               "status": observation["status"]})
+            if "archive" in observation and "archive" not in source:
+                source["archive"] = {**observation["archive"], "checked_at": checked_at}
+                source["scope"] = "Three recent Package Announcements pages and a rolling archive page"
+            if key == "zenodo" and observation.get("ordering") == "newest":
+                source["scope"] = "Newest two pages of software records with Julia keywords"
             if observation["status"] == "observed" and "last_success" not in source:
                 source["last_success"] = {"checked_at": checked_at, "repository_link_pairs": observation["links"]}
                 if listing_time := observation.get("listing_fetched_at"):
@@ -51,6 +59,47 @@ def linked_discovery(root):
         if all("last_success" in sources.get(key, {}) for key in LINKED_SOURCE_SCOPES):
             break
     return sources
+
+
+def linked_project_checks(root):
+    cache = root / "raw/discovery/linked-repositories.json"
+    if not cache.is_file():
+        return {}, {}
+    hosts = {"bitbucket.org": ("Bitbucket", "bitbucket-projects"), "git.sr.ht": ("SourceHut", "sourcehut-projects")}
+    checks, verified = {}, {}
+    for repository in json.loads(cache.read_text()):
+        host = urlsplit(repository).hostname
+        if host not in hosts:
+            continue
+        name, directory = hosts[host]
+        summary = checks.setdefault(host, {"name": name, "linked_repositories": 0, "observations": Counter(),
+                                           "catalog_outcomes": Counter()})
+        summary["linked_repositories"] += 1
+        path = root / "raw" / directory / (sha256(repository.encode()).hexdigest() + ".json")
+        if not path.is_file():
+            summary["observations"]["pending"] += 1
+            continue
+        row = json.loads(path.read_text())
+        summary["observations"][row["status"]] += 1
+        if row["status"] == "verified":
+            verified.setdefault(row["uuid"], []).append((host, repository))
+    return checks, verified
+
+
+def registry_catalog_reconciliation(inventory, catalog_claims):
+    if not inventory.is_file():
+        return None
+    excluded_registries = fixture_registries()
+    with inventory.open() as stream:
+        active = {(row["uuid"], claim["registry"]["uuid"], claim["registry"]["sha256"])
+                  for row in map(json.loads, stream) for claim in row["registrations"]
+                  if claim["registry"]["uuid"] not in excluded_registries}
+    matched = active & catalog_claims
+    return {"eligible_uuids": len({uuid for uuid, _, _ in active}),
+            "cataloged_uuids": len({uuid for uuid, _, _ in matched}),
+            "active_registration_claims": len(active), "matched_registration_claims": len(matched),
+            "missing_registration_claims": len(active - matched),
+            "catalog_claims_outside_active_inventory": len(catalog_claims - active)}
 
 
 def build_summary(inventory, queue, julia, results, history):
@@ -112,6 +161,45 @@ def reviewed_purpose_pairs(package):
             and label["method"] not in {"declared_purpose_rule", "registry_structure"}}
 
 
+def label_review_disposition(package, reviewed):
+    if reviewed:
+        return "with_reviewed_purpose"
+    state = (package.get("review") or {}).get("state")
+    if state in {"insufficient_evidence", "no_public_description"}:
+        return "without_public_description"
+    if state == "pending_taxonomy":
+        return "pending_taxonomy"
+    if state == "pending_source_resolution":
+        return "pending_source_resolution"
+    if any(label["subcategory"] == "Binary artifacts" and label["method"] != "registry_structure"
+           for label in package.get("labels", [])):
+        return "with_operational_label_only"
+    return "awaiting_label_review"
+
+
+def label_review_sample(directory=Path(__file__).resolve().parent.parent / "data/label-shards"):
+    receipt = directory / "1392/coverage.json"
+    if not receipt.is_file():
+        return None
+    audit = json.loads(receipt.read_text())
+    gold = audit["pooled_gold"]
+    sample = {"evaluation": "tuning_set", "sampled_uuids": gold["uuids"], **gold["after"]}
+    fresh_receipt = directory / "1394/coverage.json"
+    if fresh_receipt.is_file():
+        fresh = json.loads(fresh_receipt.read_text())
+        spot_check = fresh.get("reported_spot_check") or {}
+        deployed = fresh.get("deployed_filter")
+        same_baseline = deployed == "1392" and fresh.get("catalog_sha256") == audit["catalog_sha256"]
+        confirmed_rollout = (fresh.get("deployment_gate") or {}).get("deployed") is True
+        if (same_baseline or confirmed_rollout) and deployed and spot_check.get("rule") == deployed:
+            audit = fresh
+            sample = {"evaluation": "fresh_test", **spot_check}
+    fields = ("evaluation", "sampled_uuids", "precision", "recall", "precision_ci95", "recall_ci95", "seed", "rule")
+    return {**{key: sample[key] for key in fields if key in sample},
+            "export_counts": {key: audit[key] for key in ("labeled", "no_public_description", "pending_taxonomy")},
+            "review_export_catalog_sha256": audit["catalog_sha256"]}
+
+
 def has_catalog_description(package):
     def present(text):
         return (text or "").strip() not in {"", "-", "—"}
@@ -125,11 +213,99 @@ def has_catalog_description(package):
     )
 
 
+def bare_mirror_checker():
+    """Check each candidate at most once in a coverage measurement."""
+    @cache
+    def names(directory):
+        try:
+            return set(os.listdir(directory))
+        except FileNotFoundError:
+            return set()
+        except OSError:
+            return None
+
+    @cache
+    def verified_bare(path):
+        present = names(path.parent)
+        return ((present is None or path.name in present)
+                and (path / "HEAD").is_file() and (path / "objects").is_dir())
+
+    return verified_bare
+
+
+def unregistered_tree_coverage(root, rows, verified_bare=None):
+    """Match published project coordinates to retained mirror verification receipts."""
+    if verified_bare is None:
+        verified_bare = bare_mirror_checker()
+    full, shallow = root / "repos-unregistered", root / "repos-unregistered-shallow"
+    paths = [*sorted((full / "tranches").glob("*.json")), full / "tranche.json"]
+    verified, history_scopes = {}, {}
+    for path in paths:
+        if not path.is_file():
+            continue
+        receipt = json.loads(path.read_bytes())
+        for row in receipt["results"]:
+            if row["status"] != "verified" or not (proof := row.get("scope_proof")):
+                continue
+            url = row["url"]
+            folder = shallow if row.get("history_scope") == "depth_one_blob_limit_1m" else full
+            mirror = folder / (sha256(url.encode()).hexdigest() + ".git")
+            if not verified_bare(mirror):
+                continue
+            key = row["uuid"], url.rstrip("/").removesuffix(".git").casefold(), proof.get("subdir"), row["commit"]
+            history_scope = row.get("history_scope", "whole_history")
+            history_scopes.setdefault(key, set()).add(history_scope)
+            previous = verified.get(key, {})
+            if proof.get("tree") or not previous.get("tree"):
+                verified[key] = {"tree": proof.get("tree"), "observed_at": proof["observed_at"],
+                                 "history_scope": history_scope}
+    by_host = {}
+    for uuid, repository, subdir, revision in rows:
+        host = urlsplit(repository).hostname
+        coverage = by_host.setdefault(host, {"latest": Counter(), "current_by_history_scope": Counter(),
+                                            "last_verified_at": None, "trees": {}})
+        key = uuid, repository.casefold(), subdir, revision
+        if not revision:
+            status = "no_pinned_revision"
+        elif proof := verified.get(key):
+            status = "tree_verified" if proof["tree"] else "commit_verified_tree_unrecorded"
+            coverage["current_by_history_scope"].update(history_scopes[key])
+            coverage["last_verified_at"] = max(coverage["last_verified_at"] or "", proof["observed_at"])
+            if proof["tree"]:
+                coverage["trees"][uuid] = {"revision": revision, **proof}
+        else:
+            status = "awaiting_matching_mirror_receipt"
+        coverage["latest"][status] += 1
+    return by_host
+
+
+def reconciliation_window(registries, partitions, observed_at):
+    """Describe the age and outcomes of each authority and terminal partition."""
+    cutoff = observed_at.timestamp() - 7 * 86400
+    registry = Counter()
+    for row in registries.values():
+        checked = row.get("checked_at")
+        if not checked or datetime.fromisoformat(checked).timestamp() < cutoff:
+            registry["due"] += 1
+        else:
+            registry[row["outcome"]] += 1
+    forges = {}
+    for source, status, stamp in partitions:
+        outcomes = forges.setdefault(source, Counter())
+        outcomes["due" if stamp < cutoff else status] += 1
+    return {"window_days": 7, "observed_at": observed_at.isoformat(),
+            "registries": registry, "forge_partitions": forges}
+
+
 def summary(snapshot, inventory, queue, julia, registry_generation=None):
     root = snapshot.parent
     hosts = {"registered": Counter(), "unregistered": Counter(), "stdlib_only": Counter()}
     coverage = Counter()
+    label_review = Counter({key: 0 for key in ("with_reviewed_purpose", "without_public_description",
+                                               "pending_taxonomy", "pending_source_resolution",
+                                               "with_operational_label_only", "awaiting_label_review")})
     registrations_by_registry = Counter()
+    catalog_claims = set()
     revisions = set()
     seen = set()
     upstream = {}
@@ -137,6 +313,8 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
     projected_current_full = {}
     projected_current_tail = {}
     unregistered_origins = set()
+    unregistered_rows = []
+    linked_checks, linked_verified = linked_project_checks(root)
     with snapshot.open() as stream:
         for line in stream:
             package = json.loads(line)
@@ -160,12 +338,23 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
             hosts[kind][host] += 1
             unresolved = kind == "unregistered" and (package.get("source_authority") or {}).get("status") == "unresolved"
             coverage["unresolved_source_uuids"] += unresolved
+            origin = (package["repository"] or "").rstrip("/").removesuffix(".git")
+            for linked_host, linked_repository in linked_verified.pop(uuid, ()):
+                outcome = "source_unresolved" if unresolved or not origin else (
+                    "same_source" if linked_repository == origin else "cataloged_with_different_source")
+                linked_checks[linked_host]["catalog_outcomes"][outcome] += 1
             if (kind == "unregistered" and not unresolved
                     and (origin := public_url(package.get("repository")))):
-                unregistered_origins.add(origin.rstrip("/").removesuffix(".git"))
+                origin = origin.rstrip("/").removesuffix(".git")
+                unregistered_origins.add(origin)
+                forge = package.get("forge") or {}
+                revision = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid")
+                revision = revision or (package.get("project_declarations") or {}).get("revision")
+                unregistered_rows.append((uuid, origin, package.get("subdir"), revision))
             topical = [label for label in package.get("labels", []) if label["subcategory"] != "Binary artifacts"]
             coverage["uuids_with_purpose_labels"] += bool(topical)
             reviewed = reviewed_purpose_pairs(package)
+            label_review[label_review_disposition(package, reviewed)] += 1
             coverage["uuids_with_first_reviewed_purpose"] += bool(reviewed)
             coverage["uuids_with_multiple_reviewed_purposes"] += len(reviewed) > 1
             coverage["uuids_awaiting_first_reviewed_purpose"] += not reviewed
@@ -179,6 +368,7 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
             for registration in registrations:
                 registry = registration["registry"]
                 registrations_by_registry[registry["uuid"]] += 1
+                catalog_claims.add((uuid, registry["uuid"], registry["sha256"]))
                 revisions.add((registry["uuid"], registry["archive"], registry["sha256"]))
             coverage[f"{kind}_forge"] += bool(package.get("forge"))
             coverage[f"{kind}_readme"] += bool(package.get("readme"))
@@ -231,14 +421,19 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                     report["matched_historical"] += 1
                 report["publisher_identity_conflicts"] += "publisher_identity_conflict" in evidence
 
+    for origins in linked_verified.values():
+        for host, _ in origins:
+            linked_checks[host]["catalog_outcomes"]["not_in_catalog"] += 1
+
     mirror = Counter()
+    verified_bare = bare_mirror_checker()
     registered_origins = set(repository_urls(inventory))
     for url in registered_origins:
         host = urlsplit(url).hostname
         path = root / "repos" / (sha256(url.encode()).hexdigest() + ".git")
         mirror[host, "eligible"] += 1
         # The mirror worker publishes this exact directory name only after fsck succeeds.
-        mirror[host, "verified_bare"] += int((path / "HEAD").is_file() and (path / "objects").is_dir())
+        mirror[host, "verified_bare"] += int(verified_bare(path))
 
     results = root / "build-census" / f"julia-{julia}"
     history = receipt_history(results)
@@ -251,6 +446,7 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
         if receipt["status"] == "verified_exact_tree" and receipt_archive_path(path.parent.parent, receipt):
             recovered.add((receipt["uuid"], receipt["version"], receipt["tree"]))
     discovery = {}
+    partition_checks = []
     reconciliation = {row["partition"] for row in json.loads(PRIOR_GITHUB_SHORTFALLS.read_text())}
     for path in (root / "raw/discovery/coverage").glob("*.json"):
         receipt = json.loads(path.read_text())
@@ -272,6 +468,20 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
             if pages:
                 complete, counts = repository_page_counts(pages)
                 status = "pages_observed" if complete else "repository_count_mismatch"
+        if not status.startswith("split"):
+            checked_at = receipt["observed_at"]
+            weekly_status = status
+            if source == "github" and receipt.get("expected_pages"):
+                raw = path.parent.parent
+                first = raw / f"{partition}-1.json"
+                last = raw / f"{partition}-{receipt['expected_pages']}.json"
+                checked_at = min((probe.stat().st_mtime if probe.is_file() else 0) for probe in (first, last))
+                weekly = root / "maintenance/weekly-github" / path.name
+                if weekly.is_file():
+                    check = json.loads(weekly.read_bytes())
+                    if check["attempted_at"] > checked_at:
+                        checked_at, weekly_status = check["attempted_at"], check["status"]
+            partition_checks.append((source, weekly_status, checked_at))
         current["partitions"][status] += 1
         current["last_observed_at"] = max(current["last_observed_at"], receipt["observed_at"])
         if status.startswith("http_"):
@@ -322,7 +532,7 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
     unregistered_histories = 0
     for origin in unregistered_origins:
         key = sha256(origin.encode()).hexdigest() + ".git"
-        unregistered_histories += any((path / "HEAD").is_file() and (path / "objects").is_dir()
+        unregistered_histories += any(verified_bare(path)
                                       for path in (root / "repos" / key, tranche_path.parent / key))
     unregistered = {}
     if tranche_path.is_file():
@@ -418,20 +628,31 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
         archived_only = [reviewed_archived_origin(row)
                          for uuid, leads in staged_rows(root, "archived_origins").items() if uuid not in seen
                          for row in leads if row["relationship"] == "current_publisher_unavailable"]
+    campaign = root / "build-census/campaign-1377zzzs/latest.json"
+    census = json.loads(campaign.read_bytes()) if campaign.is_file() else {}
+    if census.get("registry_generation") != active:
+        census = {}
+    observed_at = datetime.now(timezone.utc)
     return {
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "observed_at": observed_at.isoformat(),
+        "weekly_reconciliation": reconciliation_window(source_checks, partition_checks, observed_at),
         "catalog_uuids": len(seen),
         "archived_only_projects": archived_only,
         "packages_by_host": hosts,
         "registry_identities": len(registrations_by_registry),
+        "registry_reconciliation": registry_catalog_reconciliation(
+            root / "registry-current" / active / "registry.jsonl", catalog_claims) if active else None,
         "registry_refresh": {"active_generation": active, "sources": source_checks,
                              "outcomes": Counter(row["outcome"] for row in source_checks.values())},
         "registry_revisions": [{"uuid": uuid, "archive": archive, "sha256": checksum,
                                 "packages": registrations_by_registry[uuid]}
                                for uuid, archive, checksum in sorted(revisions)],
         "evidence_coverage": coverage,
+        "label_review": dict(label_review),
+        "label_review_sample": label_review_sample(),
         "discovery": discovery,
         "linked_discovery": linked_discovery(root),
+        "linked_project_checks": linked_checks,
         "pkgeval": list(upstream.values()),
         "mirror": {"inventory": inventory.name, "eligible": sum(value for (_, key), value in mirror.items() if key == "eligible"),
                    "verified_bare": sum(value for (_, key), value in mirror.items() if key == "verified_bare"),
@@ -439,10 +660,12 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                    "release_recovery_outcomes": recovery_outcomes, "unregistered_tranche": unregistered,
                    "registered_plan": measured_plan,
                    "unregistered_eligible": len(unregistered_origins), "unregistered_verified_bare": unregistered_histories,
+                   "unregistered_latest_by_host": unregistered_tree_coverage(
+                       root, (row for row in unregistered_rows if row[1] in unregistered_origins), verified_bare),
                    "sandia_free_bytes": shutil.disk_usage(root).free, "sandia_floor_bytes": FLOOR,
                    "by_host": {host: {key: mirror[host, key] for key in ("eligible", "verified_bare")}
                                for host in sorted({host for host, _ in mirror})}},
-        "build": {"queue": queue.name, "julia": julia, "counts": build, "first_tranche": tranche,
+        "build": {"queue": queue.name, "julia": julia, "counts": build, "first_tranche": tranche, "census": census,
                   "production_admission": "scoped_general" if general else "waiting_for_verified_offline_inputs",
                   "offline_general": general, "offline_full": full_progress, "offline_current_full": current_full,
                   "alternate_preflight": alternate_preflight,

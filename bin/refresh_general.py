@@ -276,15 +276,20 @@ def refresh_general(root, *, replay=None, probe_only=False):
         return current
     if generation.joinpath("ready").is_file():
         active = fingerprint
-    elif (replay or not julia_count()) and shutil.disk_usage(root).free >= STOP_AT:
+    elif shutil.disk_usage(root).free >= STOP_AT and all((raw / name).is_file() for name in archives.values()):
         generation.mkdir(parents=True, exist_ok=True)
         census = generation / "registry.jsonl"
-        general_archive = archives[GENERAL_UUID]
-        subprocess.run([sys.executable, SCRIPTS / "registry_census.py", "--production", "--output", census,
-                        raw / general_archive, *(raw / name for uuid, name in archives.items() if uuid != GENERAL_UUID)],
-                       check=True)
-        if inventory_archives(census) != archives:
-            raise ValueError("Prepared generation has missing or unexpected registry archives")
+        inventory_ready = generation / "inventory-ready"
+        if not (census.is_file() and inventory_ready.is_file()):
+            staged = generation / "registry-staged.jsonl"
+            general_archive = archives[GENERAL_UUID]
+            subprocess.run([sys.executable, SCRIPTS / "registry_census.py", "--production", "--output", staged,
+                            raw / general_archive, *(raw / name for uuid, name in archives.items() if uuid != GENERAL_UUID)],
+                           check=True)
+            if inventory_archives(staged) != archives:
+                raise ValueError("Prepared generation has missing or unexpected registry archives")
+            staged.replace(census)
+            inventory_ready.touch()
         environment = dict(os.environ, JULIA_DEPOT_PATH=str(root / "depot"), JULIA_NUM_PRECOMPILE_TASKS="1",
                            JULIA_PKG_GC_AUTO="false")
         with (root / "build-census/census.lock").open("a") as lock:
@@ -292,7 +297,8 @@ def refresh_general(root, *, replay=None, probe_only=False):
                 fcntl.flock(lock, fcntl.LOCK_EX | (0 if replay else fcntl.LOCK_NB))
             except BlockingIOError:
                 return current
-            if not julia_count():
+            # Reserve a Julia slot under the shared census lock before promoting the queue.
+            if julia_count() < 2:
                 subprocess.run([root / "toolchains/julia-1.13.5/bin/julia", f"--project={SCRIPTS.parent}", "--threads=1",
                                 "--startup-file=no", "--compiled-modules=existing", SCRIPTS / "latest_dependency_edges.jl",
                                 census, generation / "dependencies.tsv", generation / "build.tsv"], env=environment,

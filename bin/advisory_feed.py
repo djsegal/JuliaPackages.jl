@@ -23,6 +23,7 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 ADVISORY = re.compile(r"JLSEC-(\d{4})-[0-9]+")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,62}")
 MAX_ARCHIVE = 12_000_000
+MATCH_SCHEMA = 2
 
 
 def download(url, limit):
@@ -96,8 +97,22 @@ def package_index(census):
 
 def prepare(archive, revision, census, query_path):
     packages = package_index(census)
+    names = defaultdict(list)
+    for uuid, registry in packages.items():
+        names[registry["name"]].append(uuid)
     rows, relationships = {}, []
     counts = Counter()
+
+    def package_row(uuid):
+        registry = packages[uuid]
+        if uuid not in rows:
+            rows[uuid] = dict(name=registry["name"], registry=GENERAL, advisories={}, withdrawn={},
+                              unclassified={}, identity_review={},
+                              releases={version: {"tree": value["git-tree-sha1"], "advisory_ids": []}
+                                        for version, value in registry["versions"].items()
+                                        if VERSION.fullmatch(version) and COMMIT.fullmatch(value.get("git-tree-sha1", ""))})
+        return rows[uuid]
+
     with query_path.open("w") as query_file:
         for advisory, source in records(archive, revision):
             counts["feed_records"] += 1
@@ -112,13 +127,16 @@ def prepare(archive, revision, census, query_path):
                 if (identity["ecosystem"] != "Julia" or purl.scheme != "pkg"
                         or purl.path != f"julia/{name}" or not registry or registry["name"] != name):
                     counts["unmatched_identity"] += 1
+                    if identity["ecosystem"] == "Julia" and not advisory.get("withdrawn"):
+                        candidates = set(names[name]) | (set(uuids) & packages.keys())
+                        for candidate in sorted(candidates):
+                            package_row(candidate)["identity_review"][advisory["id"]] = {
+                                "source": source, "claimed_name": name, "claimed_uuids": uuids,
+                                "reason": "Julia advisory name and UUID could not both be confirmed",
+                            }
+                            counts["identity_review_candidates"] += 1
                     continue
-                if uuid not in rows:
-                    rows[uuid] = dict(name=name, registry=GENERAL, advisories={}, withdrawn={}, unclassified={},
-                                      releases={version: {"tree": value["git-tree-sha1"], "advisory_ids": []}
-                                                for version, value in registry["versions"].items()
-                                                if VERSION.fullmatch(version) and COMMIT.fullmatch(value.get("git-tree-sha1", ""))})
-                row = rows[uuid]
+                row = package_row(uuid)
                 identifier = advisory["id"]
                 if advisory.get("withdrawn"):
                     row["withdrawn"][identifier] = {"source": source, "withdrawn": advisory["withdrawn"]}
@@ -185,7 +203,8 @@ def refresh(root, generation, census, *, local_archive=None, revision=None):
     revision = revision or prior["source_revision"]
     if not COMMIT.fullmatch(revision):
         raise ValueError("Expected an immutable official advisory revision")
-    if prior.get("source_revision") == revision and prior.get("registry_generation") == generation:
+    if (prior.get("source_revision") == revision and prior.get("registry_generation") == generation
+            and prior.get("match_schema") == MATCH_SCHEMA):
         if checked:
             write_json(pointer, {**prior, "checked_at": now.isoformat()})
         return prior
@@ -217,10 +236,13 @@ def refresh(root, generation, census, *, local_archive=None, revision=None):
         for release in row["releases"].values():
             release["advisory_ids"] = sorted(set(release["advisory_ids"]))
     projection = folder / f"{revision}-{generation}.json"
+    if projection.is_file():
+        projection = folder / f"{revision}-{generation}-v{MATCH_SCHEMA}.json"
     observed_at = now.isoformat()
     metadata = dict(source=f"{ORIGIN}/tree/{revision}", source_revision=revision, feed_sha256=digest,
                     registry_generation=generation, observed_at=observed_at,
-                    counts=dict(counts), package_count=len(rows), match_seconds=round(monotonic() - start, 3))
+                    counts=dict(counts), package_count=len(rows), match_seconds=round(monotonic() - start, 3),
+                    match_schema=MATCH_SCHEMA)
     if archive != retained:
         archive.replace(retained)
     write_json(projection, {**metadata, "packages": rows})
@@ -232,5 +254,5 @@ def projection_path(root):
     pointer = root / "raw/julia-advisories/current.json"
     if pointer.is_file():
         name = json.loads(pointer.read_text())["projection"]
-        if re.fullmatch(r"[a-f0-9]{40}-[a-f0-9]{64}\.json", name):
+        if re.fullmatch(r"[a-f0-9]{40}-[a-f0-9]{64}(?:-v[0-9]+)?\.json", name):
             return pointer.parent / name

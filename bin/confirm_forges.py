@@ -210,28 +210,43 @@ def gitlab_pinned_blobs(slug, revision, paths):
     return blobs
 
 
-def build_record(forge, repository, remote, known_paths=None):
+def repository_endpoint(forge, repository):
     slug = urlsplit(repository).path[1:]
-    archive = remote.get("archive_origin_lead")
-    if archive:
-        project_url = (f"https://gitlab.com/api/v4/projects/{quote(slug, safe='')}" if forge == "gitlab"
-                       else f"https://codeberg.org/api/v1/repos/{quote(slug, safe='/')}")
-        remote, _ = request_json(project_url)
-        if forge_url(remote.get("web_url") or remote["html_url"]) != repository or not (
-            remote.get("visibility") == "public" if forge == "gitlab" else remote.get("private") is False
-        ):
-            return {"candidate": repository, "status": "archive_origin_not_public"}
     if forge == "gitlab":
-        project = quote(slug, safe="")
-        endpoint = f"https://gitlab.com/api/v4/projects/{project}/repository"
+        return f"https://gitlab.com/api/v4/projects/{quote(slug, safe='')}/repository"
+    return f"https://codeberg.org/api/v1/repos/{quote(slug, safe='/')}"
+
+
+def publisher_head(forge, endpoint):
+    if forge == "gitlab":
         head, _ = request_json(endpoint + "/commits/HEAD")
         revision = head["id"]
     else:
-        endpoint = f"https://codeberg.org/api/v1/repos/{quote(slug, safe='/')}"
         heads, _ = request_json(endpoint + "/commits?limit=1")
         revision = heads[0]["sha"]
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("invalid_commit")
+    return revision
+
+
+def public_project(forge, repository, endpoint):
+    project_url = endpoint.removesuffix("/repository") if forge == "gitlab" else endpoint
+    remote, _ = request_json(project_url)
+    if forge_url(remote.get("web_url") or remote["html_url"]) == repository and (
+        remote.get("visibility") == "public" if forge == "gitlab" else remote.get("private") is False
+    ):
+        return remote
+
+
+def build_record(forge, repository, remote, known_paths=None, *, revision=None):
+    slug = urlsplit(repository).path[1:]
+    endpoint = repository_endpoint(forge, repository)
+    archive = remote.get("archive_origin_lead")
+    if archive:
+        remote = public_project(forge, repository, endpoint)
+        if not remote:
+            return {"candidate": repository, "status": "archive_origin_not_public"}
+    revision = revision or publisher_head(forge, endpoint)
     result = {"candidate": repository, "revision": revision}
     project_paths = ("JuliaProject.toml", "Project.toml")
     pinned_blobs = {}
@@ -305,19 +320,88 @@ def build_record(forge, repository, remote, known_paths=None):
                        "defaultBranchRef": {"target": {"oid": revision}}})
 
 
+def recheck_publishers(forge, discovery, cache, catalog_candidates, now, limit=2):
+    ledger = discovery / f"{forge}.publisher-checks.json"
+    previous = json.loads(ledger.read_text()) if ledger.is_file() else {}
+    due = []
+    for package in catalog_candidates:
+        origin = package["repository"]
+        target = cache / f'{sha256(origin.encode()).hexdigest()}.json'
+        if not target.is_file():
+            continue
+        stored = json.loads(target.read_text())
+        if (stored.get("status"), stored.get("uuid"), stored.get("name"), stored.get("revision")) != (
+                "verified", package["uuid"], package["name"], package["project_declarations"]["revision"]):
+            continue
+        checked = max(previous.get(origin, {}).get("checked", 0), target.stat().st_mtime)
+        if now - checked >= 86400:
+            due.append((checked, origin, target, stored))
+    if not due:
+        return {}, 0
+
+    counts = Counter()
+    retry = 0
+    for _, origin, target, stored in sorted(due, key=lambda item: item[:2])[:limit]:
+        endpoint = repository_endpoint(forge, origin)
+        try:
+            revision = publisher_head(forge, endpoint)
+            status = "unchanged"
+            if revision != stored["revision"]:
+                remote = public_project(forge, origin, endpoint)
+                status = "origin_unavailable"
+                if remote:
+                    remote["linked_sources"] = stored.get("discovery_sources", [])
+                    updated = build_record(forge, origin, remote, revision=revision)
+                    status = updated["status"]
+                    if status == "verified":
+                        if (updated["uuid"], updated["name"]) == (stored["uuid"], stored["name"]):
+                            updated["publisher_head_rechecked"] = True
+                            save(target, updated)
+                            status = "updated"
+                        else:
+                            status = "identity_changed"
+        except HTTPError as error:
+            status = f"http_{error.code}"
+            if error.code == 429:
+                retry = retry_at(error, time.time())
+            elif error.code in {401, 403}:
+                retry = time.time() + 86400
+        except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+            status = type(error).__name__
+        previous[origin] = {"status": status, "checked": time.time()}
+        counts[status] += 1
+        if retry:
+            break
+    save(ledger, previous)
+    return dict(counts), retry
+
+
 def run(forge, discovery, cache, catalog, limit):
     cache.mkdir(parents=True, exist_ok=True)
     state_path = discovery / f"{forge}.verify-retry"
     now = time.time()
     retry = float(state_path.read_text()) if state_path.exists() else 0
     known_origins, known_uuids = set(), set()
+    recheck = []
     with catalog.open() as stream:
         for record in map(json.loads, stream):
             known_uuids.add(record["uuid"])
             if repository := record.get("repository"):
                 known_origins.add(repository.removesuffix(".git").casefold())
+                declaration = record.get("project_declarations") or {}
+                if (record.get("status") == "verified" and not record.get("registrations") and not record.get("subdir")
+                        and not record.get("source_authority") and exact_forge_root(repository) == repository
+                        and urlsplit(repository).hostname == HOSTS[forge] and declaration.get("verification") in {
+                            "verified_pinned_forge_blobs", "verified_archive_pinned_blobs_at_live_publisher_head"}):
+                    recheck.append(record)
     archive_cooldowns = [discovery / f"{forge}.retry", discovery / f"{forge}.language-retry"]
     archive_allowed = all(not path.is_file() or float(path.read_text()) <= now for path in archive_cooldowns)
+    refreshed = {}
+    if archive_allowed and now >= retry:
+        refreshed, delay = recheck_publishers(forge, discovery, cache, recheck, now)
+        if delay:
+            retry = delay
+            save(state_path, retry)
     counts = Counter()
     queue = []
     for origin, row in candidate_rows(forge, discovery).items():
@@ -384,7 +468,8 @@ def run(forge, discovery, cache, catalog, limit):
             save(target, record)
             attempted += 1
     counts["pending"] = len(queue) - attempted
-    return {"counts": dict(counts), "attempted": attempted, "retry_at": retry if retry > now else None}
+    return {"counts": dict(counts), "attempted": attempted, "known_publishers": refreshed,
+            "retry_at": retry if retry > now else None}
 
 
 if __name__ == "__main__":

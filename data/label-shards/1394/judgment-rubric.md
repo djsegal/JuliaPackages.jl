@@ -1,0 +1,8 @@
+
+## Evidence required for each pair
+
+Cite a line that directly names or describes what the user can do with this package. The package name, repository topic, import, dependency, declaration, incidental example, bundled output plot, and research paper title alone are insufficient. Apply this rule to primary and additional pairs. If two pairs would describe the same use, keep the most specific taxonomy pair. Keep multiple pairs when the cited evidence establishes distinct user capabilities. Order the strongest and most central pair first.
+
+- Engineering / Simulation requires an explicit user-facing capability to run a computational model of a system or experiment and observe its behavior. Numerical building blocks, optimization, sample generation, model examples, and the fact that code is used in a simulator do not qualify on their own.
+- Visualization / Scientific graphics requires an explicit user-facing capability to create scientific plots or figures. A program's built-in plot of its own results, a plot in a README example, or a plotting dependency alone does not qualify. Specific graph, geographic, interactive, animation, or rendering uses take their specific pair when the same citation establishes only that use.
+- Algorithms and data structures / Data structures requires a reusable container, index, or manipulation API that users can use as a data structure in their own code. A data structure used internally, a domain-specific type, or a data format alone does not qualify. An array representation documented for its own use takes Array representations when that is the supported capability.

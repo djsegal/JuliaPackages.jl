@@ -25,11 +25,24 @@ GENERAL = "23338594-aafe-5451-b93e-139f81909106"
 RETRY_SECONDS = 86400
 
 
-def julia_count():
-    result = subprocess.run(["pgrep", "-x", "julia"], capture_output=True, text=True)
+def julia_count(*, excluding_children_of=()):
+    running = julia_pids()
+    if excluding_children_of:
+        drivers = julia_pids(excluding_children_of)
+        running -= drivers
+        if drivers:
+            running -= julia_pids(drivers)
+    return len(running)
+
+
+def julia_pids(parents=()):
+    command = ["pgrep", "-x"]
+    if parents:
+        command.extend(["-P", ",".join(map(str, parents))])
+    result = subprocess.run([*command, "julia"], capture_output=True, text=True)
     if result.returncode not in (0, 1):
         raise RuntimeError("Unable to count running Julia processes")
-    return len(result.stdout.splitlines())
+    return set(result.stdout.splitlines())
 
 
 def jobs(queue):
@@ -181,6 +194,10 @@ def prepare_registries(root, depot, registries, shared):
         partial.rename(target)
 
 
+class AllocationError(Exception):
+    """Disk usage could not be measured safely."""
+
+
 def allocated_bytes(*paths):
     command = ["du", "-sk", *map(str, paths)]
     environment = {**os.environ, "LC_ALL": "C"}
@@ -188,19 +205,28 @@ def allocated_bytes(*paths):
     for attempt in range(3):
         try:
             measurement = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
+            output = measurement.stdout
         except subprocess.CalledProcessError as error:
-            diagnostics = error.stderr.splitlines() if error.stderr else []
-            transient = diagnostics and all(
-                line.endswith(": Interrupted system call")
-                or (line.startswith(descendants) and line.endswith(": No such file or directory"))
-                for line in diagnostics
-            )
-            if error.returncode != 1 or not transient or attempt == 2:
-                if error.stderr:
-                    error.add_note(error.stderr.strip())
-                raise
-        else:
-            return sum(int(line.split(maxsplit=1)[0]) * 1024 for line in measurement.stdout.splitlines())
+            diagnostics = (error.stderr or "").splitlines()
+            if error.returncode == 1 and diagnostics and all(
+                    line.startswith(descendants) and line.endswith(": No such file or directory")
+                    for line in diagnostics):
+                output = error.stdout
+            elif (error.returncode == 1 and diagnostics and
+                  all(line.endswith(": Interrupted system call") for line in diagnostics) and attempt < 2):
+                continue
+            else:
+                raise AllocationError(error.stderr.strip() if error.stderr else str(error)) from error
+        except (OSError, UnicodeError) as error:
+            raise AllocationError(str(error)) from error
+        try:
+            totals = [int(line.split(maxsplit=1)[0]) for line in output.splitlines()]
+            if len(totals) != len(paths) or any(total < 0 for total in totals):
+                raise ValueError("Missing or invalid disk usage totals")
+            return sum(totals) * 1024
+        except (ValueError, IndexError, AttributeError) as error:
+            raise AllocationError(str(error)) from error
+
 
 def record_first_tranche(path, tranche, result, elapsed, storage_paths):
     row = json.loads(result.read_text())
@@ -252,6 +278,11 @@ def main():
             parser.exit(0, "Waiting for the mirror pass to finish\n")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.julia_version):
         parser.error("--julia-version must be a stable Julia release")
+    if (args.wait_for_mirror and args.julia_version == "1.13.5"
+            and root == Path("${JULIAPACKAGES_DATA}")
+            and (root / "build-census/campaign-1377zzzs/enabled").is_file()):
+        from census_campaign import run_campaign
+        return run_campaign(root)
     # The reviewed offline pilot is separate. Neither legacy execution switch
     # proves that a production target has a sealed, complete offline input.
     parser.exit(0, "Census admission closed: verified offline production inputs required\n")

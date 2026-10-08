@@ -45,6 +45,9 @@ EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzj/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzk/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzl/staged-inputs.json")
 EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "1377zzzm/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "publisher-readme-casing/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "owner-publisher-readme-descriptions/staged-inputs.json")
+EDITORIAL_MANIFESTS.append(MANIFEST.parents[1] / "owner-cross-forge-readmes/staged-inputs.json")
 RELEASE_GROUPS = ("licenses", "release_purpose", "reviewed_readme_locators", "release_source_reviews", "citation_metadata")
 DISCOVERY_GROUPS = ("release_descriptions", "legacy_binary", "local_topics", "publisher_readmes")
 SCOPE_GROUPS = ("scope_reviews", "release_topics", "release_summaries")
@@ -288,6 +291,32 @@ def match_license_files(bare, fields, observations):
     return count
 
 
+def reviewed_current_readme(record, evidence):
+    readme = record.get("readme") or {}
+    original, current = evidence.get("source"), readme.get("source")
+    blob = readme.get("oid")
+    if not original or not current or evidence.get("revision") != blob:
+        return None
+    if original == current:
+        return evidence
+    publisher = record.get("repository") or ""
+    subdir = record.get("subdir") or ""
+    if (record.get("status") != "verified" or any(record.get(field) for field in (
+            "registrations", "stdlib", "readme_source_conflict", "source_authority"))
+            or not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", publisher)
+            or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", blob or "")
+            or any(part in {".", "..", ".git"} for part in subdir.split("/"))):
+        return None
+    path = (quote(subdir, safe="/") + "/" if subdir else "") + "README.md"
+    prefix = f"{publisher}/blob/"
+    old = re.fullmatch(re.escape(prefix)+r"([a-f0-9]{%d})/" % len(blob)+re.escape(path), original)
+    commit = readme.get("revision") or ""
+    if (old and re.fullmatch(r"[a-f0-9]{%d}" % len(blob), commit)
+            and current == f"{prefix}{commit}/{path}"
+            and ((record.get("forge") or {}).get("defaultBranchRef") or {}).get("target", {}).get("oid") == commit):
+        return {**evidence, "source": current, "reviewed_source": original}
+
+
 def add_topics(record, reviewed):
     readme = record.get("readme") or {}
     pairs = {(label["category"], label["subcategory"]) for label in record.get("labels", [])
@@ -307,6 +336,8 @@ def add_topics(record, reviewed):
                         or (record.get("project_blob") or declarations.get("project_blob")) != row["project_blob"]
                         or (record.get("module_oid") or (declarations.get("module") or {}).get("blob")) != row["module_oid"]):
                     continue
+            if label["method"] == "reviewed_package_purpose_1377_discovery":
+                label = reviewed_current_readme(record, label) or label
             pair = label["category"], label["subcategory"]
             source = label["source"], label["revision"]
             description = record.get("description_evidence") or {}

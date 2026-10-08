@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import fcntl
 import gzip
-from hashlib import sha1, sha256
+from hashlib import file_digest, sha1, sha256
 import io
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ from uuid import UUID
 from binary_artifacts import WRAPPER, WRAPPERS, source_evidence
 from build_census import jobs
 from registry_census import public_url, registry_repository, reviewed_origins
-from storage_guard import STOP_AT
+from mirror_repositories import MIRROR_FLOOR
 
 
 COMPRESSED_LIMIT = 16 * 1024**2
@@ -30,10 +30,15 @@ REVIEWED_LOCAL_LIMIT = 24 * 1024**2
 REVIEWED_LOCAL_CUSTODY = "reviewed_local_bare_mirror_24_mib"
 REVIEWED_SERVER_LIMIT = 20_000_000
 REVIEWED_SERVER_CUSTODY = "reviewed_package_server_20_mb"
+REVIEWED_LARGE_CUSTODY = "reviewed_exact_large_gzip"
+REVIEWED_LARGE_WIRE_LIMIT = 768 * 1024**2
+REVIEWED_LARGE_TREE_LIMIT = 1024**3
 REVIEWED_ARCHIVES = Path(__file__).resolve().parents[1] / "docs/evidence/1377zzc/archive-inputs.json"
 PUBLISHER_ARCHIVES = tuple(REVIEWED_ARCHIVES.parents[1] / lane / "publisher-archive-inputs.json"
-                           for lane in ("1377zzzh", "1377zzzi", "1377zzzk", "1377zzzl", "1377zzzm", "1377zzzn"))
+                           for lane in ("1377zzzh", "1377zzzi", "1377zzzk", "1377zzzl", "1377zzzm",
+                                        "1377zzzn", "mirror1393"))
 PUBLISHER_FORGE_ARCHIVE = "verified_publisher_forge_archive"
+PUBLISHER_GIT_TREE = "verified_publisher_git_tree"
 TREE_LIMIT = 128 * 1024**2
 JLL_MANIFEST_LIMIT = 16 * 1024**2
 ARCHIVE_LIMIT_OUTCOMES = {"compressed_size_limit", "uncompressed_size_limit", "member_limit", "unsupported_member"}
@@ -50,6 +55,16 @@ def archive_path(store, tree, codec=None):
         return gzip_path
     zstd_path = store / f"{tree}.tar.zst"
     return zstd_path if codec == "zstd" or zstd_path.is_file() else gzip_path
+
+
+def reviewed_large_size(receipt):
+    if (receipt.get("custody_bound") == REVIEWED_LARGE_CUSTODY
+            and receipt.get("status") == "verified_exact_tree" and receipt.get("archive_codec") == "gzip"
+            and receipt.get("acquisition") in {"verified_public_archive", "verified_large_publisher_archive"}
+            and type(receipt.get("archive_bytes")) is int
+            and COMPRESSED_LIMIT < receipt["archive_bytes"] <= REVIEWED_LARGE_WIRE_LIMIT):
+        return receipt["archive_bytes"]
+    return 0
 
 
 def receipt_limit(receipt):
@@ -75,15 +90,16 @@ def receipt_archive_path(store, receipt):
     if not re.fullmatch(r"[a-f0-9]{40}", tree) or codec not in {"gzip", "zstd"}:
         return None
     path = archive_path(store, tree, codec)
-    if path.is_file() and path.stat().st_size <= receipt_limit(receipt):
-        if receipt_limit(receipt) == COMPRESSED_LIMIT or path.stat().st_size == receipt["archive_bytes"]:
+    limit = reviewed_large_size(receipt) or receipt_limit(receipt)
+    if path.is_file() and path.stat().st_size <= limit:
+        if limit == COMPRESSED_LIMIT or path.stat().st_size == receipt["archive_bytes"]:
             return path
     return None
 
 
 def receipt_archive(store, receipt):
     path = receipt_archive_path(store, receipt)
-    if path:
+    if path and not reviewed_large_size(receipt):
         limit = receipt_limit(receipt)
         with path.open("rb") as stream:
             body = stream.read(limit + 1)
@@ -122,41 +138,49 @@ def archive_tree(body):
 
 
 def tar_tree(data):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        return archive_member_tree(archive)
+
+
+def archive_member_tree(archive):
     directories = {(): {}}
     count = 0
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-        for member in archive:
-            count += 1
-            if count > 100_000:
-                raise ValueError("member_limit")
-            name = member.name
-            while name.startswith("./"):
-                name = name[2:]
-            if name in {"", "."} and member.isdir():
-                continue
-            parts = tuple(part.encode("utf-8", "surrogateescape") for part in name.split("/"))
-            if any(part in {b"", b".", b"..", b".git"} or b"\0" in part for part in parts):
-                raise ValueError("invalid_path")
-            for depth, part in enumerate(parts):
-                parent = directories.setdefault(parts[:depth], {})
-                if depth < len(parts) - 1 or member.isdir():
-                    if parent.get(part, (b"40000",))[0] != b"40000":
-                        raise ValueError("conflicting_paths")
-                    parent[part] = (b"40000", parts[:depth + 1])
-                    directories.setdefault(parts[:depth + 1], {})
-            if member.isdir():
-                continue
-            if parts[-1] in parent:
-                raise ValueError("conflicting_paths")
-            if member.issym():
-                mode = b"120000"
-                value = member.linkname.encode("utf-8", "surrogateescape")
-            elif member.isfile():
-                mode = b"100755" if member.mode & 0o100 else b"100644"
-                value = archive.extractfile(member).read()
-            else:
-                raise ValueError("unsupported_member")
-            parent[parts[-1]] = (mode, git_object(b"blob", value))
+    for member in archive:
+        count += 1
+        if count > 100_000:
+            raise ValueError("member_limit")
+        name = member.name
+        while name.startswith("./"):
+            name = name[2:]
+        if name in {"", "."} and member.isdir():
+            continue
+        parts = tuple(part.encode("utf-8", "surrogateescape") for part in name.split("/"))
+        if any(part in {b"", b".", b"..", b".git"} or b"\0" in part for part in parts):
+            raise ValueError("invalid_path")
+        for depth, part in enumerate(parts):
+            parent = directories.setdefault(parts[:depth], {})
+            if depth < len(parts) - 1 or member.isdir():
+                if parent.get(part, (b"40000",))[0] != b"40000":
+                    raise ValueError("conflicting_paths")
+                parent[part] = (b"40000", parts[:depth + 1])
+                directories.setdefault(parts[:depth + 1], {})
+        if member.isdir():
+            continue
+        if parts[-1] in parent:
+            raise ValueError("conflicting_paths")
+        if member.issym():
+            mode = b"120000"
+            value = git_object(b"blob", member.linkname.encode("utf-8", "surrogateescape"))
+        elif member.isfile():
+            mode = b"100755" if member.mode & 0o100 else b"100644"
+            digest = sha1(f"blob {member.size}\0".encode())
+            with archive.extractfile(member) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            value = digest.digest()
+        else:
+            raise ValueError("unsupported_member")
+        parent[parts[-1]] = (mode, value)
 
     trees = {}
     for path in sorted(directories, key=len, reverse=True):
@@ -171,6 +195,30 @@ def tar_tree(data):
         if content or not path:
             trees[path] = git_object(b"tree", content)
     return trees[()].hex()
+
+
+class BoundedArchiveReader:
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.limit = limit
+        self.consumed = 0
+
+    def read(self, size):
+        block = self.stream.read(min(size, self.limit - self.consumed + 1))
+        self.consumed += len(block)
+        if self.consumed > self.limit:
+            raise ValueError("archive_size_limit")
+        return block
+
+
+def large_gzip_tree(path):
+    with gzip.open(path, "rb") as source:
+        expanded = BoundedArchiveReader(source, REVIEWED_LARGE_TREE_LIMIT)
+        with tarfile.open(fileobj=expanded, mode="r|", bufsize=1024 * 1024) as archive:
+            tree = archive_member_tree(archive)
+        while expanded.read(1024 * 1024):
+            pass
+        return tree, expanded.consumed
 
 
 def failures(log):
@@ -291,6 +339,8 @@ def fetch(url, expected, target, staged=None, *, staged_limit=COMPRESSED_LIMIT):
 
 
 def cache_readme(root, receipt):
+    if receipt.get("custody_bound") == REVIEWED_LARGE_CUSTODY:
+        return "large_archive_readme_deferred"
     """Cache package-local Markdown only from an archive matching its verification receipt."""
     if receipt["status"] != "verified_exact_tree":
         return "unverified"
@@ -341,6 +391,8 @@ def license_declaration(name, content):
 
 
 def cache_release_fields(root, receipt):
+    if receipt.get("custody_bound") == REVIEWED_LARGE_CUSTODY:
+        return
     if receipt["status"] != "verified_exact_tree":
         return
     uuid = str(UUID(receipt["uuid"]))
@@ -454,10 +506,25 @@ def project_fields(project, path, content):
     fields = {"project": {"path": path, "blob": blob,
                           **{key: project[key] for key in ("compat", "deps", "weakdeps", "extensions")
                              if isinstance(project.get(key), dict)}}}
+    if authors := project_author_names(project.get("authors")):
+        fields["project"]["authors"] = authors
     if apps := app_declarations(project.get("apps")):
         fields["pkg_apps"] = {"executables": apps, "path": path, "blob": blob,
                               "julia_compat": fields["project"].get("compat", {}).get("julia")}
     return fields
+
+
+def project_author_names(entries):
+    if not isinstance(entries, list):
+        return []
+    names = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        name = re.sub(r"\s*<[^<>]*@[^<>]*>\s*$", "", entry).strip()
+        if 0 < len(name) <= 160 and "@" not in name and name.isprintable():
+            names.append(name)
+    return list(dict.fromkeys(names))
 
 
 def cache_oversize_app_declarations(root, receipt):
@@ -550,6 +617,8 @@ def mirror_archive(root, repository, tree, target):
 def exact_archive_project(source, tree, limit=COMPRESSED_LIMIT):
     path, checksum = source
     try:
+        if path.stat().st_size > limit:
+            return None
         with path.open("rb") as stream:
             body = stream.read(limit + 1)
         if len(body) > limit or sha256(body).hexdigest() != checksum or archive_tree(body) != tree:
@@ -679,6 +748,70 @@ def publisher_forge_proof(source, observed, prior, package, registration, versio
                                 "wire_sha256": wire_sha}}
 
 
+def publisher_origins(package, registration):
+    publishers = {normalized_repository(registration["repository"]),
+                  normalized_repository((registration.get("verified_public_origin") or {}).get("repository"))}
+    if (package.get("source_authority") or {}).get("status") != "unresolved":
+        publishers.add(normalized_repository(package.get("repository")))
+        publishers.update(normalized_repository(row.get("repository")) for row in package.get("publisher_observations", ())
+                          if row.get("uuid") == package["uuid"] and row.get("name") == package["name"]
+                          and (row.get("forge") or {}).get("isPrivate") is False)
+    return publishers
+
+
+def publisher_git_tree_proof(source, observed, package, registration, version, tree):
+    origin = normalized_repository(observed.get("source"))
+    if not origin or not origin.startswith("https://") or origin not in publisher_origins(package, registration):
+        return None
+    proof = exact_archive_project(source, tree)
+    if not proof or (proof["uuid"], proof["name"]) != (package["uuid"], package["name"]):
+        return None
+    if proof["project_version"] != version:
+        if proof["project_version"] != version + "-DEV":
+            return None
+        proof.update(status="project_version_dev_suffix", registry_version=version)
+    return {"acquisition": PUBLISHER_GIT_TREE, "source": origin, "publisher_scope": proof,
+            "staged_archive_sha256": source[1]}
+
+
+def install_large_archive(root, source, observed, package, registration, tree, server_url, target):
+    path, digest = source
+    origin = observed.get("source")
+    public_server = origin == server_url
+    if not public_server and (not origin or not origin.startswith("https://")
+                              or normalized_repository(origin) not in publisher_origins(package, registration)):
+        return {"status": "invalid_large_archive_origin"}
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return {"status": "missing_staged_archive"}
+    if size != observed.get("archive_bytes") or not COMPRESSED_LIMIT < size <= REVIEWED_LARGE_WIRE_LIMIT:
+        return {"status": "invalid_large_archive_size"}
+    if shutil.disk_usage(root).free < MIRROR_FLOOR + size:
+        return {"status": "disk_floor"}
+    if target.is_file():
+        with target.open("rb") as stream:
+            if target.stat().st_size != size or file_digest(stream, "sha256").hexdigest() != digest:
+                return {"status": "archive_variant_conflict"}
+    checked = target if target.is_file() else target.with_suffix(".large-partial")
+    try:
+        if checked != target:
+            shutil.copyfile(path, checked)
+        with checked.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != digest:
+                return {"status": "staged_checksum_mismatch"}
+        actual, expanded = large_gzip_tree(checked)
+        if actual != tree:
+            return {"status": "tree_mismatch", "observed_tree": actual}
+        if checked != target:
+            checked.replace(target)
+    except (OSError, EOFError, ValueError, tarfile.TarError):
+        return {"status": "large_archive_unverified"}
+    return {"status": "verified_exact_tree", "archive_sha256": digest, "archive_bytes": size,
+            "archive_tar_bytes": expanded, "archive_codec": "gzip", "custody_bound": REVIEWED_LARGE_CUSTODY,
+            "source": origin, "acquisition": "verified_public_archive" if public_server else "verified_large_publisher_archive"}
+
+
 def run(root, selections, limit, staged=None, *, mirror_fallback=False):
     store = root / "release-trees"
     receipts = store / "receipts"
@@ -690,7 +823,7 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
             return
         attempted = 0
         for package, registration, repository, version, tree, reason in selections:
-            if attempted >= limit or shutil.disk_usage(root).free < STOP_AT:
+            if attempted >= limit or shutil.disk_usage(root).free < MIRROR_FLOOR:
                 break
             uuid = str(UUID(package["uuid"]))
             registry = str(UUID(registration["registry"]["uuid"]))
@@ -700,6 +833,13 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
             key = (uuid, registry, version, tree)
             source, observed = staged[key] if staged is not None else (None, {})
             publisher = None
+            git_tree = None
+            if source and observed.get("acquisition") == PUBLISHER_GIT_TREE:
+                git_tree = publisher_git_tree_proof(source, observed, package, registration, version, tree)
+                if not git_tree:
+                    print(json.dumps({"status": "invalid_publisher_git_tree_proof", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
             if source and observed.get("acquisition") == PUBLISHER_FORGE_ARCHIVE:
                 publisher = publisher_forge_proof(source, observed, prior, package, registration, version, tree, url)
                 if not publisher:
@@ -787,6 +927,8 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
                     attempted += 1
                     continue
                 outcome = {"status": staged_status, "retry_after_days": 30}
+            elif source and observed.get("custody_bound") == REVIEWED_LARGE_CUSTODY:
+                outcome = install_large_archive(root, source, observed, package, registration, tree, url, target)
             else:
                 outcome = prior if prior_miss and staged is None else fetch(
                     url, tree, target, source, staged_limit=staged_limit)
@@ -808,6 +950,12 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
                     attempted += 1
                     continue
                 outcome.update(publisher)
+            if git_tree and outcome["status"] == "verified_exact_tree":
+                if outcome["archive_sha256"] != source[1]:
+                    print(json.dumps({"status": "publisher_archive_variant_unverified", "claim": key}), flush=True)
+                    attempted += 1
+                    continue
+                outcome.update(git_tree)
             if assembled and outcome.get("archive_sha256") == observed["archive_sha256"]:
                 outcome.update(assembled)
             if (source and observed.get("source") == url and observed.get("acquisition") == "verified_public_archive"
@@ -865,7 +1013,7 @@ def run(root, selections, limit, staged=None, *, mirror_fallback=False):
                 continue
             if staged is None or outcome["status"] == "verified_exact_tree" or staged_status in {"http_404", "compressed_size_limit"}:
                 if all(proof["publisher_scope"]["status"] == "matched_release_project"
-                       for proof in (swh, publisher) if proof):
+                       for proof in (swh, publisher, git_tree) if proof):
                     cache_readme(root, result)
                 cache_release_fields(root, result)
                 if mirror_fallback and result["status"] == "compressed_size_limit":
@@ -965,7 +1113,8 @@ def main():
             for path, digest in json.loads(manifest.read_text()).items():
                 if publisher_inputs.setdefault(path, digest) != digest:
                     parser.error(f"Conflicting publisher stage digests: {path}")
-        for checkpoint in ("1377zzd", "1377zzzf", "1377zzzo"):
+        for checkpoint in ("1377zzd", "1377zzzf", "1377zzzo", "owner-radiative-transfer-808d1a2c",
+                           "owner-previously-unobserved-archives"):
             additional = REVIEWED_ARCHIVES.parents[1] / checkpoint / "archive-inputs.json"
             if additional.is_file():
                 reviewed.update(json.loads(additional.read_text()))
@@ -987,8 +1136,10 @@ def main():
                 publisher_expected = None
                 rows = [json.loads(path.read_text()) for path in sorted((store / "receipts").glob("*.json"))]
             for row in rows:
-                if row.get("acquisition") == PUBLISHER_FORGE_ARCHIVE and not publisher_expected:
+                if row.get("acquisition") in {PUBLISHER_FORGE_ARCHIVE, PUBLISHER_GIT_TREE} and not publisher_expected:
                     parser.error("Publisher forge archive requires a reviewed manifest")
+                if row.get("custody_bound") == REVIEWED_LARGE_CUSTODY and not publisher_expected:
+                    parser.error("Large release archive requires a reviewed manifest")
                 row["reviewed_local_stage"] = bool(expected)
                 tree = row.get("tree", "")
                 if row["status"] == "verified_exact_tree" and re.fullmatch(r"[a-f0-9]{40}", tree):
@@ -1004,18 +1155,27 @@ def main():
         run(root, staged_candidates(args.catalog or root / "catalog.jsonl", staged, latest_only=args.stage_latest_only),
             args.limit, staged)
         return
-    if args.cohort:
-        run(root, cohort_candidates(args.catalog or root / "catalog.jsonl", args.cohort), args.limit,
-            mirror_fallback=args.mirror_fallback)
-        return
     if args.backfill_readmes:
         store = root / "release-trees"
+        receipts = store / "receipts"
+        if args.cohort:
+            candidates = cohort_candidates(args.catalog or root / "catalog.jsonl", args.cohort)
+            paths = [receipts / f'{package["uuid"]}-{registration["registry"]["uuid"]}-{tree}.json'
+                     for package, registration, _, _, tree, _ in candidates]
+        else:
+            paths = sorted(receipts.glob("*.json"))
         with (store / "worker.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for path in sorted((store / "receipts").glob("*.json")):
+            for path in paths:
+                if not path.is_file():
+                    continue
                 receipt = json.loads(path.read_text())
                 cache_release_fields(root, receipt)
                 print(json.dumps({"uuid": receipt["uuid"], "tree": receipt["tree"], "result": cache_readme(root, receipt)}))
+        return
+    if args.cohort:
+        run(root, cohort_candidates(args.catalog or root / "catalog.jsonl", args.cohort), args.limit,
+            mirror_fallback=args.mirror_fallback)
         return
     state = json.loads((root / "scheduled-mirror.json").read_text())
     census = root / state.get("inventory", "registry-v3.jsonl")

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Mirror registered public packages after the measured Sandia disk gate opens."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import tempfile
 from time import time
 import shutil
 import subprocess
@@ -13,10 +16,62 @@ from urllib.parse import urlsplit
 from github_catalog import github_repo
 from mirror_activity import observe
 from registry_census import public_url, registry_repository, reviewed_origins
-from storage_guard import FLOOR, STOP_AT, run_guarded
+from storage_guard import STOP_AT, run_guarded
 
 UNKNOWN_BATCH = 4
 UNKNOWN_QUOTA = 128 * 1024**2
+MIRROR_FLOOR = 60_000_000_000
+MIRROR_RESERVE = MIRROR_FLOOR - STOP_AT
+FETCH_DEFERRALS = {"forge_busy", "forge_cooldown", "forge_rate_limited"}
+
+
+def guarded_fetch(command, root, url, timeout, *, log=None, reserve_bytes=0, **kwargs):
+    """Share a public fetch slot and rate-limit cooldown across mirror workers."""
+    host = urlsplit(url).hostname
+    directory = root / "maintenance/mirror-hosts"
+    directory.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(host.encode()).hexdigest()
+    cooldown = directory / (key + ".json")
+    with (directory / (key + ".lock")).open("a") as lock, tempfile.TemporaryFile() as output:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "forge_busy"
+        prior = json.loads(cooldown.read_text()) if cooldown.is_file() else {}
+        if time() < prior.get("retry_at", 0):
+            return "forge_cooldown"
+        status = run_guarded(command, root, timeout, log=output,
+                             reserve_bytes=MIRROR_RESERVE + reserve_bytes, **kwargs)
+        output.seek(0)
+        message = output.read().decode(errors="replace")
+        if log is not None:
+            log.write(message)
+            log.flush()
+        elif message:
+            print(message, end="", flush=True)
+        if status == "worker_exit" and re.search(
+                r"returned error: 429\b|too many requests|rate[- ]limit", message, re.IGNORECASE):
+            now = time()
+            delay = 7200 if now - prior.get("retry_at", 0) < 86400 else 3600
+            staged = cooldown.with_suffix(".partial")
+            staged.write_text(json.dumps({"host": host, "retry_at": now + delay, "backoff_seconds": delay,
+                                          "rate_limit_after_backoff": delay == 7200}) + "\n")
+            staged.replace(cooldown)
+            return "forge_rate_limited"
+        return status
+
+
+def exceeds_quota(path, limit):
+    """Retry a disk measurement that overlaps Git renaming a temporary pack."""
+    if not path.exists():
+        return False
+    for _ in range(2):
+        result = subprocess.run(["du", "-sk", path], capture_output=True, timeout=10)
+        if result.returncode == 0:
+            return int(result.stdout.split()[0]) * 1024 > limit
+        if not path.exists():
+            return False
+    return True
 
 
 
@@ -33,6 +88,11 @@ def repository_claims(census):
 
 def repository_urls(census):
     return (url for url, _ in repository_claims(census))
+
+
+def registered_clone_url(url):
+    # These GitLab servers redirect web-style paths at the Git transport endpoint.
+    return url + ".git" if urlsplit(url).hostname in {"gitlab.com", "gitlab.gwdg.de"} else url
 
 
 def reuse_history(root, url, key, claims, target):
@@ -55,10 +115,11 @@ def reuse_history(root, url, key, claims, target):
             return False
         tree = next((release["git-tree-sha1"] for claim in claims for release in claim["versions"].values()
                      if release.get("git-tree-sha1") and read("cat-file", "-t", release["git-tree-sha1"]) == "tree"), None)
-        if not tree or run_guarded(["/bin/cp", "-cR", str(source), str(partial)], root, 120) != "verified":
+        if not tree or run_guarded(["/bin/cp", "-cR", str(source), str(partial)], root, 120,
+                                   reserve_bytes=MIRROR_RESERVE) != "verified":
             return False
         if run_guarded(["git", "--no-lazy-fetch", "--no-replace-objects", "--git-dir", str(partial),
-                        "fsck", "--no-dangling"], root, 600, env=git_env) != "verified":
+                        "fsck", "--no-dangling"], root, 600, env=git_env, reserve_bytes=MIRROR_RESERVE) != "verified":
             return False
         partial.rename(target)
     except (OSError, subprocess.SubprocessError):
@@ -69,19 +130,47 @@ def reuse_history(root, url, key, claims, target):
 
 
 def refresh_changed_mirrors(root, census, changed):
-    if not changed or not (root / "SPACE_READY").is_file():
+    if not (root / "SPACE_READY").is_file():
         return
-    for url in sorted(set(repository_urls(census))):
-        if github_repo(url) not in changed or shutil.disk_usage(root).free < STOP_AT:
-            continue
+    receipt = root / "maintenance/registered-mirror-refresh.json"
+    attempts = json.loads(receipt.read_text()) if receipt.is_file() else {}
+    if not changed and not any("next_retry_at" in row for row in attempts.values()):
+        return
+    urls = set(repository_urls(census))
+    attempts = {url: row for url, row in attempts.items() if url in urls}
+    now = time()
+    for url in urls:
+        if github_repo(url) in changed:
+            attempts[url] = {"result": "pending", "next_retry_at": now}
+
+    def save():
+        staged = receipt.with_suffix(".partial")
+        staged.write_text(json.dumps(attempts, sort_keys=True) + "\n")
+        staged.replace(receipt)
+
+    save()
+    due = sorted((row["next_retry_at"], url) for url, row in attempts.items()
+                 if row.get("next_retry_at", float("inf")) <= now)
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    for _, url in due[:24]:
+        if shutil.disk_usage(root).free < MIRROR_FLOOR:
+            break
         key = hashlib.sha256(url.encode()).hexdigest()
         mirror = root / "repos" / f"{key}.git"
         if not mirror.is_dir():
+            attempts[url] = {"result": "waiting_for_initial_mirror", "attempted_at": time(),
+                             "next_retry_at": time() + 86400}
             continue
-        command = ["git", "-c", "credential.helper=", "-c", "protocol.file.allow=never", "-C", str(mirror),
-                   "fetch", "--quiet", "--no-auto-maintenance", "--no-write-fetch-head", url,
+        command = ["git", "-c", "credential.helper=", "-c", "protocol.file.allow=never",
+                   "-c", "http.followRedirects=false", "-C", str(mirror),
+                   "fetch", "--quiet", "--atomic", "--no-auto-maintenance", "--no-write-fetch-head",
+                   registered_clone_url(url),
                    "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
-        result = run_guarded(command, root, 120)
+        result = guarded_fetch(command, root, url, 120, env=env)
+        attempts[url] = {"result": result, "attempted_at": time()}
+        if result != "verified":
+            attempts[url]["next_retry_at"] = time() + (600 if result in FETCH_DEFERRALS else 86400)
+        save()
         print(json.dumps({"repository": url, "refresh_result": result}), flush=True)
         if result == "verified":
             destination = root / "repository-activity"
@@ -90,6 +179,7 @@ def refresh_changed_mirrors(root, census, changed):
                 observe(mirror, destination)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"{mirror.name} activity: {error}", flush=True)
+    save()
 
 
 def main():
@@ -105,7 +195,7 @@ def main():
     if not (root / "SPACE_READY").is_file():
         parser.exit(2, "Waiting for SPACE_READY\n")
     free = shutil.disk_usage(root).free
-    if args.remaining_bytes <= 0 or args.remaining_bytes > free - FLOOR:
+    if args.remaining_bytes <= 0 or args.remaining_bytes > free - MIRROR_FLOOR:
         parser.exit(2, "Measured footprint exceeds disk headroom\n")
     dest = root / "repos"
     dest.mkdir(exist_ok=True)
@@ -124,7 +214,7 @@ def main():
 
     for url in sorted(claims_by_url, key=retry_order):
         claims = claims_by_url[url]
-        if shutil.disk_usage(root).free < STOP_AT:
+        if shutil.disk_usage(root).free < MIRROR_FLOOR:
             parser.exit(2, "Reached the mirror disk floor\n")
         key = hashlib.sha256(url.encode()).hexdigest()
         mirror = dest / f"{key}.git"
@@ -146,26 +236,24 @@ def main():
                 if unknown_attempts == UNKNOWN_BATCH:
                     continue
                 unknown_attempts += 1
-            if shutil.disk_usage(root).free < STOP_AT + limit:
+            if shutil.disk_usage(root).free < MIRROR_FLOOR + limit:
                 continue
 
         def over_quota():
-            if not partial.exists():
-                return False
-            return int(subprocess.check_output(["du", "-sk", partial], timeout=10).split()[0]) * 1024 > limit
+            return exceeds_quota(partial, limit)
 
         git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         git = ["git", "-c", "credential.helper=", "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false"]
-        # GWDG redirects the web-style path when used as a Git transport.
-        clone_url = url + ".git" if urlsplit(url).hostname == "gitlab.gwdg.de" else url
-        status = run_guarded(git + ["clone", "--bare", "--quiet", clone_url, str(partial)], root,
+        clone_url = registered_clone_url(url)
+        status = guarded_fetch(git + ["clone", "--bare", "--quiet", clone_url, str(partial)], root, clone_url,
                              60 if args.pending_sizes and url not in sizes else 600,
                              env=git_env, quota_check=over_quota if limit else None)
         if status == "disk_floor":
             parser.exit(2, "Reached the mirror disk floor\n")
         if status == "verified":
-            status = run_guarded(git + ["-C", str(partial), "fsck", "--no-dangling"], root, 600, env=git_env)
-        if args.pending_sizes:
+            status = run_guarded(git + ["-C", str(partial), "fsck", "--no-dangling"], root, 600,
+                                 env=git_env, reserve_bytes=MIRROR_RESERVE)
+        if args.pending_sizes and status not in FETCH_DEFERRALS:
             ledger.mkdir(exist_ok=True)
             partial_receipt = receipt.with_suffix(".partial")
             partial_receipt.write_text(json.dumps({"repository": url, "result": status, "quota_bytes": limit,
