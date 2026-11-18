@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify package-server release archives for mirror failures or a frozen UUID cohort."""
 import argparse
+import bz2
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import fcntl
@@ -107,7 +108,7 @@ def receipt_archive(store, receipt):
             return body
 
 
-def archive_payload(body):
+def archive_payload(body, *, allow_bzip2=False):
     """Decode bounded tar bytes from the stored wire representation."""
     buffer = io.BytesIO(body)
     if body.startswith(ZSTD_MAGIC):
@@ -120,6 +121,12 @@ def archive_payload(body):
                 data = compressed.read(TREE_LIMIT + 1)
         except zstd.ZstdError as error:
             raise ValueError("invalid_zstd_archive") from error
+    elif allow_bzip2 and body.startswith(b"BZh"):
+        try:
+            with bz2.BZ2File(buffer) as compressed:
+                data = compressed.read(TREE_LIMIT + 1)
+        except (OSError, EOFError) as error:
+            raise ValueError("invalid_bzip2_archive") from error
     else:
         with gzip.GzipFile(fileobj=buffer) as compressed:
             data = compressed.read(TREE_LIMIT + 1)
@@ -128,13 +135,13 @@ def archive_payload(body):
     return data
 
 
-def open_archive(body):
-    return tarfile.open(fileobj=io.BytesIO(archive_payload(body)), mode="r:")
+def open_archive(body, *, allow_bzip2=False):
+    return tarfile.open(fileobj=io.BytesIO(archive_payload(body, allow_bzip2=allow_bzip2)), mode="r:")
 
 
-def archive_tree(body):
+def archive_tree(body, *, allow_bzip2=False):
     """Hash Git modes and bytes without extracting or following archive links."""
-    return tar_tree(archive_payload(body))
+    return tar_tree(archive_payload(body, allow_bzip2=allow_bzip2))
 
 
 def tar_tree(data):

@@ -49,6 +49,31 @@ PHASE_TIMEOUT = 150
 HEAVY_RESOLVER_TIMEOUT = 1200
 FULL_REGISTRY_SCOPE = 'sealed_original_full_registry'
 CURRENT_FULL_REGISTRY_SCOPE = 'sealed_current_full_registry'
+# storage.julialang.net refuses Python's default urllib User-Agent with 403.
+USER_AGENT = 'JuliaPackages-census/1.0'
+BUDGET_KEYS = {'source_budget_bytes', 'archive_wire_bytes', 'tree_bytes', 'job_disk_bytes', 'phase_timeout_seconds',
+               'shard_scratch_bytes'}
+
+
+def read_budgets(environ=os.environ):
+    """Anvil runs raise the pilot limits explicitly. Without the setting the laptop limits stay as they are."""
+    budgets = json.loads(environ.get('CENSUS_CAPSULE_BUDGETS', '{}'))
+    if budgets and (budgets.keys() != BUDGET_KEYS
+                    or any(type(value) is not int or value <= 0 for value in budgets.values())):
+        raise ValueError('CENSUS_CAPSULE_BUDGETS must set every budget as a positive integer')
+    return budgets
+
+
+BUDGETS = read_budgets()
+if BUDGETS:
+    import census_packed
+    import recover_release_trees
+    SOURCE_BUDGET = BUDGETS['source_budget_bytes']
+    CENSUS_ARCHIVE_LIMIT = BUDGETS['archive_wire_bytes']
+    TREE_LIMIT = recover_release_trees.TREE_LIMIT = BUDGETS['tree_bytes']
+    JOB_DISK_LIMIT = BUDGETS['job_disk_bytes']
+    PHASE_TIMEOUT = BUDGETS['phase_timeout_seconds']
+    census_packed.SCRATCH_LIMIT = BUDGETS['shard_scratch_bytes'] * SCRATCH_SHARDS
 
 
 class Unsupported(ValueError):
@@ -79,6 +104,12 @@ class PublicArchiveRedirect(HTTPRedirectHandler):
                 or destination.username is not None):
             raise Unsupported('archive_redirect')
         return super().redirect_request(req, fp, code, msg, headers, new_url)
+
+
+def archive_opener():
+    opener = build_opener(ProxyHandler({}), PublicArchiveRedirect())
+    opener.addheaders = [('User-Agent', USER_AGENT)]
+    return opener
 
 
 def digest(path):
@@ -362,7 +393,7 @@ class CapsuleRun:
         self.receipt_seconds = 0.0
         self.allow_fetch = allow_fetch
         self.archive_caches = archive_caches
-        self.opener = build_opener(ProxyHandler({}), PublicArchiveRedirect())
+        self.opener = archive_opener()
         self.source_receipts = {}
         self.artifact_receipts = {}
 
@@ -399,8 +430,9 @@ class CapsuleRun:
         if not self.managed and julia_count():
             raise JuliaSlotBusy('Julia slot busy')
         resolver_flags = ['--compile=min'] if phase == 'resolve' and (self.optimized or minimal_compile) else []
+        test_flags = ['--depwarn=yes', '--warn-overwrite=yes'] if phase == 'test' else []
         command = [*self.prefix(job), str(self.julia / 'bin/julia'), '--startup-file=no', '--pkgimages=existing',
-                   '--compiled-modules=existing', *resolver_flags, f'--project={job}', str(self.runner), phase,
+                   '--compiled-modules=existing', *resolver_flags, *test_flags, f'--project={job}', str(self.runner), phase,
                    '|'.join(map(str, self.registries)), str(table)]
         if self.coverage and phase == 'artifacts':
             command.append('publisher-hooks')
@@ -410,7 +442,8 @@ class CapsuleRun:
         bytes_before = allocated_bytes(job / 'depot')
         start, cpu = monotonic(), cpu_seconds()
         with (job / f'{phase}.log').open('x') as output:
-            options = dict(log=output, cwd=job,
+            cwd = Path(table.read_text().splitlines()[0].split('\t')[-1]) / 'test' if phase == 'test' else job
+            options = dict(log=output, cwd=cwd,
                            env=private_env(job, self.sealed if include_sources else None, self.shipped),
                            reserve_bytes=SOURCE_BUDGET, quota_check=lambda: self.job_over_quota(job))
             if self.managed:
@@ -442,6 +475,9 @@ class CapsuleRun:
             result['timeout_seconds'] = options.get('timeout', PHASE_TIMEOUT)
             if status == 'timeout':
                 result['timeout_cause'] = resolver_timeout_cause(job, result)
+        if phase == 'test':
+            result['output_sha256'] = digest(job / 'test.log')
+            result['julia_flags'] = test_flags
         return result
 
     def mirror_source(self, uuid, tree):
@@ -454,20 +490,33 @@ class CapsuleRun:
             return None
         origin = repository.rstrip('/').removesuffix('.git')
         mirror = self.root / 'repos' / f'{sha256(origin.encode()).hexdigest()}.git'
-        if not mirror.is_dir():
+        if (not mirror.is_dir() or mirror.is_symlink()
+                or (mirror / 'objects/info/alternates').exists()):
             return None
         target = self.archive_dir / f'{tree}.mirror.tar.gz'
         if not target.is_file():
-            with (self.archive_dir / f'{tree}.export.log').open('x') as log:
-                status = run_guarded(['git', '-C', str(mirror), 'archive', '--format=tar.gz',
-                                      f'--output={target}', tree], self.root, 15, log=log,
-                                     reserve_bytes=SOURCE_BUDGET,
-                                     quota_check=lambda: target.exists() and target.stat().st_size > self.archive_limit)
+            marker = self.archive_dir / f'{tree}.export.log'
+            if marker.exists():
+                return None
+            limit = min(self.archive_limit, self.archive_room())
+            if limit <= 0:
+                return None
+            # A partial clone must never turn a local lookup into a fetch.
+            env = dict(PATH=os.environ['PATH'], GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0',
+                       GIT_TERMINAL_PROMPT='0')
+            partial = target.with_suffix('.partial')
+            command = ['git', '--no-replace-objects', f'--git-dir={mirror}', 'archive',
+                       '--format=tar.gz', f'--output={partial}', tree]
+            with marker.open('x') as log:
+                status = run_guarded(command, self.root, 15, log=log, env=env, reserve_bytes=SOURCE_BUDGET,
+                                     quota_check=lambda: partial.exists() and partial.stat().st_size > limit)
             if status == 'disk_floor':
                 raise SourceDiskFloor('disk_floor')
-            if status != 'verified':
+            if status != 'verified' or not partial.is_file() or partial.stat().st_size > limit:
                 return None
-        if target.stat().st_size > self.archive_limit:
+            partial.rename(target)
+        if target.stat().st_size > self.archive_limit or self.archive_room() < 0:
             return None
         body = target.read_bytes()
         # Git export-ignore and export-subst can change an otherwise present tree.
@@ -478,17 +527,34 @@ class CapsuleRun:
             pass
         return None
 
-    def archive(self, tree, url, expected_digest=None):
+    def archive(self, tree, url, expected_digest=None, *, source_uuid=None):
         coordinate = {'kind': 'artifact' if expected_digest else 'publisher_source',
                       'tree': tree, 'source': url, 'sha256': expected_digest}
-        candidates = [archive_path(directory, tree)
-                      for directory in (self.root / 'release-trees', *self.archive_caches, self.archive_dir)]
-        for path in candidates:
-            if not path.is_file() or path.stat().st_size > self.archive_limit:
-                continue
-            data = path.read_bytes()
-            if (not expected_digest or sha256(data).hexdigest() == expected_digest) and archive_tree(data) == tree:
-                return path, sha256(data).hexdigest(), 'verified_local_archive'
+        # Check the release store first. Never scan prior shards on a store hit.
+        stores = (self.root / 'release-trees', self.archive_dir, *self.archive_caches)
+        for directory in stores:
+            path = archive_path(directory, tree)
+            candidates = [path, directory / f'{tree}.tar.bz2'] if expected_digest else [path]
+            for path in candidates:
+                try:
+                    if not path.is_file() or path.is_symlink() or path.stat().st_size > self.archive_limit:
+                        continue
+                    with path.open('rb') as stream:
+                        data = stream.read(self.archive_limit + 1)
+                    if len(data) > self.archive_limit:
+                        continue
+                    checksum = sha256(data).hexdigest()
+                    if expected_digest and checksum != expected_digest:
+                        continue
+                    if archive_tree(data, allow_bzip2=bool(expected_digest)) == tree:
+                        return path, checksum, 'verified_local_archive'
+                except (ValueError, EOFError, OSError, tarfile.TarError):
+                    if directory not in self.archive_caches:
+                        raise
+        if source_uuid and not expected_digest:
+            local = self.mirror_source(source_uuid, tree)
+            if local:
+                return local
         if not self.allow_fetch:
             raise Unsupported(f'archive_unavailable: {tree}', blocked_archive=coordinate,
                               reason_code='archive_fetch_disabled')
@@ -497,37 +563,62 @@ class CapsuleRun:
         storage = url.startswith('https://storage.julialang.net/')
         if not storage and not (expected_digest and self.artifact_origin(url)):
             raise Unsupported('unapproved acquisition origin')
+        # Leave room for extraction before opening a remote archive. Recheck
+        # allocated blocks at staging because disk allocation can exceed wire size.
+        remaining = SOURCE_BUDGET - self.downloaded
+        if remaining <= 0:
+            raise Unsupported('archive acquisition limit', blocked_archive=coordinate,
+                              reason_code='tranche_download_limit')
+        room = self.archive_room()
+        if room <= 0:
+            raise Unsupported('sealed input allocation limit', blocked_archive=coordinate,
+                              reason_code='sealed_input_allocation_limit')
+        limit = min(self.archive_limit, remaining, room)
         started = monotonic()
         try:
             with self.opener.open(url, timeout=15) as response:
                 if storage and response.url != url:
                     raise Unsupported('archive_redirect')
-                data = response.read(min(self.archive_limit, SOURCE_BUDGET - self.downloaded) + 1)
+                data = response.read(limit + 1)
         except URLError as error:
             raise Unsupported(f'archive_unavailable: {tree}: {error.reason}', blocked_archive=coordinate,
                               reason_code='archive_unavailable') from error
         finally:
             self.download_seconds += monotonic() - started
-        if len(data) > self.archive_limit or self.downloaded + len(data) > SOURCE_BUDGET:
-            reason_code = 'archive_wire_limit' if len(data) > self.archive_limit else 'tranche_download_limit'
-            raise Unsupported('archive acquisition limit', blocked_archive=coordinate, reason_code=reason_code)
         self.downloaded += len(data)
+        if len(data) > limit:
+            code = ('archive_wire_limit' if limit == self.archive_limit else
+                    'tranche_download_limit' if limit == remaining else 'sealed_input_allocation_limit')
+            raise Unsupported('archive acquisition limit', blocked_archive=coordinate, reason_code=code)
         checksum = sha256(data).hexdigest()
-        if (expected_digest and checksum != expected_digest) or archive_tree(data) != tree:
+        if ((expected_digest and checksum != expected_digest)
+                or archive_tree(data, allow_bzip2=bool(expected_digest)) != tree):
             raise ValueError(f'archive proof mismatch: {tree}')
-        path = self.archive_dir / f'{tree}.tar.gz'
+        suffix = 'bz2' if data.startswith(b'BZh') else 'gz'
+        path = self.archive_dir / f'{tree}.tar.{suffix}'
         with path.open('xb') as output:
             output.write(data)
         return path, checksum, 'verified_bounded_fetch'
 
-    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False):
+    def archive_room(self):
+        return SOURCE_BUDGET - TREE_LIMIT - allocated_bytes(self.sealed, self.archive_dir)
+
+    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False, allow_bzip2=False):
         if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
             raise SourceDiskFloor('disk_floor')
-        if allocated_bytes(self.sealed, self.archive_dir) + TREE_LIMIT > SOURCE_BUDGET:
-            raise Unsupported('sealed input allocation limit')
+        if self.archive_room() < 0:
+            raise Unsupported('sealed input allocation limit', reason_code='sealed_input_allocation_limit')
         staging = Path(tempfile.mkdtemp(prefix='stage-', dir=self.archive_dir)) / tree
         # The digest binds the staged bytes to the archive whose tree was checked.
-        stage_archive(archive, staging, checksum, tree, limit=limit, tree_verified=self.optimized and tree_verified)
+        try:
+            stage_archive(archive, staging, checksum, tree, limit=limit, tree_verified=self.optimized and tree_verified,
+                          allow_bzip2=allow_bzip2)
+        except FileExistsError as error:
+            # Distinct Git names can alias on the scratch filesystem. Never merge them.
+            if not error.filename or not Path(error.filename).is_relative_to(staging):
+                raise
+            raise Unsupported('scratch filesystem cannot preserve distinct archive paths',
+                              reason_code='filesystem_path_collision', blocked_tree=tree) from error
         return staging
 
     def source(self, entry, slug):
@@ -551,18 +642,12 @@ class CapsuleRun:
                     raise ValueError(f'{name}: reviewed local archive unavailable')
                 checksum, cache, limit = proof['archive_sha256'], proof['custody_bound'], receipt_limit(proof)
             else:
-                try:
-                    archive, checksum, cache = self.archive(tree, url)
-                except Unsupported as error:
-                    fallback = self.mirror_source(uuid, tree) if str(error).startswith('archive_unavailable:') else None
-                    if not fallback:
-                        raise
-                    archive, checksum, cache = fallback
+                archive, checksum, cache = self.archive(tree, url, source_uuid=uuid)
                 tree_verified = True
             staging = self.stage_input(archive, checksum, tree, limit=limit, tree_verified=tree_verified)
             declared = package_project(staging)
             if not declared:
-                raise Unsupported(f'{name}: missing project declaration')
+                raise Unsupported(f'{name}: missing project declaration', reason_code='missing_project_declaration')
             fields = tomllib.loads(declared.read_text())
             if ((fields.get('name'), fields.get('uuid')) != (name, uuid)
                     or normalized_version(fields.get('version')) != normalized_version(version)):
@@ -595,7 +680,8 @@ class CapsuleRun:
             archive, actual, cache = self.archive(tree, declared_url, checksum)
             path = self.sealed / 'artifacts' / tree
             if not path.exists():
-                staging = self.stage_input(archive, actual, tree, limit=self.archive_limit, tree_verified=True)
+                staging = self.stage_input(archive, actual, tree, limit=self.archive_limit, tree_verified=True,
+                                           allow_bzip2=True)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 staging.rename(path)
             self.artifact_receipts[key] = {'tree': tree, 'sha256': actual, 'declared_url': declared_url,
@@ -764,7 +850,10 @@ class CapsuleRun:
         except SourceDiskFloor as error:
             report.update(status='disk_floor', reason=str(error))
         except (ValueError, KeyError, EOFError, tarfile.TarError) as error:
-            report.update(status='source_or_manifest_proof_failed', reason=str(error))
+            if isinstance(error, ValueError) and str(error) == 'uncompressed_size_limit':
+                report.update(status='unsupported', reason=str(error), reason_code='archive_uncompressed_size_limit')
+            else:
+                report.update(status='source_or_manifest_proof_failed', reason=str(error))
         except (OSError, RuntimeError) as error:
             report.update(status='runtime_job_error', reason=str(error))
         artifact_phase = report['phases'].get('artifacts', {})
@@ -844,7 +933,8 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
 
 
 def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
-                alternate=None, runtime_candidates=None, *, resolver_registries=(), scratch=None, managed=False):
+                alternate=None, runtime_candidates=None, *, resolver_registries=(), scratch=None, managed=False,
+                execution_selection=None):
     setup_started = monotonic()
     started_at = datetime.now(timezone.utc).isoformat()
     runner = CapsuleRun(root, work, fingerprint, fetch, archive_caches, registry, production, alternate, runtime_candidates,
@@ -925,18 +1015,26 @@ def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_
             if test_project:
                 try:
                     declarations = tomllib.loads(test_project.read_text())
-                    if declarations.keys() - {'deps', 'compat'} or not isinstance(declarations.get('deps'), dict):
+                    if declarations.keys() - {'deps', 'compat', 'preferences'} or not isinstance(declarations.get('deps'), dict):
                         raise ValueError('unsupported test project fields')
                 except (ValueError, OSError):
                     report['upstream_test'] = {'status': 'unsupported_test_environment', 'reason': 'test_project_scope'}
                     continue
                 test_proof = {'test_project': {'path': str(test_project.relative_to(source)), 'sha256': digest(test_project)}}
+                if 'preferences' in declarations:
+                    shutil.copyfile(test_project, test / 'Project.toml')
             fixed = write_table(test / 'fixed.tsv', [spec(e) for e in manifest_entries(job) if 'git-tree-sha1' in e])
             tested = {'request': row, 'job': str(test.relative_to(work)), 'phases': {},
                       'requested_phases': ['install', 'test'], **test_proof}
             report['upstream_test'] = tested
             tested['resolve'] = runner.resolve(test_resolver, [(test, fixed, test_project or package_project(source))])
             if (test / 'resolved.txt').is_file():
+                if test_project and 'preferences' in declarations:
+                    project = test / 'Project.toml'
+                    if tomllib.loads(project.read_text()).get('preferences') != declarations['preferences']:
+                        tested.update(status='unsupported_test_environment', reason='test_preferences_changed')
+                        continue
+                    tested['test_project']['resolved_project_sha256'] = digest(project)
                 runner.runtime(test, request, ['install', 'test'], tested)
             else:
                 tested['status'] = 'resolve_failed'
@@ -945,6 +1043,10 @@ def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_
             if report['status'] == 'unsupported' and report.get('reason_code') != 'artifact_platform_unavailable':
                 report['status'] = 'coverage_gap'
                 runner.save_job(work / report['job'], report)
+    if BUDGETS:
+        # A root that fails at a raised budget names that budget beside its outcome.
+        for report in results:
+            report['capsule_budgets'] = BUDGETS
     elapsed = monotonic() - begin
     receipt = {'scope': production['scope'] if production else 'bounded_general_pilot', 'registry_sha256': fingerprint, 'julia': '1.13.5',
                'julia_revision': REVISION, 'platform': 'arm64 macOS laptop', 'profile_sha256': digest(runner.profile),
@@ -957,8 +1059,12 @@ def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_
                'download_seconds': round(runner.download_seconds, 3), 'outcome_write_seconds': round(runner.receipt_seconds, 3),
                'downloaded_bytes': runner.downloaded, 'sealed_allocated_bytes': allocated_bytes(runner.sealed),
                'julia_launcher_sha256': digest(runner.julia / 'bin/julia'), 'registry_archive': registry, 'alternate_registry_archive': alternate}
+    if execution_selection is not None:
+        receipt['execution_selection'] = execution_selection
     if runner.coverage:
         receipt['coverage_policy'] = COVERAGE_POLICY
+    if BUDGETS:
+        receipt['capsule_budgets'] = BUDGETS
     if runner.packed:
         receipt['packed_registry_trees'] = list(runner.packed.values())
     if resolver_registries:

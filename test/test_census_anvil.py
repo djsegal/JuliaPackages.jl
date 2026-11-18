@@ -26,7 +26,7 @@ def stub(root, work, plan, shard):
 class AnvilTest(TestCase):
     def test_production_plan_skips_a_previous_generations_admission(self):
         row = dict(name="Root", uuid="uuid", version="1", tree="tree", registry_uuid=anvil.capsule.GENERAL)
-        policy = SimpleNamespace(counts={"uuid": 100}, status=lambda: {})
+        policy = SimpleNamespace(counts={"uuid": 100}, status=lambda: {}, stale=set)
         with TemporaryDirectory() as temporary, patch.multiple(
                 anvil.campaign, generation=lambda _: "current", plan=lambda *_: ([row], {}),
                 TierLedger=lambda *_: policy):

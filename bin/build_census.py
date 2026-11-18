@@ -201,7 +201,10 @@ class AllocationError(Exception):
 def allocated_bytes(*paths):
     command = ["du", "-sk", *map(str, paths)]
     environment = {**os.environ, "LC_ALL": "C"}
-    descendants = tuple(f"du: {str(path).rstrip('/')}/" for path in paths)
+    # BSD du writes "du: <path>: ..."; GNU du writes "du: cannot access '<path>': ..." or, for a directory
+    # removed between stat and open, "du: cannot read directory '<path>': ...".
+    descendants = tuple(prefix + str(path).rstrip('/') + "/" for path in paths
+                        for prefix in ("du: ", "du: cannot access '", "du: cannot read directory '"))
     for attempt in range(3):
         try:
             measurement = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
@@ -211,6 +214,9 @@ def allocated_bytes(*paths):
             if error.returncode == 1 and diagnostics and all(
                     line.startswith(descendants) and line.endswith(": No such file or directory")
                     for line in diagnostics):
+                # A file vanished while du walked the tree: measure again, then accept the last total.
+                if attempt < 2:
+                    continue
                 output = error.stdout
             elif (error.returncode == 1 and diagnostics and
                   all(line.endswith(": Interrupted system call") for line in diagnostics) and attempt < 2):

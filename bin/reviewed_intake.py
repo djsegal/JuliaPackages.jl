@@ -12,6 +12,8 @@ RELEASE_MANIFEST = MANIFEST.parents[1] / "1377z/staged-inputs.json"
 DISCOVERY_MANIFEST = MANIFEST.parents[1] / "1377za/staged-inputs.json"
 SCOPE_MANIFEST = MANIFEST.parents[1] / "1377zb/staged-inputs.json"
 ARCHIVE_MANIFEST = MANIFEST.parents[1] / "1377zc/staged-inputs.json"
+TRACKED_DISCOVERY_MANIFEST = MANIFEST.parents[1] / "discovery1404/staged-inputs.json"
+TRACKED_DISCOVERY_ROOT = Path(__file__).resolve().parents[1] / "data/discovery"
 EDITORIAL_MANIFESTS = [MANIFEST.parents[1] / f"{lane}/staged-inputs.json"
                        for lane in ("1377zd", "1377ze", "1377zf", "1377zg", "1377zh", "1377zi", "1377zj", "1377zk", "1377zn", "1377zo", "1377zp", "1377zq", "1377zr", "1377zs", "1377zt", "1377zu", "1377zv", "1377zwa", "1377zx", "1377zy", "1377zz")]
 IDENTITY_GROUPS = ("release_identity_conflicts", "matched_bare_projects", "publisher_aliases", "discovery_projects",
@@ -74,7 +76,11 @@ def staged_paths(root, group):
     for editorial in EDITORIAL_MANIFESTS:
         if editorial.is_file():
             entries.update(json.loads(editorial.read_text()).get(group, {}))
-    return {root / "maintenance" / name: checksum for name, checksum in entries.items()}
+    paths = {root / "maintenance" / name: checksum for name, checksum in entries.items()}
+    if group == "discovery_projects" and TRACKED_DISCOVERY_MANIFEST.is_file():
+        tracked = json.loads(TRACKED_DISCOVERY_MANIFEST.read_text())[group]
+        paths.update({TRACKED_DISCOVERY_ROOT / name: checksum for name, checksum in tracked.items()})
+    return paths
 
 
 def staged_rows(root, group):
@@ -167,20 +173,54 @@ def reviewed_discovery(row):
             and all(HEX40.fullmatch(blob) for blob in (row["project_blob"], row["module_oid"],
                     forge["defaultBranchRef"]["target"]["oid"]))):
         raise ValueError("Invalid reviewed discovery Project identity")
+    if "discovery1404" in row:
+        proof = row["project_declarations"]
+        revision = forge["defaultBranchRef"]["target"]["oid"]
+        directory = PurePosixPath(row["subdir"] or ".")
+        prefix = f"{directory}/" if row["subdir"] else ""
+        if not (re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", row["name"])
+                and row["uuid"] != "00000000-0000-0000-0000-000000000000"
+                and not directory.is_absolute() and ".." not in directory.parts
+                and forge["url"] == repository
+                and (proof["uuid"], proof["name"], proof["repository"], proof["subdir"], proof["revision"])
+                == (row["uuid"], row["name"], repository, row["subdir"], revision)
+                and proof["scope"] == "verified_repository_commit"
+                and proof["project_blob"] == row["project_blob"] and HEX64.fullmatch(proof["sha256"])
+                and proof["path"] in {prefix + filename for filename in PROJECT_FILES}
+                and proof["module"]["path"] == f'{prefix}src/{row["name"]}.jl'
+                and proof["module"]["blob"] == row["module_oid"]):
+            raise ValueError("Reviewed discovery lacks matching pinned Project and module evidence")
+        provenance = row["discovery1404"]
+        if provenance["source"] == "git_dependency":
+            lead, historical = provenance["lead"], provenance["historical_proof"]
+            if not (lead["uuid"] == row["uuid"] and lead["name"] == row["name"]
+                    and (lead.get("resolved_repository") or lead["repository"]) == repository
+                    and lead["subdir"] == row["subdir"]
+                    and (lead["declared_tree"], lead["declared_ref"])
+                    == (historical["declared_tree"], historical["declared_ref"])
+                    and (not lead["version"] or lead["version"] == historical["used_version"])
+                    and all(HEX40.fullmatch(value) for value in (historical["used_commit"], historical["declared_tree"],
+                            historical["used_project_blob"], historical["used_module"]["blob"],
+                            lead["consumer_commit"], lead["consumer_blob"]))
+                    and historical["used_module"]["path"] == proof["module"]["path"]):
+                raise ValueError("Reviewed Git dependency lacks exact consumer and package tree evidence")
     if cross_forge:
         revision = forge["defaultBranchRef"]["target"]["oid"]
         declaration = row["project_declarations"]
         browse = "/src/commit/" if CODEBERG.fullmatch(repository) else "/-/blob/"
         method = ("verified_archive_pinned_blobs_at_live_publisher_head" if CODEBERG.fullmatch(repository)
                   else "verified_exact_shallow_current_publisher_tree")
+        pinned_api = ("discovery1404" in row and GITLAB.fullmatch(repository)
+                      and declaration["verification"] == "verified_pinned_forge_blobs")
         if not (re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", row["name"])
                 and all(part not in {".", ".."} for part in repository.split("/")[3:])
                 and row["subdir"] is None and forge["url"] == repository
                 and row["revision"] == revision == declaration["revision"]
-                and HEX40.fullmatch(row["tree"]) and HEX64.fullmatch(declaration["sha256"])
+                and (pinned_api or HEX40.fullmatch(row.get("tree", ""))) and HEX64.fullmatch(declaration["sha256"])
                 and (declaration["uuid"], declaration["name"], declaration["repository"], declaration["subdir"])
                 == (row["uuid"], row["name"], repository, None)
-                and declaration["scope"] == "verified_repository_commit" and declaration["verification"] == method
+                and declaration["scope"] == "verified_repository_commit"
+                and (pinned_api or declaration["verification"] == method)
                 and declaration["project_blob"] == row["project_blob"]
                 and declaration["path"] in PROJECT_FILES
                 and declaration["module"]["blob"] == row["module_oid"]

@@ -9,6 +9,7 @@ from heapq import nlargest
 import json
 import os
 from pathlib import Path
+from statistics import median
 import re
 import shutil
 
@@ -22,7 +23,8 @@ def records(path):
     reader = gzip.open if path.suffix == ".gz" else Path.open
     with reader(path, "rb") as stream:
         for line in stream:
-            yield json.loads(line)["uuid"], line
+            package = json.loads(line)
+            yield package["uuid"], package, line
 
 
 def digest(path):
@@ -32,8 +34,7 @@ def digest(path):
 
 def dated_releases(archive):
     seen = set()
-    for uuid, line in records(archive):
-        package = json.loads(line)
+    for uuid, package, _ in records(archive):
         origin = package.get("registry_origin", package)
         release = (origin.get("forge") or {}).get("latestRelease") or {}
         url = public_url(release.get("url"))
@@ -52,12 +53,47 @@ def dated_releases(archive):
                "published_at": stamp.astimezone(timezone.utc).isoformat()}
 
 
+def warm_regressions(rows):
+    # Compare consecutive, independently sealed repetitions of the same execution.
+    groups = defaultdict(list)
+    for row in rows:
+        timing = row.get("warm_import") or {}
+        if (not timing.get("logs_verified") or not row.get("execution_key")
+                or row.get("runtime_status") != "verified" or timing["receipt_sha256"] != row["receipt_sha256"]):
+            continue
+        key = tuple(row.get(k) for k in ("execution_key", "registry", "version", "tree", "final_manifest_sha256",
+                                           "julia", "julia_revision", "platform", "profile_sha256"))
+        try:
+            stamp = datetime.fromisoformat(row["observed_at"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if all(key) and stamp.tzinfo:
+            groups[key].append((stamp, row))
+    for group in groups.values():
+        group.sort(key=lambda item: item[0])
+        for (start, before), (end, after) in zip(group, group[1:]):
+            if before["receipt_sha256"] == after["receipt_sha256"] or start == end:
+                continue
+            old, new = ([s["require_ns"] for s in r["warm_import"]["samples"]] for r in (before, after))
+            if min(new) <= max(old) or median(new) * 5 < median(old) * 6:
+                continue
+            identity = {k: after[k] for k in ("uuid", "name", "version", "tree", "registry", "julia",
+                                               "platform", "observed_at", "receipt_sha256", "execution_key")}
+            yield {**identity, "kind": "runtime_regression", "phase": "load",
+                   "baseline_receipt_sha256": before["receipt_sha256"], "baseline_observed_at": before["observed_at"],
+                   "manifest_sha256": after["final_manifest_sha256"], "baseline_manifest_sha256": before["final_manifest_sha256"],
+                   "baseline_samples_ns": old, "samples_ns": new,
+                   "summary": f"Warm import median rose from {median(old):,d} ns to {median(new):,d} ns "
+                              "on the same release and manifest. Cache contents and run conditions can vary."}
+
+
 def runtime_milestones(package):
     coordinates = {(entry["registry"]["uuid"], version, release.get("git-tree-sha1"))
                    for entry in package.get("registrations", []) for version, release in entry["versions"].items()}
     keys = ("uuid", "name", "version", "tree", "registry", "registry_name", "julia", "julia_revision",
             "platform", "profile_sha256", "observed_at", "registry_set_sha256", "registry_generation",
             "receipt_sha256", "resolved_manifest_sha256", "final_manifest_sha256")
+    timings = []
     for receipt in package["runtime_observations"]:
         if receipt.get("runtime_observation") or receipt.get("uuid") != package["uuid"]:
             continue
@@ -68,17 +104,25 @@ def runtime_milestones(package):
         phases = receipt["phases"]
         measured = [name for name in ("install", "precompile", "load") if name in phases]
         phase = next((name for name in measured if phases[name]["status"] != "verified"), measured[-1] if measured else None)
+        if phase == "load" and phases[phase]["status"] == "verified" and receipt.get("warm_import"):
+            timings.append(receipt)
         if phase:
             result = phases[phase]
-            yield {**{key: receipt.get(key) for key in keys}, "kind": "runtime_observation", "phase": phase,
+            identity = {key: receipt.get(key) for key in keys}
+            if "execution_selection" in receipt:
+                identity["execution_selection"] = receipt["execution_selection"]
+            if "receipt_result_index" in receipt:
+                identity["method"] = f"capsule-result-{receipt['receipt_result_index']}"
+            yield {**identity, "kind": "runtime_observation", "phase": phase,
                    "status": result["status"], "result": result}
+
+    yield from warm_regressions(timings)
 
 
 def dated_observations(archive, root, *, per_package=False, pkgeval_history=None):
     seen_repositories = set()
     activity = root / "repository-activity"
-    for uuid, line in records(archive):
-        package = json.loads(line)
+    for uuid, package, _ in records(archive):
         name = package.get("name")
         if pkgeval_history is not None and history_observations(package):
             selected = {key: package[key] for key in ("uuid", "pkgeval", "historical_pkgeval") if key in package}
@@ -110,13 +154,12 @@ def dated_observations(archive, root, *, per_package=False, pkgeval_history=None
 def registry_transitions(before, after, observed_at):
     prior = {}
     revisions = {}
-    for uuid, line in records(before):
-        for entry in json.loads(line).get("registrations", []):
+    for uuid, package, _ in records(before):
+        for entry in package.get("registrations", []):
             registry = entry["registry"]
             revisions[registry["uuid"]] = registry["sha256"]
             prior[uuid, registry["uuid"]] = entry["versions"]
-    for uuid, line in records(after):
-        package = json.loads(line)
+    for uuid, package, _ in records(after):
         for entry in package.get("registrations", []):
             registry = entry["registry"]
             registry_uuid = registry["uuid"]
@@ -164,8 +207,8 @@ def reconcile_additions(rows, history):
         present = defaultdict(set)
         revisions = {}
         registered = set()
-        for uuid, line in records(archive):
-            for entry in json.loads(line).get("registrations", []):
+        for uuid, package, _ in records(archive):
+            for entry in package.get("registrations", []):
                 registry = entry["registry"]
                 authority = registry["uuid"]
                 revisions[authority] = registry["sha256"]
@@ -223,12 +266,18 @@ def reconcile_additions(rows, history):
 
 def observation_key(row):
     return tuple(row.get(key) for key in ("kind", "uuid", "version", "tree", "revision", "registry", "method",
-                                         "registry_before", "registry_after", "phase", "receipt_sha256"))
+                                         "registry_before", "registry_after", "phase", "receipt_sha256",
+                                         "baseline_receipt_sha256"))
+
+
+def observation_order(row):
+    # Reversing prior events for deduplication must not reverse ties on every refresh.
+    return (row["observed_at"], row["uuid"], row.get("receipt_sha256", ""), json.dumps(observation_key(row)))
 
 
 def recent_observations(rows, limit):
     return nlargest(limit, {observation_key(row): row for row in reversed(rows)}.values(),
-                    key=lambda row: (row["observed_at"], row["uuid"], row.get("receipt_sha256", "")))
+                    key=observation_order)
 
 
 def retain_package_feeds(partial, previous, releases, observations, additions=None):
@@ -264,7 +313,7 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
             for event in events:
                 by_kind[event["kind"]].append(event)
             feed["observations"] = sorted((row for group in by_kind.values() for row in recent_observations(group, 25)),
-                                          key=lambda row: row["observed_at"], reverse=True)
+                                          key=observation_order, reverse=True)
         path = directory / f"{prefix}.json"
         body = (json.dumps(shard, ensure_ascii=False, sort_keys=True) + "\n").encode()
         checksum = sha256(body).hexdigest()
@@ -277,6 +326,12 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
             replacement.replace(path)
         checksums[prefix] = checksum
     return checksums
+
+
+def retain_fixture_history(folder, tombstones):
+    path = folder / "fixture-history.json"
+    path.write_text(json.dumps(tombstones, sort_keys=True) + "\n")
+    return digest(path)
 
 
 def retain(source, root, previous=None, registry_generation=None, *, tombstones=None):
@@ -304,16 +359,16 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
     count = 0
     delta = None
     if prior_archive and prior_archive.is_file() and previous != checksum:
-        prior = {uuid: sha256(line).digest() for uuid, line in records(prior_archive)}
+        prior = {uuid: sha256(line).digest() for uuid, _, line in records(prior_archive)}
         delta_path = partial / "delta.jsonl.gz"
         with delta_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
-            for uuid, line in records(retained):
+            for uuid, package, line in records(retained):
                 count += 1
                 before = prior.pop(uuid, None)
                 kind = "added" if before is None else "unchanged" if before == sha256(line).digest() else "changed"
                 counts[kind] += 1
                 if kind != "unchanged":
-                    compressed.write(json.dumps({"op": kind, "uuid": uuid, "package": json.loads(line)},
+                    compressed.write(json.dumps({"op": kind, "uuid": uuid, "package": package},
                                                 ensure_ascii=False).encode() + b"\n")
             for uuid in sorted(prior):
                 reason = "reviewed_fixture_exclusion" if uuid in (tombstones or {}) else "absent_from_catalog"
@@ -324,7 +379,7 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
         count = sum(1 for _ in records(retained))
 
     observed_at = datetime.now(timezone.utc).isoformat()
-    grouped = {"release": [], "mirror": [], "registry_addition": [], "registry_yank": [], "runtime_observation": []}
+    grouped = {"release": [], "mirror": [], "registry_addition": [], "registry_yank": [], "runtime_observation": [], "runtime_regression": []}
     history_path = partial / SNAPSHOT_HISTORY
     with history_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
         package_events = list(dated_observations(retained, root, per_package=True, pkgeval_history=compressed))
@@ -364,6 +419,8 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
                 "observations_sha256": digest(evidence_path),
                 "pkgeval_history_sha256": digest(history_path),
                 "observed_at": observed_at}
+    if tombstones:
+        document["fixture_history_sha256"] = retain_fixture_history(partial, tombstones)
     if registry_generation:
         document["registry_generation"] = registry_generation.name
     publisher_events = list(dated_releases(retained))

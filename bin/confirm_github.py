@@ -23,9 +23,26 @@ ENVIRONMENT_CHECKS = 4
 
 
 def candidates(discovery):
+    page_limits = {}
     for path in sorted(discovery.glob("github-*.json")):
         if path.name.startswith("github-code-"):
             continue
+        partition, _, page = path.stem.rpartition("-")
+        if page.isdecimal():
+            if partition not in page_limits:
+                try:
+                    receipt = json.loads((discovery / "coverage" / f"{partition}.json").read_text())
+                except FileNotFoundError:
+                    receipt = {}
+                expected = receipt.get("expected_pages")
+                page_limits[partition] = (
+                    expected if receipt.get("status") == "pages_observed"
+                    and type(expected) is int and expected > 0 else None
+                )
+            limit = page_limits[partition]
+            # Pages from a larger earlier result remain on disk as evidence.
+            if limit is not None and int(page) > limit:
+                continue
         for repo in json.loads(path.read_text())["items"]:
             name = repo["full_name"]
             description = repo.get("description") or ""

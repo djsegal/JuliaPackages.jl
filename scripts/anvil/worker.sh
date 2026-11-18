@@ -15,6 +15,9 @@ mkdir -p "$job/outputs"
 if [ "$mode" = bootstrap ]; then
     exec bash scripts/anvil/bootstrap.sh "$data" "$job"
 fi
+# Anvil raises the laptop pilot budgets explicitly. Values and reasons: docs/evidence/census1415/report.md.
+export CENSUS_CAPSULE_BUDGETS
+CENSUS_CAPSULE_BUDGETS=$(cat scripts/anvil/budgets.json)
 cc -O2 -Wall -Wextra -Werror scripts/anvil/fence.c -o "$job/census-fence"
 args=()
 if [ "$mode" = fixture ]; then

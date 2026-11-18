@@ -41,9 +41,10 @@ def retry_at(error, now):
     try:
         retry = now + int(delay) if delay.isdecimal() else parsedate_to_datetime(delay).timestamp()
     except (ValueError, OverflowError):
-        retry = now + 1800
+        retry = 0
     reset = error.headers.get("RateLimit-Reset", "")
-    return max(now + 2, retry, int(reset) if reset.isdecimal() else 0)
+    window = max(retry, int(reset) if reset.isdecimal() else 0)
+    return max(now + 2, window or now + 1800)
 
 
 def request_json(url, limit=1_000_000):
@@ -53,6 +54,36 @@ def request_json(url, limit=1_000_000):
         if len(body) > limit:
             raise ValueError("response_size_limit")
         return json.loads(body), result.headers
+
+
+def conditional_page(url, path, limit=4_000_000):
+    """Revalidate only a retained payload from the same URL."""
+    metadata = path.with_suffix(".http")
+    previous = json.loads(metadata.read_text()) if path.is_file() and metadata.is_file() else {}
+    headers = {"User-Agent": "JuliaPackages catalog discovery"}
+    retained = path.read_bytes() if previous.get("url") == url else None
+    if retained is not None and sha256(retained).hexdigest() == previous.get("payload_sha256"):
+        for validator, condition in (("ETag", "If-None-Match"), ("Last-Modified", "If-Modified-Since")):
+            if value := previous["headers"].get(validator):
+                headers[condition] = value
+    time.sleep(2)
+    try:
+        with OPENER.open(Request(url, headers=headers), timeout=20) as response:
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                raise ValueError("response_size_limit")
+            return json.loads(body), {key: response.headers[key] for key in ("ETag", "Last-Modified", "Link")
+                                      if response.headers.get(key)}
+    except HTTPError as error:
+        if error.code != 304 or len(headers) == 1:
+            raise
+        return json.loads(retained), previous["headers"]
+
+
+def save_page(path, payload, url, headers):
+    save(path, payload)
+    save(path.with_suffix(".http"), {"url": url, "headers": headers,
+                                    "payload_sha256": sha256(path.read_bytes()).hexdigest()})
 
 
 GITLAB_PROJECTS = "https://gitlab.com/api/v4/projects"
@@ -95,7 +126,9 @@ def gitlab_language(discovery, pages=2):
     for _ in range(pages):
         cursor = {"id_after": after} if after else {}
         try:
-            rows, headers = request_json(next_link or GITLAB_PROJECTS + "?" + urlencode({**LANGUAGE_QUERY, **cursor}), 4_000_000)
+            url = next_link or GITLAB_PROJECTS + "?" + urlencode({**LANGUAGE_QUERY, **cursor})
+            page = discovery / f"gitlab-cursor-{after}.cache"
+            rows, headers = conditional_page(url, page)
         except HTTPError as error:
             if error.code == 429:
                 retry = retry_at(error, time.time())
@@ -119,8 +152,10 @@ def gitlab_language(discovery, pages=2):
         if ids:
             save(discovery / f"gitlab-language-{ids[0]}-{ids[-1]}.json", rows)
             after = ids[-1]
+        save_page(page, rows, url, headers)
         next_link = links[0] if links else None
-        state = {"after": after, "scan_started_at": start, "caught_up_at": None if links else now,
+        state = {"after": after, "scan_started_at": start, "last_success_at": time.time(),
+                 "caught_up_at": None if links else time.time(),
                  "next_url": next_link}
         save(state_path, state)
         if not links:
@@ -387,7 +422,8 @@ def run(forge, discovery, cache, catalog, limit):
         for record in map(json.loads, stream):
             known_uuids.add(record["uuid"])
             if repository := record.get("repository"):
-                known_origins.add(repository.removesuffix(".git").casefold())
+                if not record.get("subdir"):
+                    known_origins.add(repository.rstrip("/").removesuffix(".git").casefold())
                 declaration = record.get("project_declarations") or {}
                 if (record.get("status") == "verified" and not record.get("registrations") and not record.get("subdir")
                         and not record.get("source_authority") and exact_forge_root(repository) == repository
@@ -395,7 +431,8 @@ def run(forge, discovery, cache, catalog, limit):
                             "verified_pinned_forge_blobs", "verified_archive_pinned_blobs_at_live_publisher_head"}):
                     recheck.append(record)
     archive_cooldowns = [discovery / f"{forge}.retry", discovery / f"{forge}.language-retry"]
-    archive_allowed = all(not path.is_file() or float(path.read_text()) <= now for path in archive_cooldowns)
+    host_retry = max((float(path.read_text()) for path in archive_cooldowns if path.is_file()), default=0)
+    archive_allowed = host_retry <= now
     refreshed = {}
     if archive_allowed and now >= retry:
         refreshed, delay = recheck_publishers(forge, discovery, cache, recheck, now)
@@ -429,7 +466,7 @@ def run(forge, discovery, cache, catalog, limit):
     priority = small_names[:limit - limit // 4]
     secondary = other_names[:limit - len(priority)]
     batch = priority + secondary + small_names[len(priority):limit - len(secondary)]
-    if now >= retry:
+    if archive_allowed and now >= retry:
         archive_attempts = 0
         for _, origin, row, target in batch:
             if row.get("archive_origin_lead"):
@@ -468,6 +505,7 @@ def run(forge, discovery, cache, catalog, limit):
             save(target, record)
             attempted += 1
     counts["pending"] = len(queue) - attempted
+    retry = max(retry, host_retry)
     return {"counts": dict(counts), "attempted": attempted, "known_publishers": refreshed,
             "retry_at": retry if retry > now else None}
 

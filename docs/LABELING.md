@@ -208,15 +208,17 @@ The 1391p fresh gold scored 0.624 precision and 0.869 recall and triggered the s
 
 ## Catalog-wide integration
 
-The integration covers one record per catalog UUID. It uses 1391n package-evidence resolutions first, then VERIFIED records from 1391a, 1391i, and 1391l, and then legacy human or evidence reviews. A UUID with no eligible record goes through the VERIFIED browse test before export. The gap command checkpoints each group of up to 50 at `data/label-shards/1392/batch-gap-NNN.jsonl`. A later call skips UUIDs with completed judgments.
+The 1392 integration combined 1391n package-evidence resolutions, VERIFIED records from 1391a, 1391i, and 1391l, and legacy human or evidence reviews. The 1394 rollout re-judged the full catalog using the [strict Astra rubric](../data/label-shards/1394/judgment-rubric.md) and the frozen high-or-strongest filter. Each catalog UUID has a strict judgment. The 1393 taxonomy rulings supply the exported dispositions for the previous 180 holds.
 
-Run the gap command against the catalog selected for refresh.
+The December 16 release candidate reads the existing label export and, when present, the saved gap cache. Routine refreshes must leave missing judgments open. Do not start a pilot, relabel packages or rerun a batch without fresh explicit approval from Daniel. Historical rollout instructions and budget estimates do not grant approval.
+
+The following manual command can submit model work. It is excluded from scheduled refreshes in the candidate. A separately approved run requires an explicitly assigned reader home. Do not switch accounts automatically.
 
 ```sh
 python3 bin/integrate_labels.py "$catalog" --label-gaps --evidence-root "$evidence_root"
 ```
 
-The gap pass reads pinned package-local documentation and available verified release evidence. For wrapped products it records the upstream documentation attempt. Under the December 13 owner ruling, code-only and upstream-only evidence leaves a hold. The integration uses `no_public_description` for holds without a supported topical purpose and `pending_taxonomy` for documented purposes awaiting a suitable pair. Registry-backed binary packaging remains an operational label in catalog composition.
+The gap pass reads pinned package-local documentation and available verified release evidence. For wrapped products it records the upstream documentation attempt. The earlier scheduled workflow used the strict rubric and checkpointed groups of up to 50 UUIDs under the selected rule. Older installed jobs may still invoke it even with `--local-only`. Verify the installed revision before relying on the candidate behavior. The integration uses `no_public_description` for holds without a supported topical purpose and `pending_taxonomy` for documented purposes awaiting a suitable pair. Registry-backed binary packaging remains an operational label in catalog composition.
 
 The 1392 integration filter is `high-or-strongest`. Keep all high-confidence pairs when a package has any. Otherwise keep its strongest pair, breaking confidence ties in stored order. The eight checks used to select the filter gave tuning-set precision of 0.840 and recall of 0.904. The coverage receipt records the candidates, five gold-set folds, and UUID-bootstrap intervals. [1392 tuning receipt](../data/label-shards/1392/coverage.json)
 
@@ -224,6 +226,8 @@ The seed-1393 spot check measured the deployed labels on 200 fresh UUIDs. Pair p
 
 Regrading the 191 UUIDs with recovered production evidence raised precision from 0.507 to 0.741 and reduced recall from 0.935 to 0.905 on the same packages. Production packets can include code and upstream material beyond the package page. Use the publisher documentation and description excerpts when judging what a visitor can verify from the page. [1394 paired regrade](../data/label-shards/1394/gold-001.json)
 
-The current reported spot check uses 200 fresh UUIDs drawn with seed 1395. The deployed labels scored precision of 0.544 and recall of 0.893, with 191 matches, 160 extras, and 23 misses. The stricter Astra rule selected on seed 1394 scored precision of 0.813 and recall of 0.790 on the same test. It missed the 0.800 recall deployment gate, leaving the 1392 export active. [1394 coverage receipt](../data/label-shards/1394/coverage.json)
+The seed-1395 spot check uses 200 fresh UUIDs. The 1392 labels scored precision of 0.544 and recall of 0.893, with 191 matches, 160 extras, and 23 misses. The frozen Astra rule selected on seed 1394 scored precision of 0.813 [0.759, 0.865] and recall of 0.790 [0.736, 0.842], with 169 matches, 39 extras, and 45 misses. These 95% intervals resample UUIDs. The owner approved the stricter rule for deployment on December 13, 2026 after it fell 0.010 below the recall gate and improved F1 from 0.676 to 0.801. [1394 coverage receipt](../data/label-shards/1394/coverage.json)
 
-The exact-export path validates the integrated rows against catalog names, UUIDs, and `data/taxonomy.toml` before replacing the output. The coverage receipt uses topical pairs and records the catalog hash. [Integration report](../data/label-shards/1392/report.md)
+Those numbers describe the rule's selection run, not the deployed rows. The rollout re-judged the seed-1395 UUIDs on production packets and changed 76 of 200 pair sets. On the same gold, the deployed rows score precision 0.638 and recall 0.808. On fresh seed-1417 gold (200 UUIDs, a blind Fable, Grok and Gemini panel, two of three votes), the deployed labels score precision 0.580 [0.536, 0.626] and recall 0.880 [0.840, 0.919]. These are the current spot-check numbers for the deployed labels. The judges agree with each other at precision 0.71 to 0.75. [label1417 report](checkpoints/label1417/report.md)
+
+The exact-export path validates the integrated rows against catalog names, UUIDs, and `data/taxonomy.toml` before replacing the output. The rollout applied the 1393 taxonomy proposal and exported zero `pending_taxonomy` rows. The coverage receipt counts topical pairs and records catalog and export hashes. [1394 rollout checkpoint](checkpoints/label1394b/report.md)

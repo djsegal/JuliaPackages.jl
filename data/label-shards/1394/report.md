@@ -2,7 +2,7 @@
 - The 200-UUID regrade with nine original-packet fallbacks scored P 0.740 and R 0.893. The measurement gain was substantial, but matched precision missed the 0.75 threshold.
 - Development on seed 1394 selected the stricter Astra judgment with high-or-strongest filtering at P 0.850 and R 0.834.
 - Fresh test on seed 1395 scored the frozen rule at P 0.813 and R 0.790, versus deployed 1392 at P 0.544 and R 0.893.
-- The rule missed the 0.800 recall deployment gate and cleared the lower kill floor. The deployed export validates at 44,544 UUIDs with 180 pending.
+- The rule missed the 0.800 recall deployment gate and cleared the lower kill floor. The owner approved the strict replay for all 44,544 UUIDs.
 
 ## Evidence comparison
 
@@ -51,4 +51,4 @@ The candidate eliminated 121 false positives and lost 22 true positives relative
 
 ## Coverage and landing
 
-The reported spot check for the deployed labels is the seed-1395 baseline, P 0.544 and R 0.893 on 200 fresh UUIDs. The eight reused 1392 checks remain tuning results. The exact exporter reproduced the deployed file byte for byte with 39,376 labeled, 4,988 `no_public_description`, and 180 `pending_taxonomy` records. The taxonomy-only replay verified 39,388 labeled, 5,156 `no_public_description`, and zero pending on the same 44,544 UUIDs. That trial remains separate from the deployed export. [Coverage receipt](coverage.json)
+The reported spot check is the frozen seed-1395 strict-rule test, with precision 0.813 [0.759, 0.865] and recall 0.790 [0.736, 0.842] on 200 fresh UUIDs. The eight reused 1392 checks remain tuning results. Before the strict rollout, the exact exporter reproduced the 1392 file byte for byte with 39,376 labeled, 4,988 `no_public_description`, and 180 `pending_taxonomy` records. The taxonomy-only trial verified 39,388 labeled, 5,156 `no_public_description`, and zero pending on the same 44,544 UUIDs. The final strict export and the owner ruling are recorded in the rollout checkpoint. [Coverage receipt](coverage.json) · [Rollout checkpoint](../../docs/evidence/label1394b/report.md)

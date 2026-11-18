@@ -142,7 +142,7 @@ def parse_production(reply, packets, taxonomy, run):
         return records, errors
 
 
-def astra(prompt, run, model=MODEL):
+def astra(prompt, run, model=MODEL, *, https=False):
     run.mkdir()
     with tempfile.TemporaryDirectory(prefix="astra-label-") as directory:
         packet = Path(directory)
@@ -150,10 +150,13 @@ def astra(prompt, run, model=MODEL):
         brief.write_text(prompt)
         (packet / "packet_manifest.json").write_text('{"reader_images": []}\n')
         output = run.resolve() / "reply.json"
+        command = ["bash", ASTRA, "-m", model, "--effort", "medium",
+                   "-C", packet, "-f", brief, "-o", output]
+        if https:
+            command.append("--https")
         with (run / "route.log").open("w") as log:
             result = subprocess.run(
-                ["bash", ASTRA, "-m", model, "--effort", "medium",
-                 "-C", packet, "-f", brief, "-o", output],
+                command,
                 env={**os.environ, "ASTRA_PACKET_READER": "1"}, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT,
             )

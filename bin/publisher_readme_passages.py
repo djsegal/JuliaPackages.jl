@@ -212,7 +212,8 @@ def refresh_publisher_readmes(root, catalog, rails, limit=64):
     if not receipts:
         return {"stage": "no_verified_mirrors", "attempts": 0}
     state = root / "maintenance/publisher-readme-refresh.json"
-    output = root / "maintenance/publisher-readme-refresh.jsonl"
+    published = root / "maintenance/publisher-readme-refresh.jsonl"
+    output = published.with_suffix(".jsonl.partial")
     previous = json.loads(state.read_text()) if state.is_file() else {}
     updates, counts, started = {}, Counter(), monotonic()
     with catalog.open() as stream, output.open("w") as target, ThreadPoolExecutor(max_workers=2) as workers:
@@ -236,6 +237,7 @@ def refresh_publisher_readmes(root, catalog, rails, limit=64):
             env=dict(os.environ, JULIAPACKAGES_PASSAGES=str(output), JULIAPACKAGES_PASSAGE_SHA256=digest,
                      JULIAPACKAGES_PASSAGE_CURRENT_ONLY="1"), cwd=rails, text=True, timeout=90)
         stats.update(shard_sha256=digest, import_receipt=json.loads(result))
+        output.replace(published)
     if updates:
         state_temp = state.with_suffix(".partial")
         state_temp.write_text(json.dumps({**previous, **updates}, sort_keys=True) + "\n")

@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 from urllib.parse import urlencode
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -195,13 +195,15 @@ def retry_repository_leaves(root, limit):
         if receipt["status"] == "pages_observed" and receipt.get("unique_repositories") == receipt["advertised"]:
             continue
         expected = receipt["expected_pages"]
-        _, cached = cached_repository_pages(root, partition, expected)
+        paths, cached = cached_repository_pages(root, partition, expected)
         if cached:
             complete, counts = repository_page_counts(cached)
         else:
             complete, counts = False, {"advertised": receipt["advertised"], "unique_repositories": 0, "received_rows": 0}
-        if complete:
-            coverage(root, partition, "pages_observed", **counts, expected_pages=expected, retry_after=receipt["retry_after"])
+        if complete and len(cached) == expected:
+            due = min(path.stat().st_mtime for path in paths) + BoundaryRefresh.age
+            coverage(root, partition, "pages_observed", **counts, expected_pages=expected,
+                     retry_after=receipt.get("retry_after", due))
             continue
         if receipt["status"] == "pages_observed":
             coverage(root, partition, "repository_count_mismatch", **counts, expected_pages=expected)
@@ -367,7 +369,9 @@ def retry_project_leaves(root, limit):
                 coverage(root, partition, "stable", **details, expected_pages=len(fresh),
                          retry_after=time.time() + BoundaryRefresh.age, **ancestry)
                 continue
-            unstable_total = (status == fresh_status == "project_count_mismatch"
+            # Failed child fetches leave no cached pages. The prior mismatch lives in the receipt.
+            prior_status = receipt.get("retry_observation", {}).get("status") if status == "missing_pages" else status
+            unstable_total = (prior_status == fresh_status == "project_count_mismatch"
                               and len(details["page_advertisements"]) > 1)
             if (unstable_total or (ancestry and fresh_status == "capped")) and int(lower) < int(upper):
                 midpoint = (int(lower) + int(upper)) // 2
@@ -391,6 +395,8 @@ def retry_project_leaves(root, limit):
 
 
 def other_forge(root, forge, refresh):
+    from confirm_forges import conditional_page, retry_at, save, save_page
+
     urls = {
         "gitlab": "https://gitlab.com/api/v4/projects",
         "codeberg": "https://codeberg.org/api/v1/repos/search",
@@ -404,6 +410,7 @@ def other_forge(root, forge, refresh):
     new_pages = 8
     for keyword in (".jl", "julia"):
         page = 1
+        last_success = None
         while True:
             fields = (
                 {"search": keyword, "simple": "true", "visibility": "public",
@@ -412,41 +419,52 @@ def other_forge(root, forge, refresh):
             )
             url = urls[forge] + "?" + urlencode(fields)
 
-            def get():
-                time.sleep(1)
-                request = Request(url, headers={"User-Agent": "JuliaPackages catalog discovery"})
-                with urlopen(request, timeout=30) as response:
-                    return json.load(response)
-
             try:
                 path = root / f"{forge}-{keyword}-{page}.json"
                 next_path = root / f"{forge}-{keyword}-{page + 1}.json"
-                if not path.is_file():
-                    if new_pages == 0:
-                        coverage(root, f"{forge}-{keyword}", "page_budget_pending", next_page=page,
-                                 retry_after=time.time())
-                        return False
+                exists = path.is_file()
+                revalidate = (exists and refresh.budget > 0 and (page == 1 or not next_path.is_file())
+                              and time.time() - path.stat().st_mtime >= refresh.age)
+                if not exists and new_pages == 0:
+                    coverage(root, f"{forge}-{keyword}", "page_budget_pending", next_page=page,
+                             last_success_at=last_success, retry_after=time.time())
+                    break
+                if not exists:
                     new_pages -= 1
-                payload = refresh.read(path, get, boundary=(page == 1 or not next_path.is_file()))
+                if revalidate:
+                    refresh.budget -= 1
+                if not exists or revalidate:
+                    payload, headers = conditional_page(url, path)
+                    rows = payload if forge == "gitlab" else payload["data"]
+                    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                        raise ValueError("Invalid forge search response")
+                    save_page(path, payload, url, headers)
+                else:
+                    payload = json.loads(path.read_text())
+                last_success = max(last_success or 0, path.stat().st_mtime)
             except HTTPError as error:
                 if error.code == 429:
-                    retry = error.headers.get("Retry-After", "")
-                    reset = error.headers.get("RateLimit-Reset", "")
-                    boundary = max(time.time() + (int(retry) if retry.isdecimal() else 1800),
-                                   int(reset) if reset.isdecimal() else 0)
-                    backoff.write_text(str(int(boundary)))
-                    coverage(root, f"{forge}-{keyword}", "http_429", next_page=page, retry_after=boundary)
+                    boundary = retry_at(error, time.time())
+                    save(backoff, boundary)
+                    coverage(root, f"{forge}-{keyword}", "http_429", next_page=page,
+                             last_success_at=last_success, retry_after=boundary)
                     raise RuntimeError(f"{forge} returned HTTP 429; next attempt after {int(boundary)} UTC epoch") from error
                 coverage(root, f"{forge}-{keyword}", f"http_{error.code}", next_page=page,
-                         retry_after=time.time() + 1800)
-                raise
+                         last_success_at=last_success, retry_after=time.time() + 1800)
+                break
+            except (URLError, TimeoutError, ValueError, KeyError) as error:
+                coverage(root, f"{forge}-{keyword}", type(error).__name__, next_page=page,
+                         last_success_at=last_success, retry_after=time.time() + 1800)
+                break
             rows = payload if forge == "gitlab" else payload["data"]
             if len(rows) < 50:
                 coverage(root, f"{forge}-{keyword}", "terminal_page_observed",
-                         terminal_page=page, last_page_rows=len(rows), retry_after=time.time() + refresh.age)
+                         terminal_page=page, last_page_rows=len(rows), last_success_at=last_success,
+                         retry_after=last_success + refresh.age)
                 break
             page += 1
-    return True
+    return all(json.loads((root / "coverage" / f"{forge}-{keyword}.json").read_text())["status"]
+               == "terminal_page_observed" for keyword in (".jl", "julia"))
 
 
 def github_registries(root, archive_dir):

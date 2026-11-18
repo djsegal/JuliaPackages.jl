@@ -29,6 +29,7 @@ from storage_guard import STOP_AT
 CAMPAIGN = Path("build-census/campaign-1377zzzs")
 THROUGHPUT = Path(__file__).resolve().parents[1] / "docs/evidence/1377zzzs/throughput.tsv"
 MAX_SHARDS = 2
+RECENT_ARCHIVES = 16
 
 
 def atomic_text(path, text):
@@ -71,8 +72,15 @@ def build_receipts(root):
     return sorted(set(paths))
 
 
-def prior_results(root, active, candidates, heavy=None, *, per_platform=False, visit=None, first=None):
+def prior_results(root, active, candidates, heavy=None, *, per_platform=False, visit=None, first=None, carry=False):
+    """Latest outcome per root and platform.
+
+    Verified outcomes and outcomes from the active generation always apply. With ``carry``, a root that has
+    neither keeps its latest outcome from an earlier generation while its coordinate is unchanged; the
+    coordinate (UUID, registry, version, tree) is the key, so a new version is a new root.
+    """
     outcomes = {}
+    carried = {}
     windows = defaultdict(list)
     for path in build_receipts(root):
         body = path.read_bytes()
@@ -97,7 +105,8 @@ def prior_results(root, active, candidates, heavy=None, *, per_platform=False, v
             if identity in admitted:
                 raise LedgerConflict(f"Duplicate census root {key} in {path}")
             admitted.add(identity)
-            active_result = (result.get("registry_generation") or receipt.get("registry_generation")) == active
+            result["registry_generation"] = result.get("registry_generation") or receipt.get("registry_generation")
+            active_result = result["registry_generation"] == active
             if heavy is not None and system == tiers.MACOS and active_result and (
                     needs_coverage_retry(result)
                     or result.get("closure", {}).get("publisher_sources", 0) > MAX_SOURCE_CLOSURE):
@@ -108,15 +117,22 @@ def prior_results(root, active, candidates, heavy=None, *, per_platform=False, v
             windows[identity].append((start, end, path, fingerprint))
             if not recorded_outcome(result):
                 continue
-            if result["status"] == "verified" or active_result:
+            if carry:
+                result["receipt_sha256"] = fingerprint.hex()
+            if identity not in carried or end >= carried[identity][0]:
+                carried[identity] = (end, result)
+            applies = result["status"] == "verified" or active_result
+            if applies:
                 # The latest applicable terminal receipt wins, including a failed retry.
                 if identity not in outcomes or end >= outcomes[identity][0]:
                     outcomes[identity] = (end, result)
-                if first is not None and not needs_coverage_retry(result):
-                    observed = datetime.fromtimestamp(end, timezone.utc)
-                    first[identity] = min(first.get(identity, observed), observed)
+            if (applies or carry) and first is not None and not needs_coverage_retry(result):
+                observed = datetime.fromtimestamp(end, timezone.utc)
+                first[identity] = min(first.get(identity, observed), observed)
         if visit is not None:
             visit(path, receipt)
+    if carry:
+        outcomes = carried | outcomes
     if per_platform:
         return {identity: result for identity, (_, result) in outcomes.items()}
     return {key: result for (key, system), (_, result) in outcomes.items() if system == tiers.MACOS}
@@ -166,7 +182,10 @@ def progress(directory, active, rows, outcomes, policy=None):
                "policy_only": len(finished) - verified - failed}
     if policy is not None:
         summary.update(policy.details())
-    atomic_text(directory / "latest.json", json.dumps(summary) + "\n")
+    publication = dict(summary)
+    if policy is not None:
+        publication["package_shards"] = policy.package_shards(directory, outcomes)
+    atomic_text(directory / "latest.json", json.dumps(publication) + "\n")
     return summary
 
 
@@ -236,22 +255,36 @@ def campaign_pending(root, active):
     return summary.get("observation_window") != window
 
 
-def start_shard(root, work, shard, active, registries, owner, queue):
+def start_shard(root, work, shard, active, registries, owner, recent, queue):
     scope = {GENERAL: registries[GENERAL]} if shard[0]["registry_uuid"] == GENERAL else registries
     atomic_text(work / "admission.json", json.dumps([active, scope, shard]))
     atomic_text(work / "queue", queue + "\n")
-    return subprocess.Popen([sys.executable, "-B", __file__, str(root), str(work)],
+    return subprocess.Popen([sys.executable, "-B", __file__, str(root), str(work),
+                             *(name for _, name in recent[:RECENT_ARCHIVES])],
                             pass_fds=(owner.fileno(),))
 
 
-def run_shard(root, work):
+def recent_archives(work, names):
+    # Only published siblings of this admission can supply local cache candidates.
+    for name in names[:RECENT_ARCHIVES]:
+        if not name.name.startswith("shard-") or name != Path(name.name):
+            continue
+        sibling = work.parent / name
+        cache = sibling / "acquired"
+        receipt = sibling / "receipt.json"
+        if (sibling != work and not sibling.is_symlink() and not receipt.is_symlink()
+                and receipt.is_file() and not cache.is_symlink() and cache.is_dir()):
+            yield cache
+
+
+def run_shard(root, work, *recent):
     active, scope, shard = json.loads((work / "admission.json").read_text())
     queue_path = work / "queue"
     queue = {"campaign_queue": queue_path.read_text().strip()} if queue_path.is_file() else {}
     archive = scope[GENERAL]
     general_only = shard[0]["registry_uuid"] == GENERAL
     try:
-        run(root, work, shard, archive["sha256"], general_only, True, (), archive,
+        run(root, work, shard, archive["sha256"], general_only, True, tuple(recent_archives(work, recent)), archive,
             {"scope": "campaign_1377zzzs" if general_only else CURRENT_FULL_REGISTRY_SCOPE,
              "registry_generation": active, "skip_empty_artifact_scan": True,
              "coverage_policy": COVERAGE_POLICY,
@@ -313,7 +346,7 @@ def run_campaign(root):
 
 class TierLedger:
     def __init__(self, root, active, rows, heavy):
-        self.root, self.rows = root, rows
+        self.root, self.rows, self.active = root, rows, active
         self.window, self.counts = tiers.downloads(root)
         self.anvil_reserved = tiers.reserved_roots(root)
         self.wrappers = {coordinate(row): row for row in rows if row["name"].endswith("_jll")}
@@ -321,26 +354,93 @@ class TierLedger:
         for key in list(self.states):
             if self.counts.get(key[0], 0):
                 self.states[key].pop(None, None)
+        self.precompile_limits = set()
+        self.solo_limits = set()
         self.matches = []
+        self.shards = defaultdict(list)
+        self.checksums = {}
+        self.dirty = set()
+        self.receipts = defaultdict(dict)
+        for row in rows:
+            bucket = sha256(row["uuid"].encode()).hexdigest()[:2]
+            self.shards[bucket].append(row)
+            self.dirty.add(bucket)
         self.builds = defaultdict(dict)
         self.build_times = defaultdict(dict)
+        self.families = defaultdict(dict)
+        self.generations = defaultdict(dict)
         self.policy_times = defaultdict(dict)
         for key, systems in self.states.items():
             for system, outcome in systems.items():
                 if system is not None:
                     self.policy_times[key][system] = datetime.fromisoformat(outcome["observed_at"])
+        self.recent = []
         first = {}
         previous = prior_results(root, active, {coordinate(row) for row in rows}, heavy,
-                                 per_platform=True, visit=self.visit, first=first)
+                                 per_platform=True, visit=self.visit, first=first, carry=True)
         for (key, system), result in previous.items():
             if not needs_campaign_retry(result, system == tiers.MACOS and key in heavy):
-                self.builds[key][system] = result["status"]
+                self.record(key, system, result)
                 self.build_times[key][system] = first.get((key, system), datetime.now(timezone.utc))
         self.requeued = {key: result for (key, system), result in previous.items()
                          if system == tiers.MACOS and needs_campaign_retry(result, key in heavy)}
         heavy.update(self.requeued)
 
+    def record(self, key, system, result):
+        self.dirty.add(sha256(key[0].encode()).hexdigest()[:2])
+        self.receipts[key][system] = result["receipt_sha256"]
+        self.builds[key][system] = result["status"]
+        self.families[key][system] = tiers.family(result)
+        self.generations[key][system] = result.get("registry_generation")
+
+    def package_shards(self, directory, outcomes):
+        """Publish only changed buckets. Readers verify each against latest.json."""
+        base = directory / "packages"
+        base.mkdir(exist_ok=True)
+        for bucket in self.dirty:
+            entries = []
+            for row in self.shards[bucket]:
+                key = coordinate(row)
+                status = outcomes.get(key, "pending")
+                entry = dict(row, status=status, tier=tiers.tier(self.counts.get(key[0], 0)))
+                if systems := self.builds.get(key):
+                    system = min(systems, key=lambda name: systems[name] != "verified")
+                    entry.update(platform=system, receipt_sha256=self.receipts[key][system],
+                                 observed_generation=self.generations[key][system],
+                                 reason=self.families[key][system])
+                elif status == tiers.EXERCISED:
+                    system = min(name for name in self.states[key] if name is not None)
+                    evidence = self.states[key][system]
+                    entry.update(platform=system, dependent_uuid=evidence["dependent"]["uuid"],
+                                 receipt_sha256=evidence["dependent_receipt_sha256"],
+                                 manifest_sha256=evidence["manifest_sha256"])
+                elif status == tiers.NO_USE:
+                    entry.update(window=self.window)
+                entries.append(entry)
+            body = json.dumps(entries, sort_keys=True, separators=(",", ":")) + "\n"
+            atomic_text(base / f"{bucket}.json", body)
+            self.checksums[bucket] = sha256(body.encode()).hexdigest()
+        self.dirty.clear()
+        return self.checksums.copy()
+
+    def stale(self):
+        """Roots whose only outcomes are failures carried from an earlier generation."""
+        return {key for key, systems in self.builds.items() if systems and not any(
+            status == "verified" or self.generations[key][system] == self.active
+            for system, status in systems.items())}
+
     def visit(self, path, receipt):
+        # Only count sealed attempts from this local campaign and registry generation.
+        if path.parent.parent == self.root / CAMPAIGN / self.active / "attempts":
+            self.recent.append((path.stat().st_mtime_ns, path.parent.name))
+            self.recent.sort(reverse=True)
+            del self.recent[RECENT_ARCHIVES:]
+            for result in receipt["results"]:
+                if result["status"] == "precompile_julia_limit":
+                    key = coordinate(result["request"])
+                    self.precompile_limits.add(key)
+                    if len(receipt["results"]) == 1 and path.with_name("solo-retry").is_file():
+                        self.solo_limits.add(key)
         self.matches.extend(tiers.dependent_matches(self.root, path, receipt, self.wrappers, self.states))
 
     def publish(self):
@@ -350,6 +450,7 @@ class TierLedger:
             for result in results:
                 key = coordinate(result["request"])
                 system = result.get("platform")
+                self.dirty.add(sha256(key[0].encode()).hexdigest()[:2])
                 self.states[key][system] = result
                 if system is not None:
                     self.policy_times[key][system] = datetime.fromisoformat(observed)
@@ -366,7 +467,7 @@ class TierLedger:
     def details(self):
         return dict(anvil_reserved=len(self.anvil_reserved), anvil_reservation_scope=tiers.RESERVATION_SCOPE,
                     **tiers.details(self.rows, self.window, self.counts, self.states, self.builds,
-                                    self.build_times, self.policy_times))
+                                    self.build_times, self.policy_times, self.families, self.generations))
 
 
 def tier_input_stamp(root):
@@ -474,9 +575,12 @@ def drain(root, owner, stopping):
                 publish_receipt(work)
                 sync_seconds = monotonic() - sealing_started
                 observed = datetime.fromisoformat(receipt["observed_at"]) if "observed_at" in receipt else datetime.now(timezone.utc)
-                for key, status in recorded.items():
-                    policy.builds[key][tiers.MACOS] = status
-                    policy.build_times[key][tiers.MACOS] = observed
+                checksum = sha256((work / "receipt.json").read_bytes()).hexdigest()
+                for row in receipt["results"]:
+                    if recorded_outcome(row):
+                        key = coordinate(row["request"])
+                        policy.record(key, tiers.MACOS, {**row, "registry_generation": current, "receipt_sha256": checksum})
+                        policy.build_times[key][tiers.MACOS] = observed
                 policy.visit(work / "receipt.json", receipt)
                 policy.publish()
                 outcomes = policy.status()
@@ -509,10 +613,28 @@ def drain(root, owner, stopping):
         if not pending:
             throughput(directory)
             return
+        # Give a capacity-limited precompile one solo retry. Repeated contention
+        # stays pending, including after a controller restart, without blocking other roots.
+        limits = policy.precompile_limits
+        pending = [row for row in pending if coordinate(row) not in policy.solo_limits]
+        if not pending and not inflight:
+            print(json.dumps({"state": "precompile_capacity_deferred", "generation": active}), flush=True)
+            return
         first_tier = [row for row in pending if tiers.tier(policy.counts.get(row["uuid"], 0)) == 1]
         ready = [row for row in first_tier or pending if coordinate(row) not in reserved
                  and retries.get(coordinate(row), 0) <= started]
-        queue, shard = choose_shard(ready, heavy, {job[4] for job in inflight.values()})
+        solo = next((row for row in ready if coordinate(row) in limits), None)
+        if any(limits.intersection(job[2]) for job in inflight.values()):
+            sleep(0.25)
+            continue
+        if solo and not inflight and not julia_count():
+            queue = "heavy" if coordinate(solo) in heavy else "normal"
+            shard = [solo]
+        else:
+            if solo:
+                ready = [row for row in ready if coordinate(row) not in limits]
+            queue, shard = choose_shard(ready, heavy, {job[4] for job in inflight.values()})
+        retry_alone = bool(shard and coordinate(shard[0]) in limits)
         wait = "workers"
         if len(inflight) < MAX_SHARDS and shard:
             if shutil.disk_usage(Path.home()).free < LAPTOP_FLOOR or pause_active(root):
@@ -532,11 +654,13 @@ def drain(root, owner, stopping):
                     else:
                         if tier_input_stamp(root) != stamp:
                             wait = "tier_update"
-                        elif not campaign_slots(inflight):
+                        elif campaign_slots(inflight) < (MAX_SHARDS if retry_alone else 1):
                             wait = "julia_slot"
                         else:
                             work = Path(mkdtemp(prefix="shard-", dir=attempts))
-                            worker = start_shard(root, work, shard, current, registries, owner, queue)
+                            if retry_alone:
+                                (work / "solo-retry").touch()
+                            worker = start_shard(root, work, shard, current, registries, owner, policy.recent, queue)
                             keys = {coordinate(row) for row in shard}
                             inflight[worker.pid] = (worker, work, keys, monotonic() - started, queue)
                             print(json.dumps({"state": "shard_started", "shard": work.name, "worker": worker.pid,

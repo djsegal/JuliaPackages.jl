@@ -32,6 +32,7 @@ from registry_census import public_url
 DATA = astra.ROOT / "data"
 SHARDS = DATA / "label-shards"
 OUTPUT = SHARDS / "1392"
+STRICT_COVERAGE = SHARDS / "1394/coverage.json"
 REVIEW_METHODS = {
     "readme_review", "package_evidence_review", "metadata_only_review",
     "checked_upstream_archive_1377h", "astra_evidence_review",
@@ -264,9 +265,9 @@ def gap_packet(package, release, catalog, catalog_hash, line):
     return dict(uuid=package["uuid"], name=package["name"], evidence=evidence, attempts=attempts)
 
 
-def judge(packets, taxonomy_text, run):
+def judge(packets, taxonomy_text, run, *, rubric=""):
     taxonomy = tomllib.loads(taxonomy_text)["subjects"]
-    prompt = astra.render(packets, taxonomy_text)
+    prompt = astra.render(packets, taxonomy_text + rubric)
     reply = astra.astra(prompt, run)
     records, errors = astra.parse_production(reply, packets, taxonomy, run)
     judgment = dict(method=astra.MODEL, prompt_sha256=sha256(prompt.encode()).hexdigest(),
@@ -277,13 +278,13 @@ def judge(packets, taxonomy_text, run):
         if uuid not in errors:
             continue
         retry = run / f"retry-{uuid}"
-        solo = astra.render([packet], taxonomy_text)
+        solo = astra.render([packet], taxonomy_text + rubric)
         recovered, failures = astra.parse_production(astra.astra(solo, retry), [packet], taxonomy, retry)
         if failures:
             raise ValueError(f"{retry}: invalid Astra judgment {failures}")
         records.update(recovered)
         judgments[uuid] = {**judgment, "prompt_sha256": sha256(solo.encode()).hexdigest()}
-    return [dict(normalize(astra.filter_siblings(records[p["uuid"]])),
+    return [dict(normalize(records[p["uuid"]] if rubric else astra.filter_siblings(records[p["uuid"]])),
                  judgment=judgments[p["uuid"]]) for p in packets]
 
 
@@ -295,7 +296,7 @@ def verified_prompt():
     return receipt
 
 
-def label_gaps(catalog, packages, known, evidence_root, run_dir, output=OUTPUT, positions=None):
+def label_gaps(catalog, packages, known, evidence_root, run_dir, output=OUTPUT, positions=None, *, rubric=""):
     gaps = packages.keys() - known.keys()
     if positions is None:
         print(f"{len(gaps)} gaps across {len(packages)} catalog UUIDs", flush=True)
@@ -303,15 +304,11 @@ def label_gaps(catalog, packages, known, evidence_root, run_dir, output=OUTPUT, 
         print(f"{len(gaps)} gaps awaiting review", flush=True)
     if not gaps:
         return
+    if not os.environ.get("READER_CODEX_HOME", "").strip():
+        raise RuntimeError("READER_CODEX_HOME is unset. Automatic account selection is disabled.")
     verified_prompt()
     output.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
-    if not os.environ.get("READER_CODEX_HOME"):
-        picker = Path.home() / "code/research-core/tools/account_pick.sh"
-        homes = subprocess.check_output(["bash", picker, "codex"], text=True).splitlines()
-        if not homes or not Path(homes[-1]).is_dir():
-            raise RuntimeError("No signed-in Astra reader home selected")
-        os.environ["READER_CODEX_HOME"] = homes[-1]
     run_dir = Path(mkdtemp(prefix="gaps-", dir=run_dir))
     if positions is None:
         positions = {uuid: n for n, uuid in enumerate(packages, 1) if uuid in gaps}
@@ -334,7 +331,7 @@ def label_gaps(catalog, packages, known, evidence_root, run_dir, output=OUTPUT, 
         packet_file = run_dir / f"{stem}-packets.jsonl"
         write_jsonl(packet_file, packets)
         print(f"Submitting {stem} to Astra", flush=True)
-        result = judge(astra.load_packets(packet_file), taxonomy_text, run_dir / stem)
+        result = judge(astra.load_packets(packet_file), taxonomy_text, run_dir / stem, rubric=rubric)
         write_jsonl(output / f"{stem}.jsonl", result)
         print(f"Saved {len(result)} judgments in {stem}", flush=True)
 
@@ -522,8 +519,21 @@ def main():
             flock(stream, LOCK_EX)
             if args.refresh_labels:
                 legacy = index(args.legacy)
-                output = args.run_dir / "judgments"
-                judgments = index(args.refresh_labels) if args.refresh_labels.is_file() else {}
+                output, rubric = args.run_dir / "judgments", ""
+                strict = (STRICT_COVERAGE.is_file()
+                          and json.loads(STRICT_COVERAGE.read_bytes())["deployment_gate"]["deployed"])
+                if strict:
+                    rubric = STRICT_COVERAGE.with_name("judgment-rubric.md").read_text()
+                    selection = json.loads(STRICT_COVERAGE.with_name("selection.json").read_bytes())
+                    if (selection["selected"] != "astra-high-or-strongest"
+                            or sha256(rubric.encode()).hexdigest() != selection["ruling_sha256"]):
+                        raise ValueError("Frozen Astra rule changed")
+                    output = args.run_dir / selection["selected"]
+                cached = index(args.refresh_labels) if args.refresh_labels.is_file() else {}
+                judgments = cached.copy()
+                if strict:
+                    judgments = {uuid: row for uuid, row in judgments.items()
+                                 if row.get("judgment", {}).get("rule") == selection["selected"]}
                 missing, positions = {}, {}
                 for number, row in enumerate(rows(args.catalog), 1):
                     uuid = row["uuid"]
@@ -533,22 +543,27 @@ def main():
                         missing[uuid] = row
                         positions[uuid] = number
                 if missing:
+                    rule = ("high-or-strongest" if strict else
+                            json.loads((OUTPUT / "coverage.json").read_bytes())["pooled_gold"]["selected"])
                     prior = {row["uuid"]: row for _, row in batches(output, "batch-gap-*.jsonl")}
                     if any(not verified(row) for row in prior.values()):
                         raise ValueError("Invalid scheduled gap judgment")
-                    label_gaps(args.catalog, missing, prior, args.evidence_root, args.run_dir, output, positions)
-                    rule = json.loads((OUTPUT / "coverage.json").read_bytes())["pooled_gold"]["selected"]
+                    label_gaps(args.catalog, missing, prior, args.evidence_root, args.run_dir, output, positions,
+                               rubric=rubric)
                     for _, row in batches(output, "batch-gap-*.jsonl"):
                         if not verified(row):
                             raise ValueError(f"Invalid scheduled gap judgment for {row['uuid']}")
                         if row["uuid"] not in legacy:
                             labels = filtered(row["labels"], rule)
                             row = normalize(row)
+                            if strict:
+                                row["judgment"] = {**row["judgment"], "rule": selection["selected"]}
                             if row["labels"] and not labels:
                                 row["review"] = dict(state="no_public_description", cause="integration_post_filter")
                             judgments[row["uuid"]] = {**row, "labels": labels}
                     if missing.keys() - judgments.keys():
                         raise ValueError("Scheduled label-gap judgments are incomplete")
+                if judgments != cached:
                     write_jsonl(args.refresh_labels, judgments.values())
             else:
                 label_gaps(args.catalog, index(args.catalog), eligible(args.legacy), args.evidence_root, args.run_dir)

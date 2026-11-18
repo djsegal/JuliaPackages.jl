@@ -723,6 +723,31 @@ def add_documentation(record, documentation, observed=None):
         record["documentation_evidence"] = matches
 
 
+def publication_locator(source, root):
+    if not isinstance(source, str) or not source.startswith("/"):
+        return source
+    if not root or root == Path("/") or ".." in Path(source).parts:
+        raise ValueError("invalid local evidence path")
+    return str(Path(source).relative_to(root))
+
+
+def publication_record(record, root):
+    """Make review locators relative to the data root without editing cached judgments."""
+    result = dict(record)
+    if "source" in record:
+        result["source"] = publication_locator(record["source"], root)
+    if attempts := record.get("attempts"):
+        result["attempts"] = {publication_locator(k, root): v for k, v in attempts.items()}
+        if len(result["attempts"]) != len(attempts):
+            raise ValueError("duplicate review attempt after removing data root")
+    for key in ("review", "prior_taxonomy_finding", "registry_origin"):
+        if record.get(key):
+            result[key] = publication_record(record[key], root)
+    if record.get("labels"):
+        result["labels"] = [publication_record(label, root) for label in record["labels"]]
+    return result
+
+
 def add_labels(record, review):
     record.update(review)
     readme = record.get("readme") or {}
@@ -1689,7 +1714,7 @@ def main():
             if uuid in authorities:
                 shipped[uuid] = record
             else:
-                target.write(json.dumps(record, ensure_ascii=False) + "\n")
+                target.write(json.dumps(publication_record(record, args.runtime_root), ensure_ascii=False) + "\n")
             known.add(uuid)
             counts["registered"] += 1
         for uuid, claims in sorted(discoveries.items()):
@@ -1777,7 +1802,7 @@ def main():
                 add_publisher_source_tests(record, dict(proof, uuid=uuid))
             counts["unregistered"] += 1
             known.add(uuid)
-            target.write(json.dumps(record, ensure_ascii=False) + "\n")
+            target.write(json.dumps(publication_record(record, args.runtime_root), ensure_ascii=False) + "\n")
         for uuid, authority in authorities.items():
             record = shipped.get(uuid, {"uuid": uuid, "registrations": []})
             evidence = [row for _, row in sorted(copies[uuid].items())]
@@ -1799,7 +1824,7 @@ def main():
                                     (authority["repo_revision"], authority["julia_version"])]
             add_shipped_review(record, authority, shipped_reviews[uuid], example_receipt, example_lines)
             add_tar_roundtrip(record, authority, tar_receipt, tar_recipe)
-            target.write(json.dumps(record, ensure_ascii=False) + "\n")
+            target.write(json.dumps(publication_record(record, args.runtime_root), ensure_ascii=False) + "\n")
     for uuid, history in historical.items():
         if uuid not in known and uuid not in authorities:
             tombstones.setdefault(uuid, []).extend(history)

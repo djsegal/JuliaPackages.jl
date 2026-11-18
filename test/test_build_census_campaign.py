@@ -53,6 +53,33 @@ class CensusCampaignTest(TestCase):
             campaign.run_campaign(root)
         return directory
 
+    def test_shard_uses_only_recent_published_local_archives(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            attempts = root / campaign.CAMPAIGN / "generation" / "attempts"
+            work = attempts / "shard-new"
+            work.mkdir(parents=True)
+            recent = []
+            for n in range(campaign.RECENT_ARCHIVES + 1):
+                sibling = attempts / f"shard-{n}"
+                (sibling / "acquired").mkdir(parents=True)
+                (sibling / "receipt.json").touch()
+                recent.append((n, sibling.name))
+            recent.reverse()
+            (attempts / "shard-1" / "receipt.json").rename(attempts / "shard-1" / "receipt.ready")
+            (attempts / "shard-2").rename(attempts / "elsewhere")
+            (attempts / "shard-2").symlink_to(attempts / "elsewhere")
+            names = [Path(name) for _, name in recent]
+            self.assertFalse(list(campaign.recent_archives(work, [Path("../shard-3"), Path(work.name)])))
+            with patch.object(campaign.subprocess, "Popen") as spawn:
+                campaign.start_shard(root, work, [request(1)], "generation",
+                                     {campaign.GENERAL: {"sha256": "registry"}}, SimpleNamespace(fileno=lambda: 1),
+                                     recent, "normal")
+            args = spawn.call_args.args[0][3:]
+            with patch.object(campaign, "run") as run:
+                self.assertEqual(campaign.run_shard(*map(Path, args)), 0)
+            self.assertEqual(run.call_args.args[6], tuple(attempts / name / "acquired" for name in names[:-3]))
+
     def test_capacity_refusals_retry_until_verified(self):
         row = request(1)
         attempts = [
@@ -93,6 +120,65 @@ class CensusCampaignTest(TestCase):
             key = campaign.coordinate(row)
             self.assertEqual(campaign.prior_outcomes(root, 'generation', {key}), {key: 'verified'})
             self.assertEqual(json.loads((directory / 'latest.json').read_text())['pending'], 0)
+
+    def test_precompile_contention_retries_alone_and_stays_pending_across_restart(self):
+        rows = [request(0), request(1)]
+        limited = {'status': 'precompile_julia_limit', 'phases': {'precompile': {'status': 'julia_limit'}}}
+        launches = []
+        now = 0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now, 60)
+
+        def start(_, work, shard, *_args):
+            launches.append([r['name'] for r in shard])
+            self.assertLessEqual(len(launches), 4)
+            seal(work, shard, limited if rows[0] in shard else {'status': 'verified'})
+            return SimpleNamespace(pid=len(launches), poll=lambda: 0)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            # One normal worker gets a precompile refusal, another package can still finish.
+            rows[1]['registry_uuid'] = 'alternate'
+            for _ in range(2):
+                directory = self.run_fixture(root, rows, start, lambda **_: 0,
+                                             sleep=wait, monotonic=lambda: now)
+                summary = json.loads((directory / 'latest.json').read_text())
+                self.assertEqual((summary['verified'], summary['failed'], summary['pending']), (1, 0, 1))
+            self.assertEqual(launches, [['Fixture0'], ['Fixture1'], ['Fixture0']])
+
+    def test_precompile_retry_splits_a_batch_and_waits_for_free_slots(self):
+        rows = [request(0), request(1)]
+        limited = {'status': 'precompile_julia_limit', 'phases': {'precompile': {'status': 'julia_limit'}}}
+        launches = []
+        now = 0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now, 30)
+
+        def start(_, work, shard, *_args):
+            launches.append(shard)
+            self.assertGreaterEqual(now, 3)
+            self.assertEqual(len(shard), 1)
+            seal(work, shard, {'status': 'verified'})
+            return SimpleNamespace(pid=len(launches), poll=lambda: 0)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Older workers could hit the limit repeatedly in a shared batch.
+            for attempt in ("first", "second"):
+                work = root / campaign.CAMPAIGN / "generation/attempts" / attempt
+                work.mkdir(parents=True)
+                seal(work, rows, limited)
+                campaign.publish_receipt(work)
+            directory = self.run_fixture(root, rows, start, lambda **_: int(now < 3),
+                                         sleep=wait, monotonic=lambda: now)
+            self.assertEqual(launches, [[rows[0]], [rows[1]]])
+            self.assertEqual(json.loads((directory / 'latest.json').read_text())['verified'], 2)
 
     def test_overlapping_shards_publish_every_root_once(self):
         with TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=2) as pool:
@@ -324,3 +410,80 @@ class CensusCampaignTest(TestCase):
         self.assertFalse(campaign.needs_coverage_retry({**gap, 'reason_code': 'artifact_platform_unavailable'}))
         self.assertFalse(campaign.needs_coverage_retry(
             {'status': 'unsupported', 'reason': 'unsupported artifact platform: Libmount'}))
+
+    def test_generation_roll_carries_every_outcome_for_an_unchanged_coordinate(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = [request(index) for index in range(4)]
+            outcomes = [{'status': 'verified'}, {'status': 'precompile_worker_exit'},
+                        {'status': 'coverage_gap', 'reason_code': 'archive_origin_limit'},
+                        {'status': 'runtime_job_error'}]
+            for index, (row, result) in enumerate(zip(rows, outcomes)):
+                work = root / campaign.CAMPAIGN / 'old/attempts' / f'shard-{index}'
+                work.mkdir(parents=True)
+                seal(work, [row], result)
+                receipt = json.loads((work / 'receipt.ready').read_text())
+                receipt.update(registry_generation='old', observed_at=f'2026-01-01T00:00:0{index}+00:00')
+                (work / 'receipt.json').write_text(json.dumps(receipt))
+                (work / 'receipt.ready').unlink()
+            keys = {campaign.coordinate(row) for row in rows}
+            before = campaign.prior_outcomes(root, 'old', keys)
+            self.assertEqual(len(before), 4)
+            # Without carry-over only the verified root survives the roll.
+            self.assertEqual(set(campaign.prior_outcomes(root, 'new', keys).values()), {'verified'})
+            after = campaign.prior_results(root, 'new', keys, carry=True)
+            self.assertEqual({key: result['status'] for key, result in after.items()}, before)
+            self.assertEqual({result['registry_generation'] for result in after.values()}, {'old'})
+            # A new version is a new root with no outcome.
+            bumped = {**rows[1], 'version': '2.0.0'}
+            self.assertEqual(campaign.prior_results(root, 'new', {campaign.coordinate(bumped)}, carry=True), {})
+            (root / 'downloads.json').write_text(json.dumps({
+                'start': '2026-11-13', 'end': '2026-12-12', 'counts': {row['uuid']: 100 for row in rows}}))
+            with patch.multiple(campaign, receipt_paths=lambda _: [], all_receipt_paths=lambda _: []):
+                policy = campaign.TierLedger(root, 'new', [*rows, bumped], set())
+            self.assertEqual(policy.status(), before)
+            self.assertEqual(policy.stale(), keys - {campaign.coordinate(rows[0])})
+            details = policy.details()
+            self.assertEqual(details['tiers']['1']['done'], 4)
+            self.assertEqual(details['tiers']['1']['pending'], 1)
+            self.assertEqual(details['tiers']['1']['verified'], 1)
+            self.assertEqual(details['tier_generations']['1'], {'old': 4})
+            self.assertEqual(details['tier_outcomes']['1']['coverage_gap: archive_origin_limit'], 1)
+
+    def test_exact_package_shards_track_only_changed_results(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / campaign.CAMPAIGN
+            directory.mkdir(parents=True)
+            rows = [request(1), request(2)]
+            (root / "downloads.json").write_text(json.dumps({
+                "start": "2026-11-13", "end": "2026-12-12", "counts": {"1": 100}}))
+            with patch.multiple(campaign, receipt_paths=lambda _: [], all_receipt_paths=lambda _: []):
+                policy = campaign.TierLedger(root, "new", rows, set())
+            policy.publish()
+
+            def publish():
+                campaign.progress(directory, "new", rows, policy.status(), policy)
+                return json.loads((directory / "latest.json").read_text())["package_shards"]
+
+            def read(row, index):
+                bucket = campaign.sha256(row["uuid"].encode()).hexdigest()[:2]
+                path = directory / "packages" / f"{bucket}.json"
+                body = path.read_bytes()
+                self.assertEqual(campaign.sha256(body).hexdigest(), index[bucket])
+                return json.loads(body)[0], path.stat().st_ino
+
+            index = publish()
+            self.assertEqual(read(rows[0], index)[0]["status"], "pending")
+            skipped, inode = read(rows[1], index)
+            self.assertEqual(skipped["status"], campaign.tiers.NO_USE)
+            self.assertEqual(skipped["window"], policy.window)
+            key = campaign.coordinate(rows[0])
+            policy.record(key, campaign.tiers.MACOS, dict(status="verified", registry_generation="old",
+                                                        receipt_sha256="a" * 64))
+            updated = publish()
+            self.assertNotEqual(updated, index)
+            verified, _ = read(rows[0], updated)
+            self.assertEqual(verified["receipt_sha256"], "a" * 64)
+            self.assertEqual(verified["observed_generation"], "old")
+            self.assertEqual(read(rows[1], updated), (skipped, inode))

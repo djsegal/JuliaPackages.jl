@@ -35,7 +35,7 @@ from pkgeval_feed import refresh as refresh_pkgeval
 from refresh_general import inventory_sources, probe_head, public_repository, refresh_general, verified_archive
 from registry_census import AUTHORITY_INPUT, REGISTRY_ORIGIN_REVIEWS
 from storage_guard import STOP_AT
-from runtime_projection import BLOCKSPARSEARRAYS_TEST, MANIFEST_PILOTS, DIAGNOSTICS, WARM_IMPORT, execution_receipt_paths, full_receipt_paths, receipt_paths
+from runtime_projection import BLOCKSPARSEARRAYS_TEST, MANIFEST_PILOTS, DIAGNOSTICS, WARM_IMPORT, execution_receipt_paths, full_receipt_paths, receipt_paths, publisher_files, timing_files
 from check_manual_links import LEDGER as MANUAL_LEDGER
 from census_full import current_admission_paths
 from reviewed_intake import (ARCHIVE_MANIFEST, DISCOVERY_GROUPS, DISCOVERY_MANIFEST, EDITORIAL_MANIFESTS, IDENTITY_GROUPS, MANIFEST as REVIEWED_INTAKE,
@@ -98,11 +98,38 @@ def file_stamp(path):
     return str(path), value.st_mtime_ns, value.st_size
 
 
-def execution_receipt_stamps(root):
+def execution_receipt_stamps(root, *, include_sources=False):
     # The capsule seals receipt.json by rename. Hash bytes so a replaced receipt
     # invalidates publication even if its length and timestamp match.
     base = root / "build-census/offline-general"
-    return [(str(path), sha256(path.read_bytes()).hexdigest()) for path in execution_receipt_paths(base)]
+    stamps, sources = [], set()
+    for path in execution_receipt_paths(base):
+        body = path.read_bytes()
+        stamps.append((str(path), sha256(body).hexdigest()))
+        if include_sources:
+            try:
+                receipt = json.loads(body)
+                archive = Path(receipt["registry_archive"]["archive"]).name
+                for index, row in enumerate(receipt.get("results", [])):
+                    if not isinstance(row, dict):
+                        continue
+                    sources.update(publisher_files(path, row.get("upstream_test"), index))
+                    if row.get("warm_import"):
+                        sources.update(timing_files(path, row, index))
+            except (KeyError, TypeError, ValueError):
+                continue  # The projector skips malformed receipts.
+            sources.add(root / "raw/registries" / archive)
+            sources.add(root / "registry-current" / path.parent.parent.name / "ready")
+
+    # The projector verifies archive bytes. Stat the backing files here so a
+    # removal or replacement triggers projection without hashing archives twice.
+    for path in sorted(sources):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        stamps.append((str(path), f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"))
+    return stamps
 
 
 def refresh_github(root, census, metadata, readmes):
@@ -156,24 +183,10 @@ def main(root, local_only=False, registry_replay=None, probe_only=False):
                     refresh_sources(root)
     if probe_only:
         return
-    publish(root, wait=local_only or bool(registry_replay), label_gaps=True)
-    activate_queued_preview(root)
+    # Publication consumes existing evidence. Model review and preview activation are separate actions.
+    publish(root, wait=local_only or bool(registry_replay))
     if not local_only and (root / "SPACE_READY").is_file():
         refresh_activity(root, limit=24)
-
-
-def activate_queued_preview(root):
-    rails = SCRIPTS.parent.parent / "julia_packages"
-    for checkpoint in ("1377zzzs", "1377zzzr"):
-        queue = root / "maintenance" / checkpoint / "activation-request.json"
-        if not queue.is_file():
-            continue
-        script = rails / "docs/evidence" / checkpoint / "activate.py"
-        with (queue.parent / "activation-scheduled.log").open("a") as log:
-            env = {**os.environ, "PATH": os.environ.get("PATH", os.defpath) + ":/usr/sbin"}
-            result = subprocess.run([sys.executable, script], env=env, stdout=log, stderr=subprocess.STDOUT)
-        if result.returncode not in (0, 75):
-            print(f"Queued preview activation exited {result.returncode}. See {log.name}.", file=sys.stderr)
 
 
 def refresh_sources(root):
@@ -256,14 +269,13 @@ def publication_lock(stack, root, wait):
     return True
 
 
-def publish(root, *, wait=False, passage_catch_up=None, fingerprint_only=False, label_gaps=False):
-    while _publish(root, wait=wait, passage_catch_up=passage_catch_up, fingerprint_only=fingerprint_only,
-                   label_gaps=label_gaps):
+def publish(root, *, wait=False, passage_catch_up=None, fingerprint_only=False):
+    while _publish(root, wait=wait, passage_catch_up=passage_catch_up, fingerprint_only=fingerprint_only):
         if not wait or shutil.disk_usage(root).free < STOP_AT:
             return
 
 
-def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
+def _publish(root, *, wait, passage_catch_up, fingerprint_only):
     with ExitStack() as locks:
         if not fingerprint_only:
             # Leave an active publication undisturbed. Release this probe before scanning inputs.
@@ -287,7 +299,8 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
                 raise ValueError("Publish the catalog normally before passage catch-up")
             rails = SCRIPTS.parent.parent / "julia_packages"
             stats = refresh_passages(root, root / "catalog.jsonl", rails, limit=passage_catch_up,
-                                     missing=passage_gaps(rails), current_only=True)
+                                     missing=passage_gaps(rails), current_only=True,
+                                     generation=summary.get("registry_refresh", {}).get("active_generation"))
             if stats.get("attempts") == 0 and summary.get("passage_corpus", {}).get("catalog_revision") == snapshot:
                 return
             summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
@@ -406,7 +419,7 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
             for scope, rows, timings in directory_results:
                 profile[scope] = timings
                 stamps.extend(rows)
-        execution_stamps = execution_receipt_stamps(root)
+        execution_stamps = execution_receipt_stamps(root, include_sources=True)
         profile["execution_receipts"] = {"paths": len(execution_stamps)}
         stamps.extend(execution_stamps)
         inputs_digest = sha256(json.dumps(sorted(stamps)).encode()).hexdigest()
@@ -426,9 +439,7 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
         rails = SCRIPTS.parent.parent / "julia_packages"
         projection = sha256((rails / "app/services/catalog_import.rb").read_bytes()).hexdigest()
         projection_changed = previous.get("rails_projection_sha256") != projection
-        labels_changed = label_gaps and previous.get("inputs_sha256") == inputs_digest and refresh_label_gaps(
-            root, catalog, labels, gap_labels)
-        if previous.get("inputs_sha256") == inputs_digest and not labels_changed:
+        if previous.get("inputs_sha256") == inputs_digest:
             if projection_changed:
                 import_catalog(rails, catalog, dependencies, root / "maintenance/fixture-tombstones.json",
                                snapshot=previous["catalog_sha256"])
@@ -465,15 +476,10 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
             prior_hash = checksum.read_text().split()[0]
         if prior_hash:
             compose.extend(["--previous-catalog", root / "snapshots" / prior_hash])
-        gap_args = ["--labels", gap_labels]
         if gap_labels.is_file():
-            compose.extend(gap_args)
+            compose.extend(["--labels", gap_labels])
         composing = monotonic()
         counts = subprocess.check_output(compose, text=True)
-        if label_gaps and refresh_label_gaps(root, staged, labels, gap_labels):
-            if gap_labels not in compose:
-                compose.extend(gap_args)
-            counts = subprocess.check_output(compose, text=True)
         print(f"Catalog compose: {monotonic() - composing:.3f}s.", flush=True)
         publishing = monotonic()
         archive = root / "catalog.jsonl.gz"
@@ -516,16 +522,6 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only, label_gaps):
         print(f"Catalog publication and coverage: {monotonic() - publishing - (imported - importing):.3f}s.", flush=True)
 
 
-def refresh_label_gaps(root, catalog, labels, gap_labels):
-    before = file_stamp(gap_labels) if gap_labels.is_file() else None
-    result = subprocess.run([sys.executable, SCRIPTS / "integrate_labels.py", catalog, "--label-gaps",
-                             "--legacy", labels, "--refresh-labels", gap_labels, "--evidence-root", root,
-                             "--run-dir", root / "maintenance/catalog-label-gaps"])
-    print(f"Catalog label-gaps exit {result.returncode}.", flush=True)
-    result.check_returncode()
-    return gap_labels.is_file() and file_stamp(gap_labels) != before
-
-
 def import_catalog(rails, catalog, dependencies, fixture_tombstones, delta=None, *, delta_sha256=None, snapshot=None, delta_base=None):
     env = dict(os.environ, JULIAPACKAGES_DEPENDENCIES=str(dependencies), JULIAPACKAGES_CATALOG=str(catalog),
                JULIAPACKAGES_FIXTURE_TOMBSTONES=str(fixture_tombstones))
@@ -559,7 +555,7 @@ def publish_coverage(root, catalog, rails, generation, snapshot, *, base_summary
         after = read_json(cursor).get("after") or ""
         page = passage_gap_page(rails, after)
         print(f"Passage gap page: {len(page['missing'])} missing, through {page['through']}.", flush=True)
-        stats = refresh_passages(root, catalog, rails, missing=set(page["missing"]))
+        stats = refresh_passages(root, catalog, rails, missing=set(page["missing"]), generation=generation)
         if stats.get("stage") == "complete":
             try:
                 stats["publisher_readme_batch"] = refresh_publisher_readmes(root, catalog, rails)

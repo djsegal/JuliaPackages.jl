@@ -33,6 +33,19 @@ def tier(count):
     return 1 if count >= 100 else 2 if count else 3
 
 
+def family(result):
+    """Outcome status, with its reason code when the status alone is too coarse."""
+    code = result.get("reason_code")
+    if result["status"] == "coverage_gap" and not code:
+        # Retained capsules predate these stable codes. Keep raw errors out of the report.
+        reason = result.get("reason") or ""
+        if reason == "sealed input allocation limit":
+            code = "sealed_input_allocation_limit"
+        elif isinstance(reason, str) and reason.endswith(": missing project declaration"):
+            code = "missing_project_declaration"
+    return f"{result['status']}: {code}" if code and result["status"] != "verified" else result["status"]
+
+
 def platform(receipt):
     return receipt.get("platform") or MACOS
 
@@ -144,8 +157,10 @@ def append_outcomes(root, results):
     return json.loads(body)["observed_at"]
 
 
-def details(rows, window, counts, states, builds, build_times, policy_times):
+def details(rows, window, counts, states, builds, build_times, policy_times, families=None, generations=None):
     by_tier = {str(number): Counter() for number in (1, 2, 3)}
+    tier_outcomes = {str(number): Counter() for number in (1, 2, 3)}
+    tier_generations = {str(number): Counter() for number in (1, 2, 3)}
     by_platform = defaultdict(Counter)
     tier_one_times = []
     wrappers = Counter()
@@ -166,6 +181,14 @@ def details(rows, window, counts, states, builds, build_times, policy_times):
             wrappers["exercised_by_dependent"] += exercised
         bucket[NO_USE] += None in policies
         bucket[EXERCISED] += exercised
+        if outcomes:
+            # Same choice as the campaign status: a verified platform outcome wins.
+            system = min(outcomes, key=lambda name: outcomes[name] != "verified")
+            bucket["verified"] += outcomes[system] == "verified"
+            tier_outcomes[str(number)][(families or {}).get(key, {}).get(system, outcomes[system])] += 1
+            tier_generations[str(number)][(generations or {}).get(key, {}).get(system) or "unrecorded"] += 1
+        elif exercised or None in policies:
+            tier_outcomes[str(number)][EXERCISED if exercised else NO_USE] += 1
         timestamps = list(build_times.get(key, {}).values()) + list(policy_times.get(key, {}).values())
         done = bool(outcomes or exercised or (number == 3 and None in policies))
         bucket["done" if done else "pending"] += 1
@@ -175,4 +198,4 @@ def details(rows, window, counts, states, builds, build_times, policy_times):
     completed = (max(tier_one_times).isoformat()
                  if tier_one["eligible"] and len(tier_one_times) == tier_one["eligible"] else None)
     return dict(observation_window=window, tiers=by_tier, platforms=dict(by_platform), jll=dict(wrappers),
-                tier_1_completed_at=completed)
+                tier_1_completed_at=completed, tier_outcomes=tier_outcomes, tier_generations=tier_generations)

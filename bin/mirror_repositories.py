@@ -100,8 +100,9 @@ def reuse_history(root, url, key, claims, target):
     partial = target.with_name(f"{key}.reuse.partial.git")
     if not source.is_dir() or partial.exists() or (source / "objects/info/alternates").exists():
         return False
-    git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-    git = ["git", "--no-lazy-fetch", "--no-replace-objects", "--git-dir", str(source)]
+    git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    git = ["git", "--no-replace-objects", "--git-dir", str(source)]
 
     def read(*args):
         result = subprocess.run(git + list(args), capture_output=True, env=git_env, text=True, timeout=10)
@@ -118,7 +119,7 @@ def reuse_history(root, url, key, claims, target):
         if not tree or run_guarded(["/bin/cp", "-cR", str(source), str(partial)], root, 120,
                                    reserve_bytes=MIRROR_RESERVE) != "verified":
             return False
-        if run_guarded(["git", "--no-lazy-fetch", "--no-replace-objects", "--git-dir", str(partial),
+        if run_guarded(["git", "--no-replace-objects", "--git-dir", str(partial),
                         "fsck", "--no-dangling"], root, 600, env=git_env, reserve_bytes=MIRROR_RESERVE) != "verified":
             return False
         partial.rename(target)
@@ -126,6 +127,46 @@ def reuse_history(root, url, key, claims, target):
         return False
     print(json.dumps({"repository": url, "result": "verified_reused_history", "tree": tree,
                       "source": str(source), "path": str(target)}), flush=True)
+    return True
+
+
+def recover_quota_partial(root, url, claims, partial, target, receipt, limit):
+    """Admit a finished clone only under an explicit local reuse budget."""
+    if (not receipt.is_file() or partial.is_symlink() or target.exists() or target.is_symlink()
+            or (partial / "objects/info/alternates").exists()
+            or any((partial / "objects/pack").glob("*.promisor"))):
+        return False
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    git = ["git", "--no-replace-objects", "--git-dir", str(partial)]
+
+    def read(*args):
+        return subprocess.check_output(git + list(args), env=env, text=True, timeout=10).strip()
+
+    try:
+        prior = json.loads(receipt.read_bytes())
+        if (not isinstance(prior, dict) or prior.get("repository") != url or prior.get("result") != "job_quota"
+                or exceeds_quota(partial, limit)):
+            return False
+        if (read("config", "--local", "--get", "remote.origin.url").rstrip("/").removesuffix(".git") != url
+                or read("rev-parse", "--is-bare-repository", "--is-shallow-repository") != "true\nfalse"):
+            return False
+        read("rev-parse", "--verify", "HEAD^{commit}")
+        trees = {release["git-tree-sha1"] for claim in claims for release in claim["versions"].values()
+                 if release.get("git-tree-sha1")}
+        # A detached object in an interrupted pack does not prove reachable history.
+        if not trees or not trees.issubset(read("log", "--all", "-n", "10000", "--format=%T").splitlines()):
+            return False
+        if run_guarded(git + ["fsck", "--full", "--no-dangling"], root, 600, env=env,
+                       reserve_bytes=MIRROR_RESERVE, quota_check=lambda: exceeds_quota(partial, limit)) != "verified":
+            return False
+        if target.exists() or target.is_symlink():
+            return False
+        partial.rename(target)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    print(json.dumps({"repository": url, "result": "verified_recovered_history", "trees": sorted(trees),
+                      "quota_bytes": limit, "path": str(target)}), flush=True)
     return True
 
 
@@ -207,12 +248,32 @@ def main():
     sizes = json.loads(args.pending_sizes.read_text()) if args.pending_sizes else {}
     ledger = root / "maintenance/registered-mirror-attempts"
     unknown_attempts = 0
+    recovery_budget = args.remaining_bytes
 
-    def retry_order(url):
-        receipt = ledger / (hashlib.sha256(url.encode()).hexdigest() + ".json")
-        return url not in sizes, receipt.stat().st_mtime if receipt.exists() else 0, url
+    # Give each host a turn before spending a second unknown-size slot on one host.
+    # Preserve oldest-first order within each round and keep local reuse eligible.
+    ready = []
+    for url in claims_by_url:
+        key = hashlib.sha256(url.encode()).hexdigest()
+        if (dest / f"{key}.git").exists():
+            continue
+        receipt = ledger / f"{key}.json"
+        stamp = receipt.stat().st_mtime if receipt.exists() else 0
+        local_only = (args.reuse_only or not args.pending_sizes or time() - stamp < 7 * 86400
+                      or (dest / f"{key}.partial.git").exists())
+        ready.append((url not in sizes, stamp, url, local_only))
+    rounds = {}
+    queue = []
+    for unknown, stamp, url, local_only in sorted(ready):
+        turn = 0
+        if unknown and not local_only:
+            host = urlsplit(url).hostname
+            turn = rounds.get(host, 0)
+            rounds[host] = turn + 1
+        queue.append((unknown, turn, stamp, url))
 
-    for url in sorted(claims_by_url, key=retry_order):
+    deferred_hosts = set()
+    for _, _, _, url in sorted(queue):
         claims = claims_by_url[url]
         if shutil.disk_usage(root).free < MIRROR_FLOOR:
             parser.exit(2, "Reached the mirror disk floor\n")
@@ -222,6 +283,10 @@ def main():
         if mirror.exists():
             continue
         if partial.exists():
+            if (args.reuse_only and type(sizes.get(url)) is int and 0 < sizes[url] <= recovery_budget
+                    and recover_quota_partial(root, url, claims, partial, mirror, ledger / f"{key}.json", sizes[url])):
+                recovery_budget -= sizes[url]
+                continue
             print(json.dumps({"repository": url, "result": "partial_exists"}), flush=True)
             continue
         if reuse_history(root, url, key, claims, mirror) or args.reuse_only:
@@ -231,11 +296,10 @@ def main():
         if args.pending_sizes:
             if receipt.exists() and time() - receipt.stat().st_mtime < 7 * 86400:
                 continue
+            host = urlsplit(url).hostname
+            if host in deferred_hosts or (url not in sizes and unknown_attempts >= UNKNOWN_BATCH):
+                continue
             limit = sizes.get(url, UNKNOWN_QUOTA)
-            if url not in sizes:
-                if unknown_attempts == UNKNOWN_BATCH:
-                    continue
-                unknown_attempts += 1
             if shutil.disk_usage(root).free < MIRROR_FLOOR + limit:
                 continue
 
@@ -248,6 +312,12 @@ def main():
         status = guarded_fetch(git + ["clone", "--bare", "--quiet", clone_url, str(partial)], root, clone_url,
                              60 if args.pending_sizes and url not in sizes else 600,
                              env=git_env, quota_check=over_quota if limit else None)
+        if args.pending_sizes:
+            if status in FETCH_DEFERRALS:
+                deferred_hosts.add(host)
+            # A rate-limit response used a request. A busy slot or cooldown did not.
+            if url not in sizes and status not in {"forge_busy", "forge_cooldown"}:
+                unknown_attempts += 1
         if status == "disk_floor":
             parser.exit(2, "Reached the mirror disk floor\n")
         if status == "verified":

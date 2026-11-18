@@ -26,7 +26,7 @@ from compose_catalog import (GENERAL, add_community_links, add_description, add_
                              add_example, add_legacy_binary, add_pkgeval, add_recovered_registry_source,
                              add_release_purpose, add_unresolved_label_review,
                              apply_readme_source_review, apply_stdlib, downstream_references, matching_claim_readmes,
-                             project_location, readme_reference, resolve_discovery, reviewed_publisher_readme,
+                             project_location, publication_record, readme_reference, resolve_discovery, reviewed_publisher_readme,
                              retain_discovered_publishers, stdlib_authorities)
 from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
 from catalog_summary import label_review_disposition, linked_discovery, unregistered_tree_coverage
@@ -35,6 +35,7 @@ from census_offline_pilot import stage_archive
 import census_full
 from build_census import build_targets, matching_outcome, receipt_history, receipt_scope, registry_snapshot, terminal_outcome
 from discover import BoundaryRefresh, github_packages, project_page_observation, repository_page_counts, retry_project_leaves
+from discover_git_dependencies import dependency_claims, public_dependency_origin
 from discover_links import forge_url
 from discover_registries import update_registry_leads
 from export_labels import declared_labels
@@ -47,7 +48,7 @@ from recover_release_trees import (REVIEWED_LOCAL_CUSTODY, REVIEWED_SERVER_CUSTO
                                    cache_release_fields, failures, fetch, receipt_archive, staged_candidates)
 from advisory_feed import bounds, refresh as refresh_advisories
 from runtime_projection import project
-from reviewed_intake import match_license_files, merge_bare_files
+from reviewed_intake import match_license_files, merge_bare_files, reviewed_discovery
 import census_general
 import confirm_forges
 import pkgeval_feed
@@ -56,6 +57,38 @@ import refresh_general
 
 
 class PipelineTest(unittest.TestCase):
+    def test_publication_preserves_review_coordinates_without_machine_paths(self):
+        tree, digest = "a" * 40, "b" * 64
+        for path in ("catalog.jsonl#L2", "catalog-staged.jsonl#L3",
+                     f"snapshots/{digest}/catalog.jsonl.gz#L57",
+                     f"release-trees/{tree}.tar.gz?path=README.md#L7",
+                     f"repos-unregistered-shallow/{digest}.git:{tree}:lib/P/src/P.jl#L2"):
+            local = {"source": "/private/data/" + path, "revision": digest}
+            remote = {"source": "https://example.org/catalog.jsonl#L2"}
+            record = {"review": {"prior_taxonomy_finding": local},
+                      "registry_origin": {"labels": [local]}, "labels": [remote, local]}
+            published = publication_record(record, Path("/private/data"))
+            expected = dict(local, source=path)
+            self.assertEqual(published["labels"], [remote, expected])
+            self.assertEqual(published["registry_origin"]["labels"], [expected])
+            self.assertEqual(published["review"]["prior_taxonomy_finding"], expected)
+            self.assertEqual(local["source"], "/private/data/" + path)
+            self.assertEqual(publication_record(published, Path("/private/data")), published)
+
+    def test_publication_rejects_unknown_absolute_review_paths(self):
+        for path in ("/private/log#L1", "/private/data/../catalog.jsonl#L2"):
+            with self.assertRaises(ValueError):
+                publication_record({"review": {"source": path}}, Path("/private/data"))
+
+    def test_review_attempts_keep_distinct_evidence(self):
+        attempts = {"/data/raw/a": "verified", "https://example.org/a": "HTTP 200"}
+        record = {"review": {"attempts": attempts}}
+        self.assertEqual(publication_record(record, Path("/data"))["review"]["attempts"],
+                         {"raw/a": "verified", "https://example.org/a": "HTTP 200"})
+        attempts["raw/a"] = "other"
+        with self.assertRaises(ValueError):
+            publication_record(record, Path("/data"))
+
     def test_mirror_history_scope_matches_the_current_publisher_commit(self):
         repository, revision = "https://github.com/owner/Demo.jl", "a" * 40
         proof = {"subdir": "lib/Demo", "observed_at": "2026-12-13T10:00:00+00:00"}
@@ -556,7 +589,7 @@ REPL = "repl"
 
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary)
-            with patch.object(confirm_forges, "request_json", side_effect=[
+            with patch.object(confirm_forges, "conditional_page", side_effect=[
                 (rows(42), {"Link": f'<{link(42)}>; rel="next"'}), ([], {}), (rows(43), {}),
             ]) as get:
                 first = confirm_forges.gitlab_language(cache, pages=1)
@@ -576,7 +609,7 @@ REPL = "repl"
             path = cache / "gitlab.language-state"
             original = json.dumps({"after": 42, "scan_started_at": 1})
             path.write_text(original)
-            with patch.object(confirm_forges, "request_json", side_effect=TimeoutError) as get:
+            with patch.object(confirm_forges, "conditional_page", side_effect=TimeoutError) as get:
                 status = confirm_forges.gitlab_language(cache)
                 self.assertEqual((42, "transport_retry"), (status["after"], status["status"]))
                 deferred = confirm_forges.gitlab_language(cache)
@@ -584,7 +617,7 @@ REPL = "repl"
                 get.assert_called_once()
             self.assertEqual(original, path.read_text())
 
-    def test_forge_verification_progress_is_independent_and_persists_429(self):
+    def test_forge_verification_honors_shared_cooldown_and_persists_429(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "gitlab.retry").write_text("9999999999")
@@ -595,6 +628,9 @@ REPL = "repl"
             blocked = HTTPError("https://gitlab.com", 429, "rate", {"Retry-After": "600"}, io.BytesIO())
             with patch.object(confirm_forges, "candidate_rows", return_value=leads), patch.object(
                     confirm_forges, "build_record", side_effect=[first, blocked]) as build:
+                self.assertEqual(0, confirm_forges.run("gitlab", root, root / "projects", catalog, 8)["attempted"])
+                build.assert_not_called()
+                (root / "gitlab.retry").write_text("0")
                 report = confirm_forges.run("gitlab", root, root / "projects", catalog, 8)
                 self.assertEqual(1, report["attempted"])
                 self.assertEqual(1, report["counts"]["pending"])
@@ -603,6 +639,49 @@ REPL = "repl"
                 self.assertEqual(0, confirm_forges.run("gitlab", root, root / "projects", catalog, 8)["attempted"])
                 self.assertEqual(2, build.call_count)
             blocked.close()
+
+    def test_forge_304_keeps_payload_and_pagination_headers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            page = Path(temporary) / "cursor.cache"
+            url = "https://gitlab.com/api/v4/projects"
+            headers = {"ETag": '"abc"', "Link": "<next>; rel=\"next\""}
+            confirm_forges.save_page(page, [{"id": 42}], url, headers)
+            unchanged = HTTPError(url, 304, "unchanged", {}, io.BytesIO())
+            with (patch.object(confirm_forges.OPENER, "open", side_effect=unchanged) as fetch,
+                  patch.object(confirm_forges.time, "sleep")):
+                self.assertEqual(([{"id": 42}], headers), confirm_forges.conditional_page(url, page))
+                self.assertEqual('"abc"', fetch.call_args.args[0].get_header("If-none-match"))
+            unchanged.close()
+
+    def test_forge_root_confirmation_keeps_repositories_with_cataloged_subpackages(self):
+        repository = "https://gitlab.com/group/mono"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            catalog = root / "catalog.jsonl"
+            catalog.write_text(json.dumps({"uuid": "existing", "repository": repository, "subdir": "lib/A"}) + "\n")
+            with (patch.object(confirm_forges, "candidate_rows", return_value={repository: {}}),
+                  patch.object(confirm_forges, "build_record", return_value={"status": "missing_root_project"}) as check):
+                result = confirm_forges.run("gitlab", root, root / "projects", catalog, 4)
+            self.assertEqual(1, result["attempted"])
+            check.assert_called_once_with("gitlab", repository, {})
+
+    def test_explicit_git_dependency_leads_preserve_revision_and_subdirectory(self):
+        dependency = {"uuid": "f70d9fcc-e3ba-4ec1-9ab9-601ca8507994",
+                      "repo-url": "git@github.com:Owner/Package.jl.git",
+                      "repo-rev": "v1.0", "repo-subdir": "lib/A", "git-tree-sha1": "a" * 40}
+        for manifest in ({"A": [dependency]}, {"deps": {"A": [dependency]}}):
+            self.assertEqual([("A", dependency)], list(dependency_claims("docs/Manifest-v1.11.toml", manifest)))
+        self.assertEqual("https://github.com/Owner/Package.jl", public_dependency_origin(dependency["repo-url"]))
+        self.assertIsNone(public_dependency_origin("https://github.com/Owner/Package.jl/blob/main/Project.toml"))
+
+    def test_reviewed_gitlab_discovery_rejects_mismatched_module_path(self):
+        projects = Path(__file__).resolve().parents[1] / "data/discovery/reviewed-projects.jsonl"
+        with projects.open() as stream:
+            row = next(row for row in map(json.loads, stream) if row["repository"].startswith("https://gitlab.com/"))
+        self.assertEqual(row, reviewed_discovery(row))
+        row["project_declarations"]["module"]["path"] = "test/fixture.jl"
+        with self.assertRaisesRegex(ValueError, "matching pinned Project and module"):
+            reviewed_discovery(row)
 
     def test_verified_forge_heads_refresh_under_the_same_package_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1111,6 +1190,90 @@ type = "executable"
             status, details = project_page_observation([dict(complete, total_count=2, items=[item, item])])
             self.assertEqual(("project_count_mismatch", 1), (status, details["unique_locations"]))
 
+    def test_repository_retry_recovers_complete_cache_after_interrupted_receipt_update(self):
+        from discover import coverage, retry_repository_leaves
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partition = "github-2026-03-30-2026-04-20"
+            coverage(root, partition, "repository_count_mismatch", advertised=101, expected_pages=2,
+                     reconciliation_retry_after=0)
+            for number, ids in enumerate((range(100), [100]), 1):
+                (root / f"{partition}-{number}.json").write_text(json.dumps({
+                    "total_count": 101, "incomplete_results": False, "items": [{"id": i} for i in ids]}))
+            with patch("discover.github_search") as query:
+                retry_repository_leaves(root, 1)
+                query.assert_not_called()
+            result = json.loads((root / "coverage" / f"{partition}.json").read_bytes())
+            self.assertEqual(("pages_observed", 101), (result["status"], result["unique_repositories"]))
+
+    def test_repository_candidates_respect_completed_partition_page_count(self):
+        from confirm_github import candidates as repository_candidates
+        from discover import coverage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partition = "github-2026-01-01-2026-01-31"
+            unverified = "github-2026-02-01-2026-02-28"
+
+            def write_page(stamp, page, name):
+                path = root / f"{stamp}-{page}.json"
+                path.write_text(json.dumps({"items": [{"full_name": name, "private": False}]}))
+                return path
+
+            write_page(partition, 1, "Owner/Current.jl")
+            retained = write_page(partition, 2, "Owner/Retained.jl")
+            write_page(unverified, 1, "Owner/Unverified.jl")
+            write_page("github-legacy", 1, "Owner/Legacy.jl")
+            coverage(root, partition, "pages_observed", expected_pages=1)
+            coverage(root, unverified, "repository_count_mismatch", expected_pages=0)
+
+            self.assertEqual(
+                ["owner/current.jl", "owner/unverified.jl", "owner/legacy.jl"],
+                [name for name, _ in repository_candidates(root)],
+            )
+            self.assertTrue(retained.is_file())
+
+    def test_weekly_repository_empty_refresh_retires_stale_candidate_pages(self):
+        from confirm_github import candidates as repository_candidates
+        from discover import BoundaryRefresh, coverage
+        from resume_discovery import reconcile_repository_partition
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache, state = root / "cache", root / "maintenance"
+            cache.mkdir()
+            state.mkdir()
+            stamp = "github-2026-01-01-2026-01-31"
+            first, last = (cache / f"{stamp}-{page}.json" for page in (1, 2))
+            for path, name in ((first, "Current"), (last, "Retained")):
+                path.write_text(json.dumps({"items": [{"full_name": f"Owner/{name}.jl", "private": False}]}))
+            old_pages = [path.read_bytes() for path in (first, last)]
+            coverage(cache, stamp, "pages_observed", expected_pages=2)
+            receipt = cache / "coverage" / f"{stamp}.json"
+            old_receipt = receipt.read_bytes()
+            now = time.time() + BoundaryRefresh.age + 1
+            empty = {"total_count": 0, "items": [], "incomplete_results": False}
+
+            with (patch("resume_discovery.time.time", return_value=now),
+                  patch("resume_discovery.github_search", return_value={**empty, "incomplete_results": True})):
+                reconcile_repository_partition(cache, state)
+            self.assertEqual(old_receipt, receipt.read_bytes())
+            self.assertEqual(old_pages, [path.read_bytes() for path in (first, last)])
+            self.assertEqual(2, len(list(repository_candidates(cache))))
+
+            with (patch("resume_discovery.time.time", return_value=now + 21601),
+                  patch("resume_discovery.github_search", return_value=empty) as search):
+                reconcile_repository_partition(cache, state)
+            search.assert_called_once()
+            self.assertEqual(1, search.call_args.args[1])
+            completed = json.loads(receipt.read_bytes())
+            self.assertEqual(("pages_observed", 1, 0),
+                             (completed["status"], completed["expected_pages"], completed["advertised"]))
+            self.assertEqual(empty, json.loads(first.read_bytes()))
+            self.assertEqual(old_pages[1], last.read_bytes())
+            self.assertEqual([], list(repository_candidates(cache)))
+
     def test_code_retry_retains_only_public_project_leads_from_a_partial_fetch(self):
         from confirm_github import code_candidates
         from discover import cached_repository_pages
@@ -1135,6 +1298,29 @@ type = "executable"
             observed = json.loads((root / "incomplete-project-leads" / receipt.name).read_text())
             self.assertEqual((partition, 1), (observed["partition"], observed["items"][0]["page"]))
             self.assertEqual("missing_pages", json.loads(receipt.read_text())["status"])
+
+    def test_code_retry_splits_after_repeated_mismatches_without_cached_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "coverage").mkdir()
+            parent = "github-code-Project.toml-94-117"
+            receipt = root / "coverage" / f"{parent}.json"
+            receipt.write_text(json.dumps({"partition": parent, "status": "missing_pages",
+                                           "parent_partition": "github-code-Project.toml-94-140",
+                                           "observed_at": 1, "expected_pages": 1,
+                                           "retry_observation": {"status": "project_count_mismatch",
+                                                                 "page_advertisements": [153, 168]}}))
+            pages = [{"total_count": count, "incomplete_results": False, "items": []}
+                     for count in (153, 168)]
+            with patch("discover.github_search", side_effect=pages) as query:
+                retry_project_leaves(root, 1)
+                self.assertEqual(2, query.call_count)
+            split = json.loads(receipt.read_text())
+            self.assertEqual("split", split["status"])
+            self.assertEqual(["github-code-Project.toml-94-105", "github-code-Project.toml-106-117"],
+                             split["child_partitions"])
+            self.assertEqual("github-code-Project.toml-94-140", split["parent_partition"])
+            self.assertFalse(list(root.glob("github-code-*.json")))
 
     def test_code_retry_subdivides_unstable_totals_with_a_bounded_followup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1222,10 +1408,13 @@ type = "executable"
                 "catalog_revision": "a", "index_batch": {"shard_sha256": "observed-shard"}
             }})
             summary_path.write_text(summary)
+            (root / "catalog.jsonl").touch()
+            shard = root / "maintenance/passage-refresh.jsonl"
+            shard.write_bytes(b"prior release rows")
             with (patch.object(refresh_catalog, "passage_gaps", return_value=set()),
-                  patch.object(refresh_catalog, "refresh_passages", return_value={"attempts": 0}),
                   patch.object(refresh_catalog, "measure_passages") as measure):
                 refresh_catalog.publish(root, passage_catch_up=48)
+            self.assertEqual(shard.read_bytes(), b"prior release rows")
             measure.assert_not_called()
             self.assertEqual(summary, summary_path.read_text())
             with patch.object(refresh_catalog, "measure_passages") as measure:
@@ -1607,6 +1796,26 @@ type = "executable"
             fresh.write_text(json.dumps({**pending, "deployment_gate": {"deployed": True}}))
             result = label_review_sample(directory)
             self.assertEqual((0.813, 0.790, "strict"), (result["precision"], result["recall"], result["review_export_catalog_sha256"]))
+            self.assertNotIn("batches", result)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary)
+            shards = data / "label-shards"
+            (shards / "1392").mkdir(parents=True)
+            (shards / "1392/coverage.json").write_text(json.dumps({**counts, "catalog_sha256": "baseline",
+                "pooled_gold": {"uuids": 400, "after": {"precision": 0.84, "recall": 0.90}}}))
+            labels = data / "labels.jsonl"
+            labels.write_text('{"labels": [{"category": "A"}]}\n{"labels": []}\n')
+            check = {"precision": 0.781, "recall": 0.658, "precision_ci95": [0.6, 0.9], "recall_ci95": [0.5, 0.8]}
+            (data / "label-evidence/1412").mkdir(parents=True)
+            (data / "label-evidence/1412/merge.json").write_text(json.dumps(
+                {"labeled": 1, "labels_sha256": __import__("hashlib").sha256(labels.read_bytes()).hexdigest(), "spotcheck": check}))
+            result = label_review_sample(shards)
+            self.assertEqual({"labeled": 1, "no_public_description": 1, "pending_taxonomy": 1}, result["export_counts"])
+            batch = result["batches"][0]
+            self.assertEqual(("1412", 0.781, 0.658), (batch["batch"], batch["precision"], batch["recall"]))
+            labels.write_text("")
+            self.assertEqual(10, label_review_sample(shards)["export_counts"]["labeled"])
 
     def test_description_candidates_require_the_verified_current_release_readme(self):
         from description_candidates import cached_excerpts, current_readme
@@ -1659,13 +1868,22 @@ type = "executable"
                   patch("publisher_readme_passages.mirror_receipts", return_value=receipts),
                   patch("publisher_readme_passages.current_coordinates", return_value=coords),
                   patch("publisher_readme_passages.extract", side_effect=lambda _, row, coords, receipt: [row]),
-                  patch("publisher_readme_passages.subprocess.check_output", return_value="{}")):
+                  patch("publisher_readme_passages.subprocess.check_output", return_value="{}") as importer):
                 first = refresh_publisher_readmes(root, catalog, root, limit=2)
                 self.assertEqual(list(map(json.loads, shard.read_text().splitlines())), packages[:2])
                 self.assertEqual(first["attempts"], 2)
+                previous = shard.read_bytes()
+                importer.side_effect = subprocess.TimeoutExpired("rails", 90)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    refresh_publisher_readmes(root, catalog, root, limit=2)
+                self.assertEqual(shard.read_bytes(), previous)
+                importer.side_effect = None
                 second = refresh_publisher_readmes(root, catalog, root, limit=2)
                 self.assertEqual(list(map(json.loads, shard.read_text().splitlines())), packages[2:])
                 self.assertEqual(second["attempts"], 1)
+                previous = shard.read_bytes()
+                self.assertEqual(refresh_publisher_readmes(root, catalog, root)["attempts"], 0)
+                self.assertEqual(shard.read_bytes(), previous)
 
     def test_publisher_readme_opening_prose_keeps_exact_source_lines(self):
         from publisher_readme_passages import readme_units
@@ -1788,6 +2006,20 @@ type = "executable"
             manifest = json.loads((shard.parent.parent / "manifest.json").read_text())
             self.assertEqual(sha256(shard.read_bytes()).hexdigest(), manifest["package_feeds"]["pac"])
 
+    def test_equal_timestamp_feed_order_survives_replay_and_cutoff(self):
+        events = [dict(uuid="package", kind="registry_addition", observed_at="2026-12-10", version=str(i))
+                  for i in range(27)]
+        events.append(dict(uuid="package", kind="mirror", observed_at="2026-12-10", revision="abc"))
+        with tempfile.TemporaryDirectory() as directory:
+            first, replay, swapped = [Path(directory) / name for name in ("first", "replay", "swapped")]
+            for folder in (first, replay, swapped):
+                folder.mkdir()
+            expected = retain_package_feeds(first, None, [], events)
+            self.assertEqual(expected, retain_package_feeds(replay, first, [], []))
+            self.assertEqual(expected, retain_package_feeds(swapped, None, [], events[::-1]))
+            feed = json.loads((first / "package-feeds/pac.json").read_text())
+            self.assertEqual(26, len(feed["package"]["observations"]))
+
     def test_changed_feed_replaces_partial_hardlink_without_touching_the_prior_snapshot(self):
         event = {"uuid": "package", "kind": "mirror", "observed_at": "2026-12-10", "revision": "old"}
         later = {**event, "observed_at": "2026-12-11", "revision": "new"}
@@ -1843,6 +2075,16 @@ type = "executable"
                 project.assert_called_once()
                 readmes.assert_called_once()
                 self.assertEqual(pin, coverage.call_args.args[-1])
+
+    def test_release_scan_decodes_each_catalog_line_once(self):
+        import json
+        from catalog_snapshots import dated_releases
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "catalog.gz"
+            archive.write_bytes(gzip.compress(b'{"uuid":"a"}\n{"uuid":"b"}\n'))
+            with patch("catalog_snapshots.json.loads", wraps=json.loads) as decode:
+                self.assertEqual([], list(dated_releases(archive)))
+                self.assertEqual(2, decode.call_count)
 
     def test_snapshot_delta_contains_changed_added_and_deleted_uuids(self):
         import json
@@ -1956,6 +2198,22 @@ type = "executable"
             self.assertEqual("exact_tree_matched", matching_outcome(path, receipts, job, "1.13.5", target, "current"))
             self.assertEqual("resolver_rejected", matching_outcome(path, receipts, job, "1.13.5", target, "changed"))
 
+    def test_catalog_refresh_does_not_dispatch_model_work_or_preview_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = root / "maintenance/1377zzzs/activation-request.json"
+            queue.parent.mkdir(parents=True)
+            queue.write_text("{}")
+            for local in (True, False):
+                with (self.subTest(local=local), patch.object(refresh_catalog, "STOP_AT", 0),
+                      patch.object(refresh_catalog, "refresh_sources"),
+                      patch.object(refresh_catalog, "publish") as publish,
+                      patch.object(refresh_catalog.subprocess, "run") as run):
+                    refresh_catalog.main(root, local_only=local)
+                    self.assertFalse(run.called)
+                    publish.assert_called_once_with(root, wait=local)
+                    self.assertEqual("{}", queue.read_text())
+
     def test_publication_lock_is_independent_of_discovery_and_acquisition(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1977,6 +2235,42 @@ type = "executable"
                         refresh_catalog.main(root, local_only=True)
                     read.assert_called_once()
                 fcntl.flock(publication, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_passage_refresh_reuses_exact_tree_after_registry_admission(self):
+        from passage_pilot import extract
+        origin = "https://github.com/owner/NewlyRegistered.jl"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "maintenance").mkdir()
+            key = sha256(origin.encode()).hexdigest() + ".git"
+            old = root / "repos-unregistered-shallow" / key
+            old.parent.mkdir()
+            subprocess.run(["git", "init", "--bare", "-q", old], check=True)
+            git = ["git", "-C", old]
+            blob = subprocess.check_output(git + ["hash-object", "-w", "--stdin"], text=True,
+                                           input="# Newly registered documentation\n").strip()
+            tree = subprocess.check_output(git + ["mktree"], text=True,
+                                           input=f"100644 blob {blob}\tREADME.md\n").strip()
+            package = {"uuid": "target", "name": "NewlyRegistered", "latest_version": "1.0.0",
+                       "registrations": [{"registry": {"uuid": GENERAL}, "repository": origin + ".git",
+                                          "versions": {"1.0.0": {"git-tree-sha1": tree}}}]}
+            catalog = root / "catalog.jsonl"
+            catalog.write_text(json.dumps(package) + "\n")
+            with patch("passage_pilot.subprocess.check_output", return_value='{"staged": 1}') as importer:
+                stats = refresh_passages(root, catalog, root, missing={"target"}, current_only=True)
+            self.assertEqual(stats["current_gap_owners_processed"], 1)
+            importer.assert_called_once()
+            passage = json.loads((root / "maintenance/passage-refresh.jsonl").read_text())
+            self.assertEqual((passage["tree"], passage["blob"], passage["registry"]), (tree, blob, GENERAL))
+            self.assertIsNone(passage["commit"])
+            primary = root / "repos" / key
+            primary.parent.mkdir()
+            subprocess.run(["git", "init", "--bare", "-q", primary], check=True)
+            self.assertEqual(extract(root, package, {})[0], "indexed")
+            package["registrations"][0]["versions"]["1.0.0"]["git-tree-sha1"] = "0" * 40
+            self.assertEqual(extract(root, package, {}), ("missing_tree_object", []))
+            package["registrations"][0]["repository"] = origin + "-unrelated"
+            self.assertEqual(extract(root, package, {}), ("no_verified_mirror", []))
 
     def test_passage_refresh_prioritizes_the_receipt_release_over_the_latest(self):
         older, latest = "a" * 40, "b" * 40
@@ -2003,6 +2297,85 @@ type = "executable"
             self.assertEqual("1.0.0", extract.call_args.args[1]["latest_version"])
             self.assertIn(f"target:{GENERAL}:1.0.0:{older}:{ARCHIVE_EXTRACTOR_VERSION}",
                           json.loads((root / "maintenance/passage-refresh.json").read_text()))
+            shard = root / "maintenance/passage-refresh.jsonl"
+            shard.write_bytes(b"previous")
+            with (patch("passage_pilot.extract_archive", return_value=("indexed", [{"uuid": "target"}])),
+                  patch("passage_pilot.subprocess.check_output", return_value="invalid") as importer):
+                with self.assertRaises(json.JSONDecodeError):
+                    refresh_passages(root, catalog, root, limit=1)
+                self.assertEqual(shard.read_bytes(), b"previous")
+                importer.return_value = '{"staged": 1}'
+                stats = refresh_passages(root, catalog, root, limit=1)
+                self.assertEqual(json.loads(shard.read_bytes()), {"uuid": "target"})
+                self.assertEqual(stats["shard_sha256"], importer.call_args.kwargs["env"]["JULIAPACKAGES_PASSAGE_SHA256"])
+
+    def test_disputed_passage_tree_does_not_hide_another_registration_or_version(self):
+        from passage_pilot import selected_release
+        tree = "a" * 40
+        releases = {v: {"git-tree-sha1": tree} for v in ("1", "2")}
+        first, second = [{"registry": {"uuid": name}, "versions": releases} for name in ("one", "two")]
+        coordinate = dict(registry="one", tree=tree)
+        for conflict in ({"release_identity_conflicts": [dict(coordinate, version="2")]},
+                         {"readme_source_conflict": {"release_project_conflict": dict(coordinate, release="2")}}):
+            package = dict(conflict, latest_version="2", registrations=[first])
+            self.assertEqual(("2", None), selected_release(package))
+            self.assertEqual(("no_selected_release", []), extract_archive(Path("."), package))
+            self.assertEqual(("1", first), selected_release(dict(package, latest_version="1")))
+            self.assertEqual(("2", second), selected_release(dict(package, registrations=[first, second])))
+
+    def test_current_passage_gap_uses_only_sealed_matching_census_trees(self):
+        from passage_pilot import census_archives
+        body = io.BytesIO()
+        with tarfile.open(fileobj=body, mode="w") as archive:
+            text = b"# Example Package\nExample package documentation with a useful description.\n"
+            member = tarfile.TarInfo("README.md")
+            member.size = len(text)
+            archive.addfile(member, io.BytesIO(text))
+        payload = gzip.compress(body.getvalue())
+        tree = archive_tree(payload)
+        generation = "c" * 64
+        package = {"uuid": "target", "name": "Target", "latest_version": "1.0.0", "registrations": [
+            {"registry": {"uuid": GENERAL}, "repository": "https://github.com/example/Target.jl",
+             "versions": {"1.0.0": {"git-tree-sha1": tree}}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "maintenance").mkdir()
+            catalog = root / "catalog.jsonl"
+            catalog.write_text(json.dumps(package) + "\n")
+            job = root / "build-census/campaign-1377zzzs" / generation / "attempts/shard-test"
+            store = job / "acquired"
+            store.mkdir(parents=True)
+            source = store / f"{tree}.tar.gz"
+            source.write_bytes(payload)
+            self.assertFalse(census_archives(root, generation))
+            (job / "receipt.json").write_text("{}")
+            (store / ("a" * 40 + ".tar.gz")).symlink_to(source)
+            self.assertFalse(census_archives(root, "b" * 64))
+            self.assertEqual({tree: source}, census_archives(root, generation))
+            os.utime(job / "receipt.json", (1, 1))
+            for index in range(16):
+                newer = job.parent / f"shard-{index}"
+                newer.mkdir()
+                (newer / "receipt.json").write_text("{}")
+            self.assertNotIn(tree, census_archives(root, generation))
+            self.assertEqual({tree: source}, census_archives(root, generation, wanted={tree}))
+            self.assertEqual({}, census_archives(root, generation, wanted={"a" * 40}))
+            self.assertEqual({}, census_archives(root, generation, wanted=set()))
+            with patch("passage_pilot.monotonic", side_effect=[0, 16]):
+                self.assertEqual({}, census_archives(root, generation, wanted={tree}))
+            alias = job.parent.parent.parent / ("d" * 64)
+            alias.symlink_to(job.parent.parent)
+            self.assertEqual({}, census_archives(root, alias.name, wanted={tree}))
+            wrong = json.loads(json.dumps(package))
+            wrong["registrations"][0]["versions"]["1.0.0"]["git-tree-sha1"] = "b" * 40
+            self.assertEqual(("tree_mismatch", []), extract_archive(root, wrong, fallback=source))
+            with (patch("passage_pilot.STOP_AT", 0),
+                  patch("passage_pilot.subprocess.check_output", return_value='{"staged": 1}')):
+                stats = refresh_passages(root, catalog, root, missing={"target"}, current_only=True,
+                                         generation=generation)
+            self.assertEqual(1, stats["current_gap_owners_processed"])
+            rows = (root / "maintenance/passage-refresh.jsonl").read_text().splitlines()
+            self.assertEqual({"exact_local_archive"}, {json.loads(line)["source_scope"] for line in rows})
 
     def test_bounded_archive_passages_keep_later_source_files_and_documentation(self):
         body = io.BytesIO()
@@ -2025,6 +2398,8 @@ type = "executable"
             store = root / "release-trees"
             store.mkdir()
             (store / f"{tree}.tar.gz").write_bytes(payload)
+            with patch("passage_pilot.monotonic", side_effect=[0, 10]):
+                self.assertEqual(("scan_timeout", []), extract_archive(root, package, limit=8))
             status, passages = extract_archive(root, package, limit=8)
         self.assertEqual("indexed", status)
         self.assertEqual(8, len(passages))
@@ -2032,6 +2407,45 @@ type = "executable"
         self.assertIn("late", {row["symbol"] for row in passages})
         self.assertEqual({(GENERAL, "1.0.0", tree)}, {tuple(row[key] for key in ("registry", "version", "tree"))
                                                     for row in passages})
+
+    def test_reviewed_large_passages_require_both_archive_and_tree_identity(self):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w") as archive:
+            text = b"# Large archive example\n"
+            member = tarfile.TarInfo("README.md")
+            member.size = len(text)
+            archive.addfile(member, io.BytesIO(text))
+        payload = gzip.compress(raw.getvalue())
+        tree = archive_tree(payload)
+        package = {"uuid": "target", "name": "Target", "latest_version": "1.0.0", "registrations": [
+            {"registry": {"uuid": GENERAL}, "versions": {"1.0.0": {"git-tree-sha1": tree}}}]}
+        proof = dict(uuid="target", registry=GENERAL, version="1.0.0", tree=tree, archive_codec="gzip",
+                     status="verified_exact_tree", acquisition="verified_public_archive",
+                     custody_bound="reviewed_exact_large_gzip", archive_bytes=len(payload),
+                     archive_tar_bytes=len(raw.getvalue()), archive_sha256=sha256(payload).hexdigest(),
+                     source=f"https://storage.julialang.net/package/target/{tree}")
+        with (tempfile.TemporaryDirectory() as directory, patch("recover_release_trees.COMPRESSED_LIMIT", 1),
+              patch("passage_pilot.shutil.disk_usage") as usage):
+            root = Path(directory)
+            store = root / "release-trees"
+            (store / "receipts").mkdir(parents=True)
+            receipt = store / "receipts" / f"target-{GENERAL}-{tree}.json"
+            receipt.write_text(json.dumps(proof))
+            path = store / f"{tree}.tar.gz"
+            path.write_bytes(payload)
+            usage.return_value.free = 0
+            self.assertEqual(("disk_reserve", []), extract_archive(root, package, limit=8))
+            usage.return_value.free = 100 * 1024**3
+            status, passages = extract_archive(root, package, limit=8)
+            self.assertEqual("indexed", status)
+            self.assertEqual("verified_public_archive", passages[0]["source_scope"])
+            for field, value in (("archive_sha256", "0" * 64), ("archive_tar_bytes", 1), ("archive_bytes", 2)):
+                receipt.write_text(json.dumps({**proof, field: value}))
+                self.assertEqual(("archive_receipt_mismatch", []), extract_archive(root, package, limit=8))
+            changed = gzip.compress(raw.getvalue().replace(b"example", b"altered"))
+            path.write_bytes(changed)
+            receipt.write_text(json.dumps(dict(proof, archive_bytes=len(changed), archive_sha256=sha256(changed).hexdigest())))
+            self.assertEqual(("tree_mismatch", []), extract_archive(root, package, limit=8))
 
     def test_release_archive_hash_matches_git(self):
         body = io.BytesIO()
@@ -2050,7 +2464,8 @@ type = "executable"
     def test_sealed_archive_allows_internal_parent_links_but_rejects_escape(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name, destination in (("internal", "../LICENSE"), ("escape", "../../outside")):
+            for name, destination in (("internal", "../LICENSE"), ("dangling", "../absent.txt"),
+                                      ("escape", "../../outside")):
                 body = io.BytesIO()
                 with tarfile.open(fileobj=body, mode="w") as archive:
                     license_entry = tarfile.TarInfo("LICENSE")
@@ -2068,6 +2483,10 @@ type = "executable"
                 if name == "internal":
                     stage_archive(*args)
                     self.assertEqual("MIT", (target / "docs/LICENSE").read_text())
+                elif name == "dangling":
+                    # Packages ship broken in-tree links (editor locks, removed fixtures); the tree hash covers them.
+                    stage_archive(*args)
+                    self.assertEqual("../absent.txt", os.readlink(target / "docs/LICENSE"))
                 else:
                     with self.assertRaisesRegex(ValueError, "must stay inside"):
                         stage_archive(*args)
@@ -2258,6 +2677,44 @@ type = "executable"
         self.assertIsNone(reviewed_publisher_readme(record, {**proof, "source": source.replace("Readme.md", "README.md")}))
         self.assertIsNone(reviewed_publisher_readme(record, {**proof, "project_blob": "e" * 40}))
 
+    def test_module_byte_order_mark_preserves_source_identities(self):
+        from codecs import BOM_UTF8
+        from confirm_project_sources import confirm
+
+        row = dict(uuid="d08950ee-ad6d-11ea-286e-07c2c7531373", name="Rankings",
+                   repository="https://example.org/Rankings.jl", module_oid="a" * 40)
+        project = f'name = "Rankings"\nuuid = "{row["uuid"]}"\n'.encode()
+
+        def verify(source):
+            return confirm(row, "b" * 40, "", "Project.toml", "c" * 40, project,
+                           lambda _: (row["module_oid"], BOM_UTF8 + source), "verified_bare_mirror")
+
+        outcome, proof = verify(b"module Rankings\r\nend\r\n")
+        self.assertEqual(outcome, "confirmed")
+        self.assertEqual(proof["module"]["blob"], row["module_oid"])
+        self.assertEqual(proof["sha256"], sha256(project).hexdigest())
+        self.assertEqual(verify(b"module Other\nend")[0], "module_declaration_mismatch")
+        self.assertEqual(verify(b"# module Rankings")[0], "module_declaration_mismatch")
+
+    def test_project_uuid_case_preserves_the_original_file_digest(self):
+        from confirm_project_sources import confirm
+
+        uuid = "19d8228f-71fc-4fca-a505-eca906948e9b"
+        row = dict(uuid=uuid, name="Demo", repository="https://example.org/Demo.jl")
+        project = b'name = "Demo"\nuuid = "19d8228f-71fc-4fca-a505-eca906948e9B"\n'
+
+        def verify(body):
+            return confirm(row, "b" * 40, "", "Project.toml", "c" * 40, body,
+                           lambda _: ("a" * 40, b"module Demo\nend"), "verified_bare_mirror")
+
+        outcome, proof = verify(project)
+        self.assertEqual(outcome, "confirmed")
+        self.assertEqual(proof["uuid"], uuid)
+        self.assertEqual(proof["sha256"], sha256(project).hexdigest())
+        for changed in (project.replace(b"9B", b"9A"), project.replace(b"Demo", b"demo"),
+                        project.replace(b"9B", b"9B "), b'name = "Demo"\nuuid = 123'):
+            self.assertEqual(verify(changed), ("project_identity_mismatch", None))
+
     def test_static_entrypoint_requires_one_local_include_and_leading_module(self):
         shim = b'# Loader shim\nBase.include(@__MODULE__, "julia/Demo.jl")\n'
         path = "lib/demo/src/Demo.jl"
@@ -2268,6 +2725,9 @@ type = "executable"
 
         body = b'# License\n"""\nDemo purpose.\n"""\nmodule Demo\nend\n'
         self.assertEqual({"path": target, "blob": "a" * 40, "sha256": sha256(body).hexdigest()}, verify(shim, body))
+        from codecs import BOM_UTF8
+        signed = BOM_UTF8 + body
+        self.assertEqual(sha256(signed).hexdigest(), verify(BOM_UTF8 + shim, signed)["sha256"])
         self.assertIsNone(verify(shim.replace(b"julia/", b"../"), body))
         self.assertIsNone(verify(shim + b"run(thing)\n", body))
         for invalid in (b"# module Demo\n", b"#=\nmodule Demo\n=#\n", b'"""\nmodule Demo\n"""\n',

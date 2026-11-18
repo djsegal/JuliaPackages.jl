@@ -12,6 +12,14 @@ WINDOW = {"start": "2026-11-13", "end": "2026-12-12"}
 
 
 class TierTests(TestCase):
+    def test_legacy_gap_families_use_only_known_codes(self):
+        for reason, expected in [("sealed input allocation limit", "coverage_gap: sealed_input_allocation_limit"),
+                                 ("PrivateName: missing project declaration", "coverage_gap: missing_project_declaration"),
+                                 ("/private/local/path", "coverage_gap")]:
+            self.assertEqual(tiers.family(dict(status="coverage_gap", reason=reason)), expected)
+        self.assertEqual(tiers.family(dict(status="coverage_gap", reason="sealed input allocation limit",
+                                           reason_code="archive_wire_limit")), "coverage_gap: archive_wire_limit")
+
     def test_tier_boundaries_and_new_window_requeues_zero_use(self):
         self.assertEqual([tiers.tier(n) for n in (0, 1, 99, 100, 1000)], [3, 2, 2, 1, 1])
         row = dict(name="Fixture", uuid="fixture", registry_uuid=GENERAL, version="1", tree="tree")

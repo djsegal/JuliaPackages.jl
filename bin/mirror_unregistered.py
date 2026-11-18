@@ -38,6 +38,7 @@ def alternate_origin(url, *, explicit=False):
 
 
 def pinned_project(row, mirror, commit, *, env):
+    env = {**env, "GIT_NO_LAZY_FETCH": "1"}
     prefix = row["subdir"] + "/" if row["subdir"] else ""
     outcome, proof = inspect(row, mirror, commit, prefix, env=env)
     if outcome != "confirmed" or any(row.get(expected) and row[expected] != proof[actual]
@@ -45,7 +46,7 @@ def pinned_project(row, mirror, commit, *, env):
         return None
     ref = f"{commit}:{row['subdir']}" if row["subdir"] else f"{commit}^{{tree}}"
     proof["tree"] = subprocess.check_output(
-        ["git", "--no-lazy-fetch", "-C", str(mirror), "rev-parse", ref],
+        ["git", "--no-replace-objects", "-C", str(mirror), "rev-parse", ref],
         env=env, text=True, timeout=10).strip()
     if row["history_scope"] == "depth_one_blob_limit_1m":
         proof["verification"] = "verified_shallow_git_commit"
@@ -57,16 +58,22 @@ def refresh_mirror(root, row, mirror, git, env, log, reserve):
     limited = row["history_scope"] == "depth_one_blob_limit_1m"
     commit = row["commit"]
     verify_env = {**env, "GIT_NO_LAZY_FETCH": "1"}
-    local = git + ["--no-lazy-fetch", "-C", str(mirror)]
+    local = git + ["--no-replace-objects", "-C", str(mirror)]
     origin = subprocess.check_output(local + ["config", "--local", "--get", "remote.origin.url"],
                                      env=verify_env, text=True, timeout=10).strip()
     if origin.rstrip("/").removesuffix(".git") != row.get("clone_url", row["url"]).rstrip("/").removesuffix(".git"):
         return "mirror_origin_mismatch", None, 0
     present = subprocess.run(local + ["cat-file", "-e", commit + "^{commit}"],
                              stderr=log, env=verify_env, timeout=10).returncode == 0
-    before = allocated_bytes(mirror)
     if not present and row.get("backfill_tree"):
         return "missing_catalog_commit", None, 0
+    ref = f"refs/juliapackages/catalog/{commit}"
+    pinned = False
+    if row.get("backfill_tree"):
+        retained = subprocess.run(local + ["show-ref", "--verify", "--hash", ref], env=verify_env,
+                                  text=True, capture_output=True, timeout=10)
+        pinned = retained.returncode == 0 and retained.stdout.strip() == commit
+    before = None if pinned else allocated_bytes(mirror)
     if not present:
         scope = ["--depth=1", "--filter=blob:limit=1m"] if limited else []
         offset = log.tell()
@@ -90,13 +97,25 @@ def refresh_mirror(root, row, mirror, git, env, log, reserve):
                                                   env=verify_env, text=True, timeout=10).strip()
             if proof_count != "1":
                 proof = None
-        if proof:
-            subprocess.run(local + ["update-ref", f"refs/juliapackages/catalog/{commit}", commit],
+        if proof and not pinned:
+            subprocess.run(local + ["update-ref", ref, commit],
                            env=verify_env, stderr=log, timeout=10, check=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         proof = None
     return ("verified" if proof else "pinned_project_proof_mismatch", proof,
-            max(0, allocated_bytes(mirror) - before))
+            0 if pinned else max(0, allocated_bytes(mirror) - before))
+
+
+def order_band(rows, *, reserve_local):
+    rows.sort(key=lambda row: (row.get("backfill_tree", False),
+                               row.get("refresh", False),
+                               sha256(row["uuid"].encode()).hexdigest()))
+    # Keep one local proof moving even when fresh origins fill every tranche.
+    if reserve_local:
+        for index, row in enumerate(rows):
+            if row.get("backfill_tree"):
+                rows.insert(0, rows.pop(index))
+                break
 
 
 def main():
@@ -176,7 +195,7 @@ def main():
                     eligibility["large_uuid_observations"] += 1
             exact_sha256 = bool(args.uuid and all(re.fullmatch(r"[a-f0-9]{64}", value or "") for value in (
                 commit, row.get("project_blob"), row.get("module_oid"))))
-            if (row["registrations"] or row.get("status") != "verified" or not origin or origin in registered or origin in seen
+            if (row["registrations"] or row.get("status") != "verified" or not origin or origin in registered
                     or forge.get("isPrivate") is not False or github_repo(url) != origin
                     or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", url)
                     or not (re.fullmatch(r"[a-f0-9]{40}", commit) or exact_sha256)):
@@ -187,8 +206,9 @@ def main():
             shallow_only = not args.large_sample and (size is None or type(size) is int and size > 32768)
             if not shallow_only and (type(size) is not int or size < 0):
                 continue
+            sibling = origin in seen
             seen.add(origin)
-            if shallow_only:
+            if shallow_only and not sibling:
                 eligibility["out_of_band_pinned_origins"] += 1
             queue_size = 32768 if shallow_only else size
             budget = (8192 if size is None else 65_536) if shallow_only else 2 * size
@@ -196,6 +216,8 @@ def main():
                 if lower <= queue_size <= upper:
                     pick = {"uuid": row["uuid"], "url": url, "reported_kib": size, "commit": commit,
                             "budget_kib": max(256, budget)}
+                    if sibling:
+                        pick["local_sibling"] = True
                     if shallow_only:
                         pick["shallow_only"] = True
                     pick.update(name=row["name"], repository=repository, subdir=row.get("subdir"),
@@ -231,6 +253,7 @@ def main():
         attempts = {}
         verified = set()
         trees = set()
+        finished_projects = set()
         retries = Counter()
         for path in history.glob("*.json"):
             previous = json.loads(path.read_text())
@@ -244,6 +267,9 @@ def main():
                         trees.add(identity)
                 if result["status"] in FETCH_DEFERRALS:
                     continue
+                if result.get("uuid") and (result["status"] not in {"disk_floor", "verified"}
+                                           or (result.get("scope_proof") or {}).get("tree")):
+                    finished_projects.add((identity, result["uuid"], result.get("subdir")))
                 retries[identity] += result["status"] != "disk_floor"
                 if identity not in attempts or attempts[identity][0] < stamp:
                     attempts[identity] = (stamp, result["status"], result.get("budget_kib", 0))
@@ -273,16 +299,28 @@ def main():
                     return False
                 row["refresh"] = True
             identity = (row["url"], row["commit"], scope)
+            # A tree recorded for a sibling package proves the shared commit is
+            # local. Its Project.toml and subtree do not prove this package.
+            if identity in trees and row.get("refresh"):
+                if (identity, row["uuid"], row.get("subdir")) in finished_projects:
+                    return False
+                row["backfill_tree"] = True
+                return True
+            if row.get("local_sibling"):
+                return False
             attempt = attempts.get(identity)
             if attempt:
                 stamp, outcome, prior_budget = attempt
                 if outcome == "verified" and row.get("refresh") and identity not in trees:
                     row["backfill_tree"] = True
                     return True
-                if outcome == "shallow_filter_unverified" and not row.get("refresh") and scope != "whole_history":
+                # Recheck a retained failed proof only for an explicitly selected UUID.
+                # Never turn proof recovery into a new fetch or an automatic retry loop.
+                recheck = args.uuid and outcome == "pinned_project_proof_mismatch" and retries[identity] < 2
+                if (outcome == "shallow_filter_unverified" or recheck) and not row.get("refresh") and scope != "whole_history":
                     prior_stamp = datetime.fromisoformat(stamp).isoformat().replace(":", "")
                     previous_partial = f"{key}-{prior_stamp}.partial.git"
-                    if previous_partial in stores[shallow]:
+                    if previous_partial in stores[shallow] and not (shallow / previous_partial).is_symlink():
                         row["resume_partial"] = previous_partial
                         return True
                 if args.uuid and outcome == "job_quota" and prior_budget < row["budget_kib"] and retries[identity] < 2:
@@ -303,9 +341,7 @@ def main():
         queues = []
         for choices in cohorts.values():
             eligible = [row for row in choices if available(row)]
-            eligible.sort(key=lambda row: (row.get("backfill_tree", False),
-                                           row.get("refresh", False),
-                                           sha256(row["uuid"].encode()).hexdigest()))
+            order_band(eligible, reserve_local=not args.uuid and args.per_band > 1 and not args.large_sample)
             queues.append(iter(eligible))
         limit = len(args.uuid) if args.uuid else (1 if args.large_sample else args.per_band * len(queues))
         while queues and len(picks) < limit:
@@ -328,6 +364,10 @@ def main():
             print(f"Unregistered mirror waiting for registered reserve: {registered['state']}")
             return
         registered_reserve = registered["remaining_budget_bytes"]
+        # A local tree check can add a retention ref but cannot fetch objects.
+        for row in picks:
+            if row.get("backfill_tree"):
+                row["budget_kib"] = 256
         tranche = sum(row["budget_kib"] for row in picks) * 1024
         free = shutil.disk_usage(root).free
         # Reduce the tranche to available headroom while keeping census and build reserves intact.
@@ -412,7 +452,8 @@ def main():
                                           capture_output=True, text=True, timeout=10, check=False).stdout.strip()
 
                 try:
-                    valid_scope = (query("rev-parse", "HEAD") == row["commit"]
+                    valid_scope = ((not row.get("resume_partial") or query("config", "--local", "--get", "remote.origin.url") == clone_url)
+                                   and query("rev-parse", "HEAD") == row["commit"]
                                    and query("rev-list", "--count", "HEAD") == "1"
                                    and query("config", "--get", "remote.origin.promisor") == "true"
                                    and query("config", "--get", "remote.origin.partialclonefilter")

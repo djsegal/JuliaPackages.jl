@@ -3,13 +3,13 @@
 import argparse
 from hashlib import sha256
 import json
-from os import scandir
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 
+from catalog_summary import bare_mirror_checker
 from github_catalog import github_repo, repositories
 from mirror_repositories import MIRROR_FLOOR, UNKNOWN_BATCH, UNKNOWN_QUOTA, repository_urls
 
@@ -19,6 +19,27 @@ def save_receipt(receipt, report):
     temporary.write_text(json.dumps(report, sort_keys=True) + "\n")
     temporary.replace(receipt)
 
+
+def pending_inventory(mirror, origins):
+    verified = bare_mirror_checker()
+    pending, occupied = set(), set()
+    for url in origins:
+        path = mirror / (sha256(url.encode()).hexdigest() + ".git")
+        if verified(path) and not (path / "shallow").exists():
+            continue
+        pending.add(url)
+        if path.exists() or path.is_symlink():
+            occupied.add(url)
+    return pending, occupied
+
+
+def pending_budget(pending, observations):
+    sizes = {url: row["diskUsage"] * 2048 for url in pending
+             if (name := github_repo(url)) and (row := observations.get(name))
+             and row["nameWithOwner"].lower() == name and row.get("diskUsage")}
+    unknown = len(pending) - len(sizes)
+    remaining = sum(sizes.values()) + min(unknown, UNKNOWN_BATCH) * UNKNOWN_QUOTA
+    return sizes, {"remaining_budget_bytes": remaining, "known_pending": len(sizes), "unknown_pending": unknown}
 
 
 def main():
@@ -38,14 +59,10 @@ def main():
             census = generation
     if receipt.exists():
         same_inventory = prior.get("inventory", "registry-v3.jsonl") == str(census.relative_to(root))
-        if prior.get("state") == "complete" and same_inventory:
-            if args.check_only:
-                print(json.dumps({**prior, "remaining_budget_bytes": 0, "free_bytes": shutil.disk_usage(root).free,
-                                  "measured_at": time.time()},
-                                 sort_keys=True))
-            return
-        if (same_inventory and prior.get("state") in {"partial", "run_paused"}
-                and prior.get("attempted_at", 0) > time.time() - 86400 and not args.check_only):
+        # The timer fires every ten minutes. Recheck completed inventories daily,
+        # and always inspect current files for an explicit check.
+        if (same_inventory and not args.check_only and prior.get("state") in {"complete", "partial", "run_paused"}
+                and prior.get("attempted_at", prior.get("measured_at", 0)) > time.time() - 86400):
             return
 
     report = {"state": "waiting_for_space_ready"}
@@ -61,18 +78,11 @@ def main():
             repos = {row["nameWithOwner"].lower(): row for name, row in observations.items() if name in wanted and row}
             reported = sum((row.get("diskUsage") or 0) * 1024 for row in repos.values())
             mirror = root / "repos"
-            present = set()
-            if mirror.is_dir():
-                with scandir(mirror) as entries:
-                    present = {entry.name for entry in entries if entry.name.endswith(".git") and entry.is_dir()}
-            pending = {url for url in set(repository_urls(census))
-                       if sha256(url.encode()).hexdigest() + ".git" not in present}
+            origins = set(repository_urls(census))
+            pending, occupied = pending_inventory(mirror, origins)
             if first_pass_finished:
-                sizes = {url: row["diskUsage"] * 2048 for url in pending
-                         if (name := github_repo(url)) and (row := observations.get(name))
-                         and row["nameWithOwner"].lower() == name and row.get("diskUsage")}
-                unknown = len(pending) - len(sizes)
-                remaining = sum(sizes.values()) + min(unknown, UNKNOWN_BATCH) * UNKNOWN_QUOTA
+                sizes, budget = pending_budget(pending, observations)
+                remaining = budget["remaining_budget_bytes"]
             else:
                 # The bootstrap inventory still uses the measured whole-mirror allowance.
                 allocated = int(subprocess.check_output(
@@ -87,10 +97,13 @@ def main():
                 "github_redirect_size_hints": sum(bool(observations[name] and
                     observations[name]["nameWithOwner"].lower() != name) for name in wanted),
             }
-            if not pending:
-                report.update(state="complete", repositories_remaining=0)
+            report.update(repositories_remaining=len(pending), incomplete_directories=len(occupied))
             if first_pass_finished:
-                report.update(known_pending=len(sizes), unknown_pending=unknown)
+                report.update(budget)
+            if not pending:
+                report.update(state="complete", remaining_budget_bytes=0)
+            elif pending == occupied:
+                report["state"] = "partial"
             if report["state"] == "eligible" and not args.check_only and pending:
                 command = [sys.executable, str(Path(__file__).with_name("mirror_repositories.py")),
                            str(root), str(census), "--remaining-bytes", str(remaining)]
@@ -106,13 +119,10 @@ def main():
                 log_path = root / "tmp" / "scheduled-mirror-run.log"
                 with log_path.open("a") as log:
                     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-                remaining_repositories = sum(
-                    not (mirror / (sha256(url.encode()).hexdigest() + ".git")).is_dir()
-                    for url in set(repository_urls(census))
-                )
-                report["repositories_remaining"] = remaining_repositories
-                report["state"] = ("run_paused" if result.returncode else
-                                   "partial" if remaining_repositories else "complete")
+                pending, occupied = pending_inventory(mirror, origins)
+                _, budget = pending_budget(pending, observations)
+                report.update(budget, repositories_remaining=len(pending), incomplete_directories=len(occupied))
+                report["state"] = ("run_paused" if result.returncode else "partial" if pending else "complete")
                 report["exit_code"] = result.returncode
                 first_pass_finished = first_pass_finished or result.returncode == 0
 

@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter, defaultdict, deque
 import gzip
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import chain, zip_longest
 import json
 import os
@@ -13,11 +13,15 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from time import monotonic, time
 from urllib.parse import quote
 
 from compose_catalog import source_key
-from recover_release_trees import COMPRESSED_LIMIT, archive_path, archive_tree, git_object, open_archive, receipt_archive
+from recover_release_trees import (
+    BoundedArchiveReader, COMPRESSED_LIMIT, REVIEWED_LARGE_TREE_LIMIT, archive_member_tree, archive_path,
+    archive_tree, git_object, open_archive, receipt_archive, receipt_archive_path, reviewed_large_size,
+)
 from registry_census import public_url
 from storage_guard import STOP_AT
 
@@ -263,38 +267,71 @@ def line_spans(line):
         start = next((i for i in range(start + 1, end) if words[i].start() >= last - 400), end)
 
 
-def extract_archive(root, package, limit=None):
-    version = package.get("latest_version")
-    registration = next((row for row in package["registrations"]
-                         if version in row.get("versions", {}) and not row["versions"][version].get("yanked")), None)
+def extract_archive(root, package, limit=None, *, fallback=None):
+    version, registration = selected_release(package)
     if not registration:
         return "no_selected_release", []
     tree = registration["versions"][version].get("git-tree-sha1", "")
     if not re.fullmatch(r"[a-f0-9]{40}", tree):
         return "no_pinned_tree", []
     registry = registration["registry"]["uuid"]
-    public_archive = f"https://storage.julialang.net/package/{package['uuid']}/{tree}"
     archive_receipt = root / "release-trees" / "receipts" / f"{package['uuid']}-{registry}-{tree}.json"
     proof = json.loads(archive_receipt.read_text()) if archive_receipt.is_file() else {}
     if proof.get("version") == version and proof.get("status") == "verified_exact_tree":
         if (proof.get("uuid"), proof.get("registry"), proof.get("tree")) != (package["uuid"], registry, tree):
             return "archive_receipt_mismatch", []
+        if reviewed_large_size(proof):
+            path = receipt_archive_path(root / "release-trees", proof)
+            if not path or path.is_symlink():
+                return "archive_receipt_mismatch", []
+            # Keep large gzip archives out of memory. Verify the same tar we will read.
+            scratch = Path(tempfile.gettempdir())
+            if scratch.stat().st_dev != root.stat().st_dev:
+                scratch = root
+            if shutil.disk_usage(scratch).free < STOP_AT:
+                return "disk_reserve", []
+            with path.open("rb") as wire, tempfile.TemporaryFile(dir=scratch) as spool:
+                if file_digest(wire, "sha256").hexdigest() != proof.get("archive_sha256"):
+                    return "archive_receipt_mismatch", []
+                wire.seek(0)
+                with gzip.GzipFile(fileobj=wire) as source:
+                    expanded = BoundedArchiveReader(source, REVIEWED_LARGE_TREE_LIMIT)
+                    shutil.copyfileobj(expanded, spool, 1024 * 1024)
+                if expanded.consumed != proof.get("archive_tar_bytes"):
+                    return "archive_receipt_mismatch", []
+                spool.seek(0)
+                with tarfile.open(fileobj=spool, mode="r:") as archive:
+                    if archive_member_tree(archive) != tree:
+                        return "tree_mismatch", []
+                    return archive_passages(package, registration, proof, archive, True, limit)
         body = receipt_archive(root / "release-trees", proof)
         if body is None:
             return "archive_receipt_mismatch", []
     else:
         path_on_disk = archive_path(root / "release-trees", tree)
         if not path_on_disk.is_file():
-            return "no_verified_archive", []
+            if fallback is None or fallback.is_symlink() or not fallback.is_file():
+                return "no_verified_archive", []
+            path_on_disk = fallback
+            proof = {}
         with path_on_disk.open("rb") as stream:
             body = stream.read(COMPRESSED_LIMIT + 1)
         if len(body) > COMPRESSED_LIMIT:
             return "compressed_size_limit", []
     if archive_tree(body) != tree:
         return "tree_mismatch", []
+    retrieved = proof.get("version") == version and proof.get("archive_sha256") == sha256(body).hexdigest()
+    with open_archive(body) as archive:
+        return archive_passages(package, registration, proof, archive, retrieved, limit)
+
+
+def archive_passages(package, registration, proof, archive, retrieved, limit):
+    version = package["latest_version"]
+    registry = registration["registry"]["uuid"]
+    tree = registration["versions"][version]["git-tree-sha1"]
+    public_archive = f"https://storage.julialang.net/package/{package['uuid']}/{tree}"
     if proof.get("archive_codec") == "zstd":
         public_archive += ".tar.zst"
-    retrieved = proof.get("version") == version and proof.get("archive_sha256") == sha256(body).hexdigest()
     archive_scope = "exact_local_archive"
     if retrieved and proof.get("acquisition") == "verified_public_archive" and proof.get("source") == public_archive:
         archive_scope = "verified_public_archive"
@@ -336,58 +373,69 @@ def extract_archive(root, package, limit=None):
             seen.add(key)
             units.append(row)
 
-    with open_archive(body) as archive:
-        def discovery_order(entry):
-            path = entry.name.removeprefix("./")
-            return (0 if path.lower() == "readme.md" else 1 if path.startswith("docs/src/") else
-                    2 if path == f'src/{package["name"]}.jl' else 3, path)
-
-        sources = []
-        for member in sorted(archive.getmembers(), key=discovery_order):
-            path = member.name.removeprefix("./")
-            script = path.startswith(("src/", "ext/")) and path.endswith(".jl")
-            doc = path.lower() == "readme.md" or path.startswith(("docs/src/", "examples/")) and path.endswith(".md")
-            file_max = ARCHIVE_SOURCE_BYTES if limit is not None and script else SOURCE_BYTES
-            example = path.startswith("examples/") and path.endswith(".jl")
-            if not (doc or script or example) or not member.isfile() or not 0 < member.size <= file_max:
+    def discovery_order(entry):
+        path = entry.name.removeprefix("./")
+        return (0 if path.lower() == "readme.md" else 1 if path.startswith("docs/src/") else
+                2 if path == f'src/{package["name"]}.jl' else 3, path)
+    sources = []
+    for member in sorted(archive.getmembers(), key=discovery_order):
+        path = member.name.removeprefix("./")
+        script = path.startswith(("src/", "ext/")) and path.endswith(".jl")
+        doc = path.lower() == "readme.md" or path.startswith(("docs/src/", "examples/")) and path.endswith(".md")
+        file_max = ARCHIVE_SOURCE_BYTES if limit is not None and script else SOURCE_BYTES
+        example = path.startswith("examples/") and path.endswith(".jl")
+        if not (doc or script or example) or not member.isfile() or not 0 < member.size <= file_max:
+            continue
+        if limit is not None:
+            if files_read >= ARCHIVE_SCAN_FILES:
+                break
+            if monotonic() >= deadline:
+                # An interrupted scan cannot establish a permanent empty result.
+                return ("indexed" if units else "scan_timeout"), units
+            if ((doc or example) and len(units) >= limit // 2) or bytes_read + member.size > ARCHIVE_SCAN_BYTES:
                 continue
-            if limit is not None:
-                if files_read >= ARCHIVE_SCAN_FILES or monotonic() >= deadline:
-                    break
-                if ((doc or example) and len(units) >= limit // 2) or bytes_read + member.size > ARCHIVE_SCAN_BYTES:
-                    continue
-                files_read += 1
-                bytes_read += member.size
-            content = archive.extractfile(member).read()
-            try:
-                text = content.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if "\0" in text:
-                continue
-            passages = rows(path, content, text)
-            if limit is not None and script:
-                sources.append(passages)
-                continue
-            first_unit = len(units)
-            for row in passages:
-                if limit is not None and (len(units) >= limit // 2 or len(units) - first_unit >= limit // 4):
-                    break
+            files_read += 1
+            bytes_read += member.size
+        content = archive.extractfile(member).read()
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "\0" in text:
+            continue
+        passages = rows(path, content, text)
+        if limit is not None and script:
+            sources.append(passages)
+            continue
+        first_unit = len(units)
+        for row in passages:
+            if limit is not None and (len(units) >= limit // 2 or len(units) - first_unit >= limit // 4):
+                break
+            append(row)
+    for round_rows in zip_longest(*sources):
+        for row in round_rows:
+            if row is not None:
                 append(row)
-        for round_rows in zip_longest(*sources):
-            for row in round_rows:
-                if row is not None:
-                    append(row)
-                if len(units) >= limit or monotonic() >= deadline:
-                    return "indexed", units
+            if len(units) >= limit or monotonic() >= deadline:
+                return "indexed", units
     return ("indexed" if units else "no_passages"), units
 
 
 def selected_release(package):
     version = package.get("latest_version")
-    registration = next((row for row in package["registrations"] if version in row.get("versions", {}) and
-                         not row["versions"][version].get("yanked")), None)
-    return version, registration
+    conflicts = {(row["registry"], row["version"], row["tree"])
+                 for row in package.get("release_identity_conflicts", ())}
+    legacy = (package.get("readme_source_conflict") or {}).get("release_project_conflict")
+    if legacy:
+        conflicts.add((legacy.get("registry"), legacy.get("release"), legacy.get("tree")))
+    for registration in package["registrations"]:
+        release = registration.get("versions", {}).get(version)
+        if not release or release.get("yanked"):
+            continue
+        key = registration["registry"]["uuid"], version, release.get("git-tree-sha1")
+        if key not in conflicts:
+            return version, registration
+    return version, None
 
 
 SIMPLE_INCLUDE = re.compile(r'^\s*include\(\s*"([A-Za-z0-9_./-]+\.jl)"\s*\)\s*(?:#.*)?$', re.M)
@@ -411,6 +459,15 @@ def bare_origin(registration):
                       or registration["repository"])
 
 
+def local_mirrors(root, url):
+    # A newly registered package may still have its exact tree in a prior store.
+    key = sha256(url.rstrip("/").removesuffix(".git").encode()).hexdigest() + ".git"
+    for store in ("repos", "repos-unregistered", "repos-unregistered-shallow"):
+        repo = root / store / key
+        if (repo / "HEAD").is_file() and not repo.is_symlink():
+            yield repo
+
+
 def extract(root, package, checkout_cache, *, expanded=False):
     version, registration = selected_release(package)
     if not registration:
@@ -422,11 +479,13 @@ def extract(root, package, checkout_cache, *, expanded=False):
     if not source:
         return "no_repository", []
     url = source.rstrip("/").removesuffix(".git")
-    repo = root / "repos" / (sha256(url.encode()).hexdigest() + ".git")
-    if not (repo / "HEAD").is_file():
-        return "no_verified_mirror", []
-    if git(repo, "cat-file", "-t", tree) != b"tree\n":
-        return "missing_tree_object", []
+    status = "no_verified_mirror"
+    for repo in local_mirrors(root, url):
+        if git(repo, "cat-file", "-t", tree) == b"tree\n":
+            break
+        status = "missing_tree_object"
+    else:
+        return status, []
     subdir = registration.get("subdir")
     commit = None
     for tag in (f"v{version}", str(version)):
@@ -503,38 +562,80 @@ def extract(root, package, checkout_cache, *, expanded=False):
     return ("indexed" if units else "no_passages"), units
 
 
-def current_gap_candidates(root, catalog, missing):
-    bare = []
+def census_archives(root, generation, *, wanted=None):
+    """Use recent jobs by default. Explicit catch-up may look deeper for specific trees."""
+    if not re.fullmatch(r"[a-f0-9]{64}", generation or "") or (wanted is not None and not wanted):
+        return {}
+    campaign = root / "build-census/campaign-1377zzzs" / generation
+    attempts = campaign / "attempts"
+    if campaign.is_symlink() or attempts.is_symlink():
+        return {}
+    archives = {}
+    deadline = monotonic() + 15
+    try:
+        receipts = sorted(((p.stat().st_mtime_ns, p.parent) for p in attempts.glob("shard-*/receipt.json")
+                           if not p.parent.is_symlink() and not p.is_symlink() and p.is_file()), reverse=True)
+    except OSError:
+        return archives
+    for _, job in (receipts[:16] if wanted is None else receipts):
+        if wanted is not None and (len(archives) == len(wanted) or monotonic() >= deadline):
+            break
+        store = job / "acquired"
+        if store.is_symlink():
+            continue
+        try:
+            with os.scandir(store) as files:
+                for entry in files:
+                    tree = entry.name[:40]
+                    if tree in archives or (wanted is not None and tree not in wanted):
+                        continue
+                    if re.fullmatch(r"[a-f0-9]{40}\.tar\.gz", entry.name) and entry.is_file(follow_symlinks=False):
+                        archives[tree] = Path(entry.path)
+        except OSError:
+            continue  # An optional cache can disappear during a refresh.
+    return archives
+
+
+def current_gap_candidates(root, catalog, missing, archives, *, generation=None, catch_up=False):
+    candidates = []
     with catalog.open() as stream:
         for package in map(json.loads, stream):
             if package["uuid"] not in missing:
                 continue
-            version = package.get("latest_version")
             for registration in package["registrations"]:
-                release = registration["versions"].get(version, {})
-                tree = release.get("git-tree-sha1", "")
-                if release.get("yanked") or not re.fullmatch(r"[a-f0-9]{40}", tree):
-                    continue
                 candidate = {**package, "registrations": [registration]}
-                if archive_path(root / "release-trees", tree).is_file():
-                    yield candidate
-                elif bare_origin(registration):
-                    bare.append(candidate)
+                version, selected = selected_release(candidate)
+                if not selected:
+                    continue
+                tree = selected["versions"][version].get("git-tree-sha1", "")
+                if re.fullmatch(r"[a-f0-9]{40}", tree):
+                    candidates.append((candidate, tree))
+    wanted = {tree for _, tree in candidates} if catch_up else None
+    archives.update(census_archives(root, generation, wanted=wanted))
+    bare = []
+    for candidate, tree in candidates:
+        if tree in archives or archive_path(root / "release-trees", tree).is_file():
+            yield candidate
+        elif bare_origin(candidate["registrations"][0]):
+            bare.append(candidate)
     yield from bare
 
 
-def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_only=False):
+def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_only=False, generation=None):
     state = root / "maintenance/passage-refresh.json"
-    output = root / "maintenance/passage-refresh.jsonl"
+    published = root / "maintenance/passage-refresh.jsonl"
+    output = published.with_suffix(".jsonl.partial")
     previous = json.loads(state.read_text()) if state.is_file() else {}
     now, started = time(), monotonic()
     cache, counts, updates = {}, Counter(), {}
     indexed = {key.split(":", 1)[0] for key, row in previous.items() if row["status"] == "indexed"}
     staged = defaultdict(set)
+    archives = {}
 
     def packages():
-        if missing is not None:
-            for package in current_gap_candidates(root, catalog, missing):
+        if missing:
+            for package in current_gap_candidates(root, catalog, missing, archives, generation=generation,
+                                                  catch_up=current_only):
                 yield package, True
         if current_only:
             return
@@ -575,9 +676,9 @@ def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_on
             tree = registration["versions"][version].get("git-tree-sha1", "")
             if not re.fullmatch(r"[a-f0-9]{40}", tree):
                 continue
-            mirror = sha256(repo.rstrip("/").removesuffix(".git").encode()).hexdigest() if repo else None
-            has_mirror = mirror is not None and (root / "repos" / f"{mirror}.git" / "HEAD").is_file()
-            has_archive = archive_path(root / "release-trees", tree).is_file()
+            has_mirror = bool(repo and any(local_mirrors(root, repo)))
+            fallback = archives.get(tree) if catch_up else None
+            has_archive = fallback is not None or archive_path(root / "release-trees", tree).is_file()
             if not (has_mirror or has_archive):
                 continue
             extractor = ARCHIVE_EXTRACTOR_VERSION if has_archive else EXTRACTOR_VERSION
@@ -590,7 +691,7 @@ def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_on
             try:
                 method = "archive" if has_archive else "mirror"
                 if has_archive:
-                    status, passages = extract_archive(root, package, limit=400)
+                    status, passages = extract_archive(root, package, limit=400, fallback=fallback)
                 if has_mirror and (not has_archive or status not in {"indexed", "no_passages"}):
                     method = "mirror"
                     status, passages = extract(root, package, cache, expanded=True)
@@ -620,6 +721,7 @@ def refresh_passages(root, catalog, rails, limit=48, *, missing=None, current_on
                      JULIAPACKAGES_PASSAGE_CURRENT_ONLY="1" if current_only else "0"), cwd=rails, text=True)
         stats.update(import_receipt=json.loads(result), import_elapsed_seconds=round(monotonic() - started, 3),
                      shard_sha256=digest.hexdigest())
+        output.replace(published)
     partial = state.with_suffix(".partial")
     partial.write_text(json.dumps({**previous, **updates}, sort_keys=True) + "\n")
     partial.replace(state)

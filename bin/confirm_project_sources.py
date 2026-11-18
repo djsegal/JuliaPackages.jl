@@ -3,8 +3,10 @@
 import argparse
 from collections import Counter, deque
 from datetime import datetime, timezone
+from codecs import BOM_UTF8
 from hashlib import sha1, sha256
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -29,7 +31,7 @@ STATIC_INCLUDE = re.compile(
 
 def static_module_target(body, module_path, name, blob):
     """Verify one literal source-relative shim without evaluating Julia."""
-    shim = STATIC_INCLUDE.fullmatch(body)
+    shim = STATIC_INCLUDE.fullmatch(body.removeprefix(BOM_UTF8))
     if not shim:
         return None
     target = posixpath.join(posixpath.dirname(module_path), shim[1].decode())
@@ -39,21 +41,37 @@ def static_module_target(body, module_path, name, blob):
         return None
     # Accept a leading module docstring, with no interpolation or escaped delimiters.
     prefix = LINE_TRIVIA + rb'(?:[ \t]*"""(?:(?!""")[^$\\])*"""[ \t]*\r?\n' + LINE_TRIVIA + rb")?"
-    if not re.match(prefix + rb"[ \t]*(?:baremodule|module)[ \t]+" + re.escape(name.encode()) + rb"(?=[ \t]*(?:\r?\n|\#|$))", source):
+    if not re.match(prefix + rb"[ \t]*(?:baremodule|module)[ \t]+" + re.escape(name.encode()) + rb"(?=[ \t]*(?:\r?\n|\#|$))",
+                    source.removeprefix(BOM_UTF8)):
         return None
     return {"path": target, "blob": oid, "sha256": sha256(source).hexdigest()}
+
+
+class NonRegularFile(ValueError):
+    pass
+
+
+def git_blob_reader(git, revision, max_bytes):
+    def blob(path):
+        entry = git("ls-tree", "-z", revision, "--", path)
+        if not entry:
+            raise FileNotFoundError(path)
+        header, _, found = entry.rstrip(b"\0").partition(b"\t")
+        if found != path.encode() or not header.startswith((b"100644 blob ", b"100755 blob ")):
+            raise NonRegularFile(path)
+        oid = header.split()[2].decode()
+        if not 0 < int(git("cat-file", "-s", oid)) <= max_bytes:
+            raise ValueError("blob_size")
+        return oid, git("cat-file", "blob", oid)
+
+    return blob
 
 
 def inspect(row, mirror, revision, prefix, *, env=None):
     def git(*args):
         return subprocess.check_output(["git", "--git-dir", mirror, *args], stderr=subprocess.DEVNULL, timeout=10, env=env)
 
-    def blob(path):
-        ref = f"{revision}:{path}"
-        if not 0 < int(git("cat-file", "-s", ref)) <= 250_000:
-            raise ValueError("blob_size")
-        return git("rev-parse", ref).decode().strip(), git("cat-file", "blob", ref)
-
+    blob = git_blob_reader(git, revision, 250_000)
     try:
         if git("cat-file", "-t", revision) != b"commit\n":
             return "missing_commit", None
@@ -64,16 +82,22 @@ def inspect(row, mirror, revision, prefix, *, env=None):
         try:
             project_blob, body = blob(path)
             break
-        except subprocess.CalledProcessError:
+        except FileNotFoundError:
             continue
+        except NonRegularFile:
+            return "non_regular_project", None
     else:
         return "missing_project", None
-    return confirm(row, revision, prefix, path, project_blob, body, blob, "verified_bare_mirror")
+    try:
+        return confirm(row, revision, prefix, path, project_blob, body, blob, "verified_bare_mirror")
+    except NonRegularFile:
+        return "non_regular_module", None
 
 
 def confirm(row, revision, prefix, path, project_blob, body, blob, method):
     fields = tomllib.loads(body.decode())
-    if (fields.get("name"), fields.get("uuid")) != (row["name"], row["uuid"]):
+    declared = fields.get("uuid")
+    if fields.get("name") != row["name"] or not isinstance(declared, str) or declared.lower() != row["uuid"].lower():
         return "project_identity_mismatch", None
     module_path = f'{prefix}src/{row["name"]}.jl'
     try:
@@ -83,7 +107,8 @@ def confirm(row, revision, prefix, path, project_blob, body, blob, method):
     if row.get("module_oid") and row["module_oid"] != module_blob:
         return "module_blob_mismatch", None
     module_evidence = {"blob": module_blob, "path": module_path}
-    if not re.search(rb"^\s*(?:baremodule|module)\s+" + re.escape(row["name"].encode()) + rb"\b", module, re.M):
+    if not re.search(rb"^\s*(?:baremodule|module)\s+" + re.escape(row["name"].encode()) + rb"\b",
+                     module.removeprefix(BOM_UTF8), re.M):
         target = static_module_target(module, module_path, row["name"], blob)
         if not target:
             return "module_declaration_mismatch", None
@@ -117,19 +142,9 @@ def pinned_blob_reader(mirror, revision, repository, limit):
     def git(*args):
         return subprocess.check_output(["git", "--git-dir", mirror, *args], stderr=subprocess.DEVNULL, timeout=10)
 
-    def blob(path):
-        entry = git("ls-tree", "-z", revision, "--", path)
-        header, _, found = entry.rstrip(b"\0").partition(b"\t")
-        if found != path.encode() or not header.startswith((b"100644 blob ", b"100755 blob ")):
-            raise FileNotFoundError(path)
-        oid = header.split()[2].decode()
-        if not 0 < int(git("cat-file", "-s", oid)) <= 500_000:
-            raise ValueError("blob_size")
-        return oid, git("cat-file", "blob", oid)
-
     if git("cat-file", "-t", revision) != b"commit\n":
         raise ValueError("Expected a Git commit")
-    return blob
+    return git_blob_reader(git, revision, 500_000)
 
 
 def repository_path(base, declared):
@@ -371,24 +386,40 @@ def main(root, limit, github_limit=0, pinned_sample=None, manifest_only=False):
                 counts["path_review_required"] += 1
             else:
                 key = sha256(repo.rstrip("/").removesuffix(".git").encode()).hexdigest()
-                mirror = root / "repos" / f"{key}.git"
-                if not (mirror / "HEAD").is_file():
-                    mirror = root / "repos-unregistered" / f"{key}.git"
-                if not (mirror / "HEAD").is_file():
+                stores = ("repos", "repos-unregistered", "repos-unregistered-shallow")
+                paths = (root / store / f"{key}.git" for store in stores)
+                mirrors = [p for p in paths if not p.is_symlink() and (p / "HEAD").is_file()]
+                if not mirrors:
                     counts["no_local_mirror"] += 1
                     if (manifest_only or HASH.fullmatch(row.get("module_oid") or "")) and re.fullmatch(
                             r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repo):
                         github_candidates.append((row, revision, path + "/" if path else ""))
                 else:
-                    candidates.append((row, mirror, revision, path + "/" if path else ""))
+                    candidates.append((row, mirrors, revision, path + "/" if path else ""))
     candidates.sort(key=lambda item: item[0]["uuid"])
     counts["over_limit"] = max(0, len(candidates) - limit)
     proofs = []
-    for row, mirror, revision, prefix in candidates[:limit]:
-        try:
-            status, proof = inspect(row, mirror, revision, prefix)
-        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
-            status, proof = type(error).__name__, None
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
+    for row, mirrors, revision, prefix in candidates[:limit]:
+        status, proof = "origin_mismatch", None
+        for mirror in mirrors:
+            try:
+                origin = subprocess.check_output(
+                    ["git", "--git-dir", mirror, "config", "--local", "--get", "remote.origin.url"],
+                    env=env, text=True, timeout=10).strip()
+                if origin.rstrip("/").removesuffix(".git") != row["repository"].rstrip("/").removesuffix(".git"):
+                    continue
+                status, proof = inspect(row, mirror, revision, prefix, env=env)
+            except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+                status, proof = type(error).__name__, None
+                continue
+            if status == "missing_commit":
+                continue
+            if proof and row.get("project_blob") and proof["project_blob"] != row["project_blob"]:
+                status, proof = "project_blob_mismatch", None
+            if proof and mirror.parent.name == "repos-unregistered-shallow":
+                proof["verification"] = "verified_shallow_git_commit"
+            break
         counts[status] += 1
         if proof:
             proofs.append(proof)

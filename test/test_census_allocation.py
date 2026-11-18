@@ -39,11 +39,28 @@ class CensusAllocationTest(TestCase):
                 self.run_measurement()
         self.assertEqual(run.call_count, 1)
 
+    def test_vanished_child_retries_the_measurement(self):
+        for stderr in ("du: /capsule/work/pack.tmp: No such file or directory\n",
+                       "du: cannot access '/capsule/work/depot/logs/jl_DWPg4S': No such file or directory\n",
+                       "du: cannot read directory '/capsule/work/depot/logs/jl_TCORK5': No such file or directory\n"):
+            child = subprocess.CalledProcessError(1, self.command, output="1\t/capsule/depot\n24\t/capsule/work\n",
+                                                  stderr=stderr)
+            with patch("build_census.subprocess.run", side_effect=[child, self.success]) as run:
+                self.assertEqual(self.run_measurement(), 36 * 1024)
+            self.assertEqual(run.call_count, 2)
+
     def test_removed_child_is_zero_but_missing_root_fails(self):
         child = subprocess.CalledProcessError(1, self.command, output=self.success.stdout,
                                               stderr="du: /capsule/work/pack.tmp: No such file or directory\n")
         with patch("build_census.subprocess.run", side_effect=child) as run:
             self.assertEqual(self.run_measurement(), 36 * 1024)
+        self.assertEqual(run.call_count, 3)
+
+        gnu_root = subprocess.CalledProcessError(
+            1, self.command, stderr="du: cannot access '/capsule/work': No such file or directory\n")
+        with patch("build_census.subprocess.run", side_effect=gnu_root) as run:
+            with self.assertRaises(AllocationError):
+                self.run_measurement()
         self.assertEqual(run.call_count, 1)
 
         root = subprocess.CalledProcessError(1, self.command, stderr="du: /capsule/work: No such file or directory\n")

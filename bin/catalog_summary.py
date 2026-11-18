@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Count unique catalog identities, mirror histories, and matching build observations."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ from build_census import (GENERAL, build_targets, jobs, matching_outcome, read_r
                           registry_fingerprint, registry_snapshot)
 from census_full import ORIGINAL, READY, coordinate, current_admission, ready_rows, receipt_paths as full_receipt_paths
 from discover import cached_repository_pages, project_page_observation, repository_page_counts
+from github_catalog import github_repo
 from mirror_repositories import repository_urls
 from recover_release_trees import ARCHIVE_LIMIT_OUTCOMES, receipt_archive_path
 from registry_census import fixture_registries, public_url
@@ -195,9 +196,23 @@ def label_review_sample(directory=Path(__file__).resolve().parent.parent / "data
             audit = fresh
             sample = {"evaluation": "fresh_test", **spot_check}
     fields = ("evaluation", "sampled_uuids", "precision", "recall", "precision_ci95", "recall_ci95", "seed", "rule")
-    return {**{key: sample[key] for key in fields if key in sample},
-            "export_counts": {key: audit[key] for key in ("labeled", "no_public_description", "pending_taxonomy")},
-            "review_export_catalog_sha256": audit["catalog_sha256"]}
+    result = {**{key: sample[key] for key in fields if key in sample},
+              "export_counts": {key: audit[key] for key in ("labeled", "no_public_description", "pending_taxonomy")},
+              "review_export_catalog_sha256": audit["catalog_sha256"]}
+    # Later label batches carry their own spot checks; report each one as measured.
+    batches = []
+    for path in sorted((directory.parent / "label-evidence").glob("*/merge.json")):
+        receipt = json.loads(path.read_text())
+        if check := receipt.get("spotcheck"):
+            batches.append({"batch": path.parent.name, "labeled": receipt["labeled"], "labels_sha256": receipt["labels_sha256"],
+                            **{key: check[key] for key in ("precision", "recall", "precision_ci95", "recall_ci95")}})
+    labels = directory.parent / "labels.jsonl"
+    if batches and labels.is_file() and sha256(labels.read_bytes()).hexdigest() == batches[-1]["labels_sha256"]:
+        rows = [bool(json.loads(line).get("labels")) for line in labels.read_text().splitlines()]
+        result["export_counts"] = {**result["export_counts"], "labeled": sum(rows), "no_public_description": rows.count(False)}
+    if batches:
+        result["batches"] = batches
+    return result
 
 
 def has_catalog_description(package):
@@ -233,32 +248,70 @@ def bare_mirror_checker():
     return verified_bare
 
 
-def unregistered_tree_coverage(root, rows, verified_bare=None):
+SHALLOW = "depth_one_blob_limit_1m"
+
+
+def mirror_key(url):
+    return sha256(url.encode()).hexdigest() + ".git"
+
+
+def origin_identity(url):
+    github = github_repo(url)
+    return f"https://github.com/{github}" if github else url.rstrip("/").removesuffix(".git")
+
+
+def unregistered_attempts(root):
+    full = root / "repos-unregistered"
+    # Read the active receipt first. The writer archives it before replacing it.
+    active = full / "tranche.json"
+    latest = active.read_bytes() if active.is_file() else None
+    for path in (*sorted((full / "tranches").glob("*.json")), active):
+        contents = latest if path == active else path.read_bytes()
+        if contents is None:
+            continue
+        receipt = json.loads(contents)
+        digest = sha256(contents).hexdigest()
+        source = {"receipt": str(path.relative_to(root)), "sha256": digest,
+                  "observed_at": receipt.get("observed_at")}
+        if path == active:
+            source["archive_on_rotation"] = f"repos-unregistered/tranches/{digest}.json"
+        for index, row in enumerate(receipt["results"]):
+            yield row, {**source, "result_index": index}
+
+
+def unregistered_tree_coverage(root, rows, verified_bare=None, *, attempts=None, coordinates=None):
     """Match published project coordinates to retained mirror verification receipts."""
     if verified_bare is None:
         verified_bare = bare_mirror_checker()
     full, shallow = root / "repos-unregistered", root / "repos-unregistered-shallow"
-    paths = [*sorted((full / "tranches").glob("*.json")), full / "tranche.json"]
-    verified, history_scopes = {}, {}
-    for path in paths:
-        if not path.is_file():
+    verified, history_scopes, scope_ranks = {}, {}, {}
+    if attempts is None:
+        attempts = unregistered_attempts(root)
+    for row, source in attempts:
+        if row["status"] != "verified" or not (proof := row.get("scope_proof")):
             continue
-        receipt = json.loads(path.read_bytes())
-        for row in receipt["results"]:
-            if row["status"] != "verified" or not (proof := row.get("scope_proof")):
-                continue
-            url = row["url"]
-            folder = shallow if row.get("history_scope") == "depth_one_blob_limit_1m" else full
-            mirror = folder / (sha256(url.encode()).hexdigest() + ".git")
-            if not verified_bare(mirror):
-                continue
-            key = row["uuid"], url.rstrip("/").removesuffix(".git").casefold(), proof.get("subdir"), row["commit"]
-            history_scope = row.get("history_scope", "whole_history")
-            history_scopes.setdefault(key, set()).add(history_scope)
-            previous = verified.get(key, {})
-            if proof.get("tree") or not previous.get("tree"):
-                verified[key] = {"tree": proof.get("tree"), "observed_at": proof["observed_at"],
-                                 "history_scope": history_scope}
+        url = row["url"]
+        history_scope = row.get("history_scope", "whole_history")
+        mirror = (shallow if history_scope == SHALLOW else full) / mirror_key(url)
+        if not verified_bare(mirror):
+            continue
+        key = row["uuid"], url.rstrip("/").removesuffix(".git").casefold(), proof.get("subdir"), row["commit"]
+        scopes = history_scopes.setdefault(key, {})
+        # Archive filenames are receipt hashes, rather than observation dates.
+        rank = bool(proof.get("tree")), proof["observed_at"]
+        scope_key = key, history_scope
+        if rank >= scope_ranks.get(scope_key, (False, "")):
+            scope_ranks[scope_key] = rank
+            scopes[history_scope] = {**source, "mirror": str(mirror.relative_to(root)),
+                                     "origin": url, "tree": proof.get("tree")}
+        previous = verified.get(key, {})
+        # Keep both scope receipts. Prefer whole-history evidence at an exact tie.
+        overall_rank = (*rank, history_scope == "whole_history")
+        previous_rank = (bool(previous.get("tree")), previous.get("observed_at", ""),
+                         previous.get("history_scope") == "whole_history")
+        if overall_rank >= previous_rank:
+            verified[key] = {"tree": proof.get("tree"), "observed_at": proof["observed_at"],
+                             "history_scope": history_scope}
     by_host = {}
     for uuid, repository, subdir, revision in rows:
         host = urlsplit(repository).hostname
@@ -269,14 +322,119 @@ def unregistered_tree_coverage(root, rows, verified_bare=None):
             status = "no_pinned_revision"
         elif proof := verified.get(key):
             status = "tree_verified" if proof["tree"] else "commit_verified_tree_unrecorded"
-            coverage["current_by_history_scope"].update(history_scopes[key])
+            coverage["current_by_history_scope"].update(history_scopes[key].keys())
             coverage["last_verified_at"] = max(coverage["last_verified_at"] or "", proof["observed_at"])
             if proof["tree"]:
                 coverage["trees"][uuid] = {"revision": revision, **proof}
         else:
             status = "awaiting_matching_mirror_receipt"
         coverage["latest"][status] += 1
+        if coordinates is not None:
+            coordinates[uuid, repository, subdir, revision] = (status, history_scopes.get(key, {}))
     return by_host
+
+
+def reviewed_mirror_holds(root, registry_generation):
+    path = root / "maintenance/mirror-origin-holds.jsonl"
+    if not path.is_file():
+        return {}
+    holds = {}
+    for line in path.read_bytes().splitlines():
+        row = json.loads(line)
+        if row["registry_generation"] != registry_generation:
+            continue
+        evidence = (root / row["evidence"]).resolve()
+        if (not row["reason"].strip() or not evidence.is_relative_to(root.resolve())
+                or not evidence.is_file()):
+            raise ValueError(f"Incomplete mirror hold evidence in {path}")
+        with evidence.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != row["evidence_sha256"]:
+                raise ValueError(f"Mirror hold evidence checksum differs in {path}")
+        key = row["scope"], row["origin"]
+        if key in holds:
+            raise ValueError(f"Duplicate mirror hold in {path}: {key}")
+        holds[key] = {**row, "decision": str(path.relative_to(root)),
+                      "decision_sha256": sha256(line).hexdigest()}
+    return holds
+
+
+def mirror_origin_coverage(root, registered, unregistered, demanded, attempts, coordinates,
+                           verified_bare, holds, details=None):
+    """Reconcile the published origin denominators against policy and retained custody."""
+    aliases = defaultdict(set)
+    retries = {}
+    current_commits = {(origin_identity(origin), revision)
+                       for _, origin, _, revision in coordinates if revision}
+    shallow = {}
+    for row, source in attempts:
+        origin = origin_identity(row["url"])
+        aliases[origin].add(row["url"])
+        scope = row.get("history_scope", "whole_history")
+        key = origin, scope
+        stamp = source["observed_at"] or ""
+        if key not in retries or stamp > (retries[key]["observed_at"] or ""):
+            retries[key] = {**source, "result": row["status"]}
+        if (scope == SHALLOW and row["status"] == "verified" and row.get("scope_proof")
+                and (origin, row["commit"]) in current_commits):
+            mirror = root / "repos-unregistered-shallow" / mirror_key(row["url"])
+            if verified_bare(mirror):
+                shallow[origin] = {**source, "mirror": str(mirror.relative_to(root)),
+                                   "origin": row["url"], "commit": row["commit"]}
+
+    backfill = Counter()
+    for (uuid, origin, subdir, revision), (status, scopes) in coordinates.items():
+        if status != "tree_verified":
+            backfill[status] += 1
+            if details is not None:
+                details["exact_source_backfill_rows"].append(
+                    {"uuid": uuid, "origin": origin, "subdir": subdir, "commit": revision,
+                     "reason": status, "evidence": scopes})
+
+    result = {}
+    for scope, origins in (
+        ("registered", registered),
+        ("unregistered_whole_history", (url for url in unregistered if origin_identity(url) in demanded)),
+        ("unregistered_label_only", (url for url in unregistered if origin_identity(url) not in demanded)),
+    ):
+        hosts = defaultdict(Counter)
+        for origin in sorted(origins):
+            identity = origin_identity(origin)
+            label_only = scope == "unregistered_label_only"
+            candidates = (origin, *sorted(aliases.get(identity, set()) - {origin}))
+            stores = ("repos",) if scope == "registered" else ("repos", "repos-unregistered")
+            full = next((path for url in candidates for store in stores
+                         if verified_bare(path := root / store / mirror_key(url))
+                         and not (path / "shallow").exists()), None)
+            if full is not None:
+                status, evidence = "verified_whole_history", {"mirror": str(full.relative_to(root))}
+            elif label_only and identity in shallow:
+                status, evidence = "approved_depth_one", shallow[identity]
+            elif (hold := holds.get((scope, origin))) is not None:
+                status, evidence = "terminal_hold", hold
+            else:
+                status = "pending"
+                if scope == "registered":
+                    receipt = root / "maintenance/registered-mirror-attempts" / mirror_key(origin).replace(".git", ".json")
+                    evidence = {**json.loads(receipt.read_bytes()), "receipt": str(receipt.relative_to(root))} if receipt.is_file() else {}
+                else:
+                    evidence = retries.get((identity, SHALLOW if label_only else "whole_history"), {})
+                if evidence.get("result") == "verified":
+                    reason = "prior_verification_lacks_current_custody_witness"
+                else:
+                    reason = evidence.get("result", "awaiting_attempt_receipt")
+                evidence = {**evidence, "reason": reason}
+            counts = hosts[urlsplit(origin).hostname]
+            counts["eligible"] += 1
+            counts[status] += 1
+            if status in {"verified_whole_history", "approved_depth_one"}:
+                counts["completed"] += 1
+            if details is not None:
+                details["origins"].append({"origin": origin, "scope": scope, "status": status, "evidence": evidence})
+        fields = ("eligible", "completed", "verified_whole_history", "approved_depth_one", "terminal_hold", "pending")
+        result[scope] = {"counts": {key: sum(host[key] for host in hosts.values()) for key in fields},
+                         "by_host": {host: {key: counts[key] for key in fields} for host, counts in sorted(hosts.items())}}
+    result["exact_source_backfill"] = dict(backfill)
+    return result
 
 
 def reconciliation_window(registries, partitions, observed_at):
@@ -297,7 +455,7 @@ def reconciliation_window(registries, partitions, observed_at):
             "registries": registry, "forge_partitions": forges}
 
 
-def summary(snapshot, inventory, queue, julia, registry_generation=None):
+def summary(snapshot, inventory, queue, julia, registry_generation=None, mirror_details=None):
     root = snapshot.parent
     hosts = {"registered": Counter(), "unregistered": Counter(), "stdlib_only": Counter()}
     coverage = Counter()
@@ -314,6 +472,12 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
     projected_current_tail = {}
     unregistered_origins = set()
     unregistered_rows = []
+    demanded = set()
+    dependency_index = root / "registry-current" / (registry_generation or "") / "dependencies.tsv"
+    dependents = set()
+    if registry_generation and dependency_index.is_file():
+        with dependency_index.open() as stream:
+            dependents = {line.rstrip("\n").split("\t")[1] for line in stream}
     linked_checks, linked_verified = linked_project_checks(root)
     with snapshot.open() as stream:
         for line in stream:
@@ -347,6 +511,9 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                     and (origin := public_url(package.get("repository")))):
                 origin = origin.rstrip("/").removesuffix(".git")
                 unregistered_origins.add(origin)
+                if (uuid in dependents or
+                        ((package.get("downloads") or {}).get("successful_user_requests") or 0) > 0):
+                    demanded.add(origin_identity(origin))
                 forge = package.get("forge") or {}
                 revision = ((forge.get("defaultBranchRef") or {}).get("target") or {}).get("oid")
                 revision = revision or (package.get("project_declarations") or {}).get("revision")
@@ -529,6 +696,9 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
     if registry_generation and active_inventory.is_file() and active_inventory != inventory:
         registered_origins = set(repository_urls(active_inventory))
     unregistered_origins.difference_update(url.rstrip("/").removesuffix(".git") for url in registered_origins)
+    if not registry_generation or not dependency_index.is_file():
+        # Without the pinned dependency index, there is no label-only policy decision.
+        demanded.update(map(origin_identity, unregistered_origins))
     unregistered_histories = 0
     for origin in unregistered_origins:
         key = sha256(origin.encode()).hexdigest() + ".git"
@@ -543,6 +713,17 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
         unregistered.update(selected=len(latest["selected"]), attempted=len(results),
                             verified=sum(row["status"] == "verified" for row in results),
                             allocated_bytes=sum(row["allocated_bytes"] for row in results))
+    attempts = list(unregistered_attempts(root))
+    coordinates = {}
+    unregistered_latest = unregistered_tree_coverage(
+        root, (row for row in unregistered_rows if row[1] in unregistered_origins), verified_bare,
+        attempts=attempts, coordinates=coordinates)
+    reconciliation = mirror_origin_coverage(
+        root, registered_origins, unregistered_origins, demanded, attempts, coordinates, verified_bare,
+        reviewed_mirror_holds(root, registry_generation) if registry_generation else {},
+        details=mirror_details)
+    reconciliation["registry_generation"] = registry_generation
+    reconciliation["label_only_policy_available"] = bool(registry_generation and dependency_index.is_file())
     plan_path = root / "scheduled-mirror.json"
     plan = json.loads(plan_path.read_text()) if plan_path.is_file() else {}
     measured_plan = {}
@@ -630,6 +811,7 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                          for row in leads if row["relationship"] == "current_publisher_unavailable"]
     campaign = root / "build-census/campaign-1377zzzs/latest.json"
     census = json.loads(campaign.read_bytes()) if campaign.is_file() else {}
+    census.pop("package_shards", None)
     if census.get("registry_generation") != active:
         census = {}
     observed_at = datetime.now(timezone.utc)
@@ -660,8 +842,8 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None):
                    "release_recovery_outcomes": recovery_outcomes, "unregistered_tranche": unregistered,
                    "registered_plan": measured_plan,
                    "unregistered_eligible": len(unregistered_origins), "unregistered_verified_bare": unregistered_histories,
-                   "unregistered_latest_by_host": unregistered_tree_coverage(
-                       root, (row for row in unregistered_rows if row[1] in unregistered_origins), verified_bare),
+                   "unregistered_latest_by_host": unregistered_latest,
+                   "origin_reconciliation": reconciliation,
                    "sandia_free_bytes": shutil.disk_usage(root).free, "sandia_floor_bytes": FLOOR,
                    "by_host": {host: {key: mirror[host, key] for key in ("eligible", "verified_bare")}
                                for host in sorted({host for host, _ in mirror})}},
@@ -685,10 +867,15 @@ def main():
     parser.add_argument("--registry-generation")
     parser.add_argument("--queue", type=Path)
     parser.add_argument("--julia", default="1.13.5")
+    parser.add_argument("--mirror-details", action="store_true", help="Include the per-origin and commit backfill ledger.")
     args = parser.parse_args()
     root = args.snapshot.parent
-    print(json.dumps(summary(args.snapshot, args.inventory or root / "registry-v3.jsonl",
-                             args.queue or root / "build-queue.tsv", args.julia, args.registry_generation), indent=2, sort_keys=True))
+    details = {"origins": [], "exact_source_backfill_rows": []} if args.mirror_details else None
+    report = summary(args.snapshot, args.inventory or root / "registry-v3.jsonl",
+                     args.queue or root / "build-queue.tsv", args.julia, args.registry_generation, details)
+    if details is not None:
+        report["mirror"]["origin_reconciliation"].update(details)
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

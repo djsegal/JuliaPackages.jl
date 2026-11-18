@@ -127,16 +127,26 @@ def main():
         archive_origins(cache / "discovery")
         linked_started = refresh_linked_sources(root, scripts, cache, state)
 
-        # Cached verification progresses independently of remote search pagination.
+        # Search first so verification cannot spend a newly opened rate-limit window.
+        for forge in ("gitlab", "codeberg"):
+            receipt = state / f"{forge}-discovery.done"
+            if not receipt.is_file() or time.time() - receipt.stat().st_mtime >= 86400:
+                with (root / "tmp" / f"resume-{forge}.log").open("a") as log:
+                    result = subprocess.run([sys.executable, str(scripts / "discover.py"), forge,
+                                             str(cache / "discovery"), "--refresh-boundaries", "4"],
+                                            stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode == 0:
+                    receipt.write_text(datetime.now(timezone.utc).isoformat() + "\n")
+
+        with (root / "tmp/resume-gitlab-language.log").open("a") as log:
+            subprocess.run([sys.executable, str(scripts / "discover.py"), "gitlab-language",
+                            str(cache / "discovery")], stdout=log, stderr=subprocess.STDOUT)
+
         for forge in ("gitlab", "codeberg"):
             with (root / "tmp" / f"confirm-{forge}.log").open("a") as log:
                 subprocess.run([sys.executable, str(scripts / "confirm_forges.py"), forge,
                                 str(cache / "discovery"), str(cache / f"{forge}-projects"),
                                 str(root / "catalog.jsonl")], stdout=log, stderr=subprocess.STDOUT)
-
-        with (root / "tmp/resume-gitlab-language.log").open("a") as log:
-            subprocess.run([sys.executable, str(scripts / "discover.py"), "gitlab-language",
-                            str(cache / "discovery")], stdout=log, stderr=subprocess.STDOUT)
 
         with (root / "tmp/resume-github.log").open("a") as log:
             subprocess.run([sys.executable, str(scripts / "discover.py"), "github-reconcile", str(cache / "discovery")],
@@ -160,7 +170,7 @@ def main():
             refresh_linked_sources(root, scripts, cache, state)
 
         registry = discovery_registry(root)
-        for forge in ("gitlab", "codeberg", "github", "github-code"):
+        for forge in ("github", "github-code"):
             receipt = state / f"{forge}-discovery.done"
             if receipt.exists() and time.time() - receipt.stat().st_mtime < 86400:
                 continue

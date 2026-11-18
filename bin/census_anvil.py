@@ -62,21 +62,25 @@ def fixture(root, active, registries, output):
     write(output / "macos.json", baseline)
 
 
-def production_plan(root, size, maximum=None, leave_macos=0):
+def production_plan(root, size, maximum=None, leave_macos=0, only=None):
     if size < 1 or leave_macos < 0 or (maximum is not None and maximum < 0):
         raise ValueError("Invalid production batch sizing")
     active = campaign.generation(root)
     rows, registries = campaign.plan(root, active)
     policy = campaign.TierLedger(root, active, rows, set())
     outcomes = policy.status()
-    pending = [row for row in rows
-               if tier(policy.counts.get(row["uuid"], 0)) == 1 and coordinate(row) not in outcomes]
+    # A carried failure still counts, and is re-attempted at the new generation.
+    stale = policy.stale()
+    pending = [row for row in rows if tier(policy.counts.get(row["uuid"], 0)) == 1
+               and (coordinate(row) not in outcomes or coordinate(row) in stale)]
     in_flight = {coordinate(row) for path in (root / campaign.CAMPAIGN).glob("*/attempts/*/admission.json")
                  if not path.with_name("receipt.json").is_file() and not path.with_name("receipt-conflict.json").is_file()
                  for row in read(path)[2]}
     # The laptop starts at the front of the queue. Anvil starts at the other end.
     pending = [row for row in pending[leave_macos:] if coordinate(row) not in in_flight]
     pending = list(reversed(pending))[:maximum]
+    if only is not None:
+        pending = [row for row in pending if list(coordinate(row)) in only]
     shards = []
     for full in (False, True):
         group = [row for row in pending if (row["registry_uuid"] != capsule.GENERAL) == full]
@@ -86,11 +90,11 @@ def production_plan(root, size, maximum=None, leave_macos=0):
     return dict(generation=active, registries=registries, chunks=chunks)
 
 
-def reserve(root, output, size, maximum, leave_macos):
+def reserve(root, output, size, maximum, leave_macos, only=None):
     require_space(root)
     with (root / "build-census/census.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        plan = production_plan(root, size, maximum, leave_macos)
+        plan = production_plan(root, size, maximum, leave_macos, only)
         path = reservation_path(root, plan["generation"])
         if plan["chunks"]:
             summary = read(root / campaign.CAMPAIGN / "latest.json")
@@ -383,15 +387,16 @@ def main():
             sub.add_argument("--shards-per-task", type=int, default=8)
             sub.add_argument("--limit", type=int)
             sub.add_argument("--leave-macos", type=int, default=0)
+            sub.add_argument("--only", type=lambda path: read(Path(path)), help="JSON list of root coordinates")
         if command == "run":
             sub.add_argument("--fixture", action="store_true")
     args = parser.parse_args()
     if args.command == "stage":
         stage(args.root, args.output)
     elif args.command == "plan":
-        write(args.output, production_plan(args.root, args.shards_per_task, args.limit, args.leave_macos))
+        write(args.output, production_plan(args.root, args.shards_per_task, args.limit, args.leave_macos, args.only))
     elif args.command == "reserve":
-        reserve(args.root, args.output, args.shards_per_task, args.limit, args.leave_macos)
+        reserve(args.root, args.output, args.shards_per_task, args.limit, args.leave_macos, args.only)
     elif args.command == "release":
         release_reservation(args.root, args.plan)
     elif args.command == "stage-registries":

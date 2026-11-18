@@ -18,6 +18,7 @@ from registry_census import fixture_registries
 HEX40 = re.compile(r"[a-f0-9]{40}")
 HEX64 = re.compile(r"[a-f0-9]{64}")
 PHASES = ("install", "precompile", "load", "test")
+PUBLISHER_PHASE_STATUS = {"verified": "verified", "upstream_test_failed": "worker_exit"}
 SCOPES = {"original": "production_general", "current": "production_general",
           "alternate": "general_plus_one_admission", "original_alternate": "general_plus_one_admission"}
 ORIGINAL_SCOPES = {"original", "original_alternate"}
@@ -128,7 +129,7 @@ def compiled_cache(job):
 
 def measure_warm_import(runner, job, report):
     from build_census import julia_count
-    from census_capsule import SOURCE_BUDGET, digest, private_env
+    from census_capsule import SOURCE_BUDGET, digest, managed_phase, private_env
     from storage_guard import run_guarded
 
     manifest = job / "Manifest.toml"
@@ -147,14 +148,17 @@ def measure_warm_import(runner, job, report):
                "|".join(map(str, runner.registries)), str(job / "packages.tsv")]
     samples = []
     for index in range(WARM_REPETITIONS):
-        if julia_count():
+        if not runner.managed and julia_count():
             return {"status": "julia_limit"}
         path = job / f"warm-import-{index + 1}.log"
         with path.open("x") as log:
             started = perf_counter()
-            status = run_guarded(command, runner.root, 30, log=log, julia_count=julia_count, cwd=job,
-                                 env=private_env(job, runner.sealed, runner.shipped), reserve_bytes=SOURCE_BUDGET,
-                                 quota_check=lambda: runner.job_over_quota(job))
+            options = dict(log=log, cwd=job, env=private_env(job, runner.sealed, runner.shipped),
+                           reserve_bytes=SOURCE_BUDGET, quota_check=lambda: runner.job_over_quota(job))
+            if runner.managed:
+                status, _ = managed_phase(command, runner.root, "warm-import", timeout=30, **options)
+            else:
+                status = run_guarded(command, runner.root, 30, julia_count=julia_count, **options)
             wall = perf_counter() - started
         fields = dict(re.findall(r"(?m)^(require_ns|hardware|platform)=(.+)$", path.read_text(errors="replace")))
         if status != "verified" or fields.keys() != {"require_ns", "hardware", "platform"}:
@@ -183,6 +187,85 @@ def warm_imports():
             for row in receipt["results"]}
 
 
+def valid_warm_samples(samples):
+    return (isinstance(samples, list) and len(samples) == WARM_REPETITIONS
+            and all(isinstance(s, dict) and s.get("status") == "verified"
+                    and type(s.get("require_ns")) is int and s["require_ns"] > 0
+                    and type(s.get("process_wall_s")) in (int, float) and s["process_wall_s"] > 0
+                    and all(isinstance(s.get(k), str) and s[k] for k in ("hardware", "platform"))
+                    for s in samples)
+            and len({(s["hardware"], s["platform"]) for s in samples}) == 1)
+
+
+def publisher_files(receipt_path, tested, index):
+    job = f"test-resolver-{index}/job"
+    if not isinstance(tested, dict) or tested.get("job") != job or tested.get("status") not in PUBLISHER_PHASE_STATUS:
+        return ()
+    directory = receipt_path.parent / job
+    return directory / "Manifest.toml", directory / "test.log"
+
+
+def publisher_files_match(path, tested, index, phase):
+    files = publisher_files(path, tested, index)
+    if not files:
+        return False
+    try:
+        for source, key in zip(files, ("manifest_after", "output_sha256"), strict=True):
+            if not source.is_file() or source.resolve() != path.parent.resolve() / source.relative_to(path.parent):
+                return False
+            with source.open("rb") as stream:
+                if file_digest(stream, "sha256").hexdigest() != phase[key]:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def timing_files(receipt_path, row, index):
+    job = row.get("job")
+    if job != f"resolver/run-{index}":
+        return ()
+    directory = receipt_path.parent / job
+    return (directory / "Manifest.toml", *(directory / f"warm-import-{i}.log" for i in range(1, WARM_REPETITIONS + 1)))
+
+
+def timing_files_match(receipt_path, row, index):
+    paths = timing_files(receipt_path, row, index)
+    timing = row["warm_import"]
+    try:
+        if not paths or any(not p.is_file() or p.resolve() != receipt_path.parent.resolve() / p.relative_to(receipt_path.parent)
+                            for p in paths):
+            return False
+        if sha256(paths[0].read_bytes()).hexdigest() != timing["manifest_sha256"]:
+            return False
+        for path, sample in zip(paths[1:], timing["samples"], strict=True):
+            raw = path.read_bytes()
+            fields = re.findall(r"(?m)^(require_ns|hardware|platform)=(.+)$", raw.decode(errors="replace"))
+            if (sha256(raw).hexdigest() != sample["output_sha256"] or len(fields) != 3
+                    or dict(fields) != {key: str(sample[key]) for key in ("require_ns", "hardware", "platform")}):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def verified_execution_timing(row, receipt):
+    timing = row.get("warm_import") or {}
+    load = row["phases"].get("load", {})
+    samples = timing.get("samples")
+    if (timing.get("status") != "verified" or load.get("status") != "verified"
+            or timing.get("manifest_sha256") != load.get("manifest_after")
+            or timing.get("cache_flags") != WARM_FLAGS or not valid_warm_samples(samples)):
+        return False
+    method = timing.get("measurement_method_sha256")
+    launcher = receipt.get("julia_launcher_sha256")
+    hashes = [method, launcher, load.get("manifest_after"), *(s.get("output_sha256") for s in samples)]
+    if not all(isinstance(value, str) and HEX64.fullmatch(value) for value in hashes):
+        return False
+    toolchain = [receipt["julia_revision"], launcher, samples[0]["platform"], samples[0]["hardware"]]
+    return row.get("execution_key") == execution_key(row["request"], load["manifest_after"], toolchain, method)
+
+
 def warm_import(row, measured):
     sample, receipt_digest = measured
     flags = ["--pkgimages=existing", "--compiled-modules=existing"]
@@ -192,11 +275,7 @@ def warm_import(row, measured):
             or sample["runtime_identity"] != row["runtime_identity"]
             or sample["manifest_sha256"] != load["manifest_after"] or sample["cache_flags"] != flags):
         return None
-    checks = sample["samples"]
-    if (len(checks) != 3 or not all(check["status"] == "verified"
-            and type(check["require_ns"]) is int and check["require_ns"] > 0
-            and check["process_wall_s"] > 0 and check["hardware"] and check["platform"] for check in checks)
-            or len({(check["hardware"], check["platform"]) for check in checks}) != 1):
+    if not valid_warm_samples(sample.get("samples")):
         return None
     return {**{key: sample[key] for key in ("manifest_sha256", "cache_flags", "compiled_cache", "samples",
                                            "measurement_program_sha256")},
@@ -233,8 +312,23 @@ def execution_observations(path, root, active, archive_hashes=None):
     generation = path.parent.parent.name
     if not HEX64.fullmatch(generation) or not (root / "registry-current" / generation / "ready").is_file():
         return
+    if receipt.get("registry_generation", generation) != generation:
+        return
+    # Older receipts predate durable scheduler metadata. Never infer a run mode for them.
+    if "execution_selection" in receipt:
+        selection = receipt["execution_selection"]
+        if (not isinstance(selection, dict) or set(selection) != {"scheduled", "current_generation", "previous_generation"}
+                or selection["current_generation"] != generation or not isinstance(selection["scheduled"], bool)):
+            return
+        previous = selection["previous_generation"]
+        if previous is not None and (not isinstance(previous, str) or not HEX64.fullmatch(previous) or previous == generation):
+            return
     checksum = sha256(body).hexdigest()
-    for row in receipt["results"]:
+    # Keep the existing feed ID for the last result, previously the only one retained.
+    results = receipt["results"]
+    last = {(r["request"]["uuid"], r["request"]["version"]): i for i, r in enumerate(results)
+            if r["request"].get("registry_uuid") == GENERAL and HEX40.fullmatch(r["request"]["tree"])}
+    for index, row in enumerate(results):
         request = row["request"]
         if request.get("registry_uuid") != GENERAL or not HEX40.fullmatch(request["tree"]):
             continue
@@ -253,16 +347,51 @@ def execution_observations(path, root, active, archive_hashes=None):
             "final_manifest_sha256": phases.get("load", {}).get("manifest_after"),
             "execution_stratum": request.get("stratum"), "dependency_pins": request.get("dependency_pins", []),
         }
-        if proof and tested["request"] == request:
-            phase = tested.get("phases", {}).get("test", {})
+        if "execution_selection" in receipt:
+            entry["execution_selection"] = receipt["execution_selection"]
+        closure = row.get("closure")
+        if (row["status"] == "unsupported" and row.get("reason_code") == "source_closure_limit"
+                and isinstance(closure, dict)):
+            count, limit = closure.get("publisher_sources"), closure.get("source_limit")
+            if type(count) is int and type(limit) is int and count > limit > 0:
+                entry["source_closure_limit"] = {"publisher_sources": count, "source_limit": limit}
+        if index != last[entry["uuid"], entry["version"]]:
+            entry["receipt_result_index"] = index
+        matches_request = tested.get("request") == request
+        unsupported_before_test = "request" not in tested and tested.get("status") == "unsupported_test_environment"
+        phase = tested.get("phases", {}).get("test", {})
+        expected_phase = PUBLISHER_PHASE_STATUS.get(tested.get("status"))
+        if matches_request and expected_phase:
+            # A request match alone cannot establish that the publisher test ran.
+            matches_request = (
+                isinstance(proof, dict) and proof.get("path") == "test/runtests.jl"
+                and isinstance(phase, dict) and phase.get("status") == expected_phase
+                and phase.get("manifest_before") == phase.get("manifest_after")
+                and all(isinstance(value, str) and HEX64.fullmatch(value) for value in
+                        (proof.get("sha256"), phase.get("manifest_after")))
+            )
+            if matches_request and "output_sha256" not in phase:
+                # Earlier capsules recorded the manifest but did not seal the test log.
+                entry["publisher_execution"] = {"status": "unverified", "reason": "test_output_checksum_missing"}
+                matches_request = False
+            elif matches_request:
+                matches_request = isinstance(phase["output_sha256"], str) and HEX64.fullmatch(phase["output_sha256"])
+                if matches_request and not publisher_files_match(path, tested, index, phase):
+                    entry["publisher_execution"] = {"status": "unverified", "reason": "test_evidence_missing_or_changed"}
+                    matches_request = False
+        if matches_request and proof:
             entry["publisher_execution"] = {**proof, "status": tested["status"],
                                             "manifest_sha256": phase.get("manifest_after")}
+            if project := tested.get("test_project"):
+                entry["publisher_execution"]["test_project"] = project
             if phase:
                 phases["test"] = phase
-        elif tested:
+        elif matches_request or unsupported_before_test:
             entry["publisher_execution"] = {"status": tested["status"]}
-        if timing.get("status") == "verified" and timing["manifest_sha256"] == entry["final_manifest_sha256"]:
-            entry["warm_import"] = {**timing, "receipt_sha256": checksum}
+        if "publisher_execution" in entry and tested.get("reason"):
+            entry["publisher_execution"]["reason"] = tested["reason"]
+        if verified_execution_timing(row, receipt) and timing_files_match(path, row, index):
+            entry["warm_import"] = {**timing, "receipt_sha256": checksum, "logs_verified": True}
             entry["execution_key"] = row["execution_key"]
         yield entry
 
@@ -277,7 +406,8 @@ def observations(root, active):
         try:
             if path.relative_to(base).parts[0] == "execution":
                 for entry in execution_observations(path, root, active, archives):
-                    output[entry["uuid"]][entry["receipt_sha256"], entry["registry"], entry["version"]] = entry
+                    key = (entry["receipt_sha256"], entry["registry"], entry["version"], entry.get("receipt_result_index"))
+                    output[entry["uuid"]][key] = entry
                 continue
             body = path.read_bytes()
             receipt = json.loads(body)
@@ -529,36 +659,39 @@ def scheduled_generations(root):
     return active, max(prior)[1] if prior else None
 
 
-def run_execution(data, generation, plan, *, wait_for_slot=False):
+def run_execution(data, generation, plan, *, previous=None, scheduled=False, maintenance_window=False):
     import fcntl
     import shutil
     from tempfile import mkdtemp
     from build_census import julia_count
     from census_campaign import campaign_lock, campaign_pending
-    from census_capsule import SOURCE_BUDGET, JuliaSlotBusy, current_registry, run
+    from census_capsule import SOURCE_BUDGET, JuliaSlotBusy, current_registry, run_capsule
     from census_full import sync_receipt
     from storage_guard import STOP_AT
 
+    selection = {"scheduled": scheduled, "previous_generation": previous, "current_generation": generation}
     lock_path = data / "build-census/census.lock"
     with campaign_lock(data) as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(json.dumps({"state": "execution_deferred", "reason": "campaign_active",
+            print(json.dumps({**selection, "state": "execution_deferred", "reason": "campaign_active",
                               "lock_hold_seconds": 0}), flush=True)
             return 0
         with lock_path.open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait_for_slot else fcntl.LOCK_NB))
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if scheduled else fcntl.LOCK_NB))
             except BlockingIOError:
-                print(json.dumps({"state": "execution_deferred", "reason": "census_lock_busy"}), flush=True)
+                print(json.dumps({**selection, "state": "execution_deferred", "reason": "census_lock_busy"}), flush=True)
                 return 0
             started = perf_counter()
             pending = campaign_pending(data, generation)
             held = perf_counter() - started
-        print(json.dumps({"state": "execution_deferred" if pending else "execution_admitted",
-                          "campaign_pending": pending, "lock_hold_seconds": round(held, 6)}), flush=True)
-        if pending:
+        deferred = pending and not maintenance_window
+        print(json.dumps({**selection, "state": "execution_deferred" if deferred else "execution_admitted",
+                          "campaign_pending": pending, "maintenance_window": maintenance_window,
+                          "lock_hold_seconds": round(held, 6)}), flush=True)
+        if deferred:
             return 0
         base = data / "registry-current" / generation
         fingerprint = registry_snapshot(base / "registry.jsonl", ())[GENERAL]["sha256"]
@@ -569,9 +702,12 @@ def run_execution(data, generation, plan, *, wait_for_slot=False):
         directory.mkdir(parents=True, exist_ok=True)
         work = Path(mkdtemp(prefix=".capsules-", dir=directory))
         try:
-            receipt = run(data, work, plan, fingerprint, False, True, (), registry)
+            receipt = run_capsule(data, work, plan, fingerprint, False, True, (), registry,
+                                  execution_selection=selection)
         except JuliaSlotBusy:
             return 75
+        with (work / "receipt.json").open("rb") as stream:
+            checksum = file_digest(stream, "sha256").hexdigest()
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             started = perf_counter()
@@ -579,7 +715,8 @@ def run_execution(data, generation, plan, *, wait_for_slot=False):
             work.rename(published)
             sync_receipt(published / "receipt.json")
             held = perf_counter() - started
-        print(json.dumps({"state": "execution_published", "path": str(published),
+        print(json.dumps({**selection, "state": "execution_published", "path": str(published),
+                          "receipt_sha256": checksum,
                           "lock_hold_seconds": round(held, 6), "completed": receipt["completed"]}), flush=True)
         return 0
 
@@ -596,10 +733,14 @@ def main():
     parser.add_argument("generation", nargs="?")
     parser.add_argument("--scheduled", action="store_true",
                         help="Resolve and measure a fresh bounded cohort on the active registry")
+    parser.add_argument("--maintenance-window", action="store_true",
+                        help="Allow the scheduled cohort while the drained campaign still has pending work")
     parser.add_argument("--previous")
     parser.add_argument("--execute", action="store_true", help="Run the exact plan with the guarded capsule worker")
     args = parser.parse_args()
     args.data = args.data.resolve()
+    if args.maintenance_window and not args.scheduled:
+        parser.error("--maintenance-window requires --scheduled")
     if args.scheduled:
         if args.generation or args.previous or args.execute:
             parser.error("--scheduled selects the registry generations and enables execution")
@@ -607,6 +748,8 @@ def main():
         args.execute = True
     if not HEX64.fullmatch(args.generation or "") or (args.previous and not HEX64.fullmatch(args.previous)):
         parser.error("Expected content-addressed registry generations")
+    if args.previous == args.generation:
+        parser.error("Previous and current registry generations must differ")
     base = args.data / "registry-current"
     current, edges = registry_execution_input(base / args.generation)
     previous = registry_execution_input(base / args.previous)[0] if args.previous else []
@@ -618,7 +761,8 @@ def main():
             shutil.disk_usage(args.data).free < STOP_AT or (args.scheduled and pause_active(args.data))):
         parser.exit(75, "Execution paused at the disk floor\n")
     if plan:
-        parser.exit(run_execution(args.data, args.generation, plan, wait_for_slot=args.scheduled))
+        parser.exit(run_execution(args.data, args.generation, plan, previous=args.previous, scheduled=args.scheduled,
+                                  maintenance_window=args.maintenance_window))
 
 
 if __name__ == "__main__":
