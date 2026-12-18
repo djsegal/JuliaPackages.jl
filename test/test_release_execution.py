@@ -135,6 +135,7 @@ class ReleaseExecutionTest(unittest.TestCase):
                 self.assertEqual(len(execution_receipt_stamps(root)), 2)
 
     def test_recover_scheduled_selection_after_publish_log_loss(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         import gzip
         from catalog_snapshots import retain
         with tempfile.TemporaryDirectory() as work:

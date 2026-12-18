@@ -506,7 +506,7 @@ def main():
     mode.add_argument("--label-gaps", action="store_true")
     mode.add_argument("--merged", type=Path, help="Write exact integrated judgments for export")
     mode.add_argument("--score-gold", action="store_true")
-    parser.add_argument("--evidence-root", type=Path, default=Path("${JULIAPACKAGES_DATA}"))
+    parser.add_argument("--evidence-root", type=Path, default=Path(os.environ.get("JULIAPACKAGES_DATA", "data")))
     parser.add_argument("--run-dir", type=Path, default=OUTPUT / "tmp")
     parser.add_argument("--refresh-labels", type=Path, help="Publish scheduled gap judgments outside the checkout")
     args = parser.parse_args()

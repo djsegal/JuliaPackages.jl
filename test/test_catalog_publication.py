@@ -242,6 +242,105 @@ class CatalogPublicationTest(unittest.TestCase):
                 self.assertEqual(2, len(observations))
                 self.assertEqual(expected, {row["baseline_receipt_sha256"] for row in observations})
 
+    def test_history_only_update_preserves_catalog_rows_and_changes_snapshot(self):
+        from catalog_release import compress
+        source = self.root / "catalog.jsonl"
+        source.write_bytes(b'{"uuid":"active"}\n')
+        archive = self.root / "catalog.jsonl.gz"
+        old = {"retired": [{"name": "Fixture", "lines": [9, 18]}]}
+        new = {"retired": [{"name": "Fixture", "lines": [9, 17]}]}
+        with patch("catalog_snapshots.STOP_AT", 0):
+            before = compress(source, archive, tombstones=old)
+            self.assertEqual(before, retain(archive, self.root, tombstones=old))
+            with self.assertRaisesRegex(ValueError, "different exclusion history"):
+                retain(archive, self.root, before, tombstones=new)
+            after = compress(source, archive, tombstones=new)
+            self.assertNotEqual(before, after)
+            self.assertEqual(after, retain(archive, self.root, before, tombstones=new))
+            reordered = {"retired": [{"lines": [9, 17], "name": "Fixture"}]}
+            self.assertEqual(after, compress(source, archive, tombstones=reordered))
+            self.assertEqual(after, retain(archive, self.root, after, tombstones=reordered))
+            for revision, expected in ((before, old), (after, new)):
+                path = self.root / "snapshots" / revision
+                bulk = (path / "catalog.jsonl.gz").read_bytes()
+                self.assertEqual(sha256(bulk).hexdigest(), revision)
+                self.assertEqual(source.read_bytes(), gzip.decompress(bulk))
+                self.assertEqual(expected, json.loads((path / "fixture-history.json").read_bytes()))
+            manifest = json.loads((path / "manifest.json").read_bytes())
+            self.assertEqual(before, manifest["delta"]["from"])
+            self.assertEqual(dict(unchanged=1, added=0, changed=0, deleted=0), manifest["delta"]["counts"])
+            self.assertEqual(b"", gzip.decompress((path / "delta.jsonl.gz").read_bytes()))
+            # The gzip XFL byte identifies maximum compression even for an empty stream.
+            for name in ("catalog.jsonl.gz", "delta.jsonl.gz", "pkgeval-history.jsonl.gz"):
+                with self.subTest(archive=name):
+                    self.assertEqual(2, (path / name).read_bytes()[8])
+            (path / "fixture-history.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                retain(archive, self.root, after, tombstones=new)
+            self.assertEqual(compress(source, archive), compress(source, archive, tombstones={}))
+
+    def test_history_only_update_keeps_verified_mirror_events_without_activity_cache(self):
+        from catalog_release import compress
+        source = self.root / "catalog.jsonl"
+        archive = self.root / "catalog.jsonl.gz"
+        repo = "https://github.com/example/Package"
+        row = dict(uuid="active", name="Package", registrations=[
+            dict(repository=repo, registry=dict(uuid="registry", sha256="f" * 64), versions={})])
+        source.write_text(json.dumps(row) + "\n")
+        receipt = self.root / "repository-activity" / (sha256(repo.encode()).hexdigest() + ".json")
+        receipt.parent.mkdir()
+        first = dict(revision="a" * 40, observed_at="2026-12-01T10:00:00+00:00")
+        receipt.write_text(json.dumps(first))
+
+        def advance(n, prior=None):
+            tombstones = {"retired": [{"lines": [1, n]}]}
+            compress(source, archive, tombstones=tombstones)
+            with patch("catalog_snapshots.STOP_AT", 0):
+                return retain(archive, self.root, prior, tombstones=tombstones)
+
+        def events(revision):
+            return self.root / "snapshots" / revision / "observations.json"
+
+        original = advance(3)
+        receipt.unlink()
+        recovered = advance(4, original)
+        self.assertEqual(events(original).read_bytes(), events(recovered).read_bytes())
+        later = dict(revision="b" * 40, observed_at="2026-12-02T10:00:00+00:00")
+        receipt.write_text(json.dumps(later))
+        updated = advance(5, recovered)
+        observation, = json.loads(events(updated).read_bytes())
+        self.assertEqual((later["revision"], later["observed_at"]), (observation["revision"], observation["observed_at"]))
+        receipt.unlink()
+        source.write_text('{"uuid":"other"}\n')
+        changed = advance(6, updated)
+        self.assertEqual([], json.loads(events(changed).read_bytes()))
+        shard = events(updated).parent / "package-feeds/act.json"
+        saved = shard.read_bytes()
+        for failure in ("changed", "missing", "extra"):
+            with self.subTest(failure=failure):
+                extra = shard.with_name("zzz.json")
+                if failure == "changed":
+                    shard.write_bytes(b"{}")
+                elif failure == "missing":
+                    shard.unlink()
+                else:
+                    extra.write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, "Parent package feed"):
+                    advance(8, updated)
+                extra.unlink(missing_ok=True)
+                shard.write_bytes(saved)
+        manifest = events(updated).parent / "manifest.json"
+        data = json.loads(manifest.read_bytes())
+        del data["package_feeds"]
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Parent package feed inventory missing"):
+            advance(9, updated)
+        with self.assertRaisesRegex(ValueError, "Parent catalog missing"):
+            advance(10, "1" * 64)
+        events(changed).write_text("[]")
+        with self.assertRaisesRegex(ValueError, "observation checksum"):
+            advance(7, changed)
+
     def test_receipt_only_delta_and_distinct_tombstone_reasons(self):
         previous = self.root / "previous.gz"
         previous.write_bytes(gzip.compress(b'{"uuid":"a","build":{"install":false}}\n{"uuid":"b"}\n{"uuid":"c"}\n{"uuid":"d"}\n'))
@@ -254,7 +353,9 @@ class CatalogPublicationTest(unittest.TestCase):
         history = (folder / "fixture-history.json").read_bytes()
         self.assertEqual({"b": [{"reason": "fixture"}]}, json.loads(history))
         for filename in ("manifest.json", "manifest-compact.json"):
-            self.assertEqual(sha256(history).hexdigest(), json.loads((folder / filename).read_bytes())["fixture_history_sha256"])
+            manifest = json.loads((folder / filename).read_bytes())
+            self.assertEqual(sha256(history).hexdigest(), manifest["fixture_history_sha256"])
+            self.assertEqual(sha256((folder / "changes.json").read_bytes()).hexdigest(), manifest["changes_sha256"])
         delta_path = folder / "delta.jsonl.gz"
         delta = [json.loads(row) for row in gzip.decompress(delta_path.read_bytes()).splitlines()]
         self.assertEqual(["a", "b", "c"], [row["uuid"] for row in delta])
@@ -430,6 +531,7 @@ class CatalogPublicationTest(unittest.TestCase):
         self.assertEqual(proof["tree"], host["trees"][uuid]["tree"])
 
     def test_scheduled_discovery_can_finish_while_publication_is_busy(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         (self.root / "tmp").mkdir()
         (self.root / "SPACE_READY").touch()
         commands = []
@@ -487,26 +589,233 @@ class CatalogPublicationTest(unittest.TestCase):
         self.assertEqual({"unchanged": 1}, result["registries"])
         self.assertEqual({"github": {"pages_observed": 1}, "codeberg": {"due": 1}}, result["forge_partitions"])
 
+    def test_measurement_failure_keeps_publication_pending_and_retries_empty_batch(self):
+        import refresh_catalog as refresh
+
+        pin = "f" * 64
+        generation = "b" * 64
+        summary = {"catalog_revision": pin, "catalog_uuids": 2, "weekly_reconciliation": {}}
+        location = refresh.coverage_path(self.root, pin)
+        location.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin})
+        atomic_json(self.state / "general-feed.json", {"active": generation})
+        (self.root / "catalog.sha256").write_text(pin + "  catalog.jsonl.gz\n")
+        old = {"catalog_revision": pin, "current_passages": 1}
+        new = {"catalog_revision": pin, "current_passages": 2}
+        refresh.save_summary(self.root, pin, {**summary, "passage_corpus": old})
+        batches = [{"stage": "complete", "attempts": count} for count in (1, 0)]
+        with (patch.object(refresh, "passage_gap_page", return_value={"through": "", "missing": []}),
+              patch.object(refresh, "refresh_passages", side_effect=batches),
+              patch.object(refresh, "measure_passages", side_effect=[subprocess.CalledProcessError(1, "rails"), new]) as measure,
+              patch.object(refresh, "prepare_discovery") as discovery,
+              patch.object(refresh, "replay_search") as replay):
+            with self.assertRaisesRegex(RuntimeError, "measurement"):
+                publish_coverage(self.root, self.root / "catalog.jsonl", self.root, generation, pin, base_summary=summary)
+            self.assertEqual("pending", refresh.read_json(self.state / "passage-tail.json")["state"])
+            self.assertFalse((self.state / "catalog-daily").exists())
+            self.assertFalse((self.state / "passage-gap-cursor.json").exists())
+            self.assertEqual("retained_after_measurement_failure",
+                             refresh.read_json(location)["passage_corpus"]["refresh_status"])
+            discovery.assert_not_called()
+            replay.assert_not_called()
+            self.assertTrue(refresh.resume_passage_tail(self.root))
+            self.assertEqual(2, measure.call_count)
+            discovery.assert_called_once()
+            replay.assert_called_once()
+        self.assertEqual(new, refresh.read_json(location)["passage_corpus"])
+        self.assertEqual("complete", refresh.read_json(self.state / "passage-tail.json")["state"])
+
     def test_successful_publication_tail_records_daily_delta_and_dispatches_replay(self):
         pin = "f" * 64
-        summary = {"catalog_uuids": 2, "weekly_reconciliation": {"window_days": 7}}
+        summary = {"catalog_uuids": 2, "weekly_reconciliation": {"window_days": 7},
+                   "passage_corpus": {"catalog_revision": pin}}
         with (patch("refresh_catalog.passage_gap_page", return_value={"through": "", "missing": []}),
               patch("refresh_catalog.refresh_passages", return_value={"stage": "complete"}),
               patch("refresh_catalog.refresh_summary", return_value=summary),
+              patch("refresh_catalog.prepare_discovery") as discovery,
               patch("refresh_catalog.replay_search") as replay):
             publish_coverage(self.root, self.root / "catalog.jsonl", self.root, "registry", pin)
+        discovery.assert_called_once_with(self.root, self.root, pin)
         replay.assert_called_once_with(self.root, self.root, pin)
         self.assertEqual("complete", json.loads((self.state / "passage-tail.json").read_bytes())["state"])
         self.assertEqual(pin, json.loads(next((self.state / "catalog-daily").glob("*.json")).read_bytes())["snapshot"])
+
+    def test_catch_up_recovers_after_import_without_extracting_twice(self):
+        import refresh_catalog as refresh
+
+        pin = "f" * 64
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin, "loaded_at": "one"})
+        refresh.save_summary(self.root, pin, {"catalog_revision": pin, "passage_corpus": {"catalog_revision": pin}})
+        batch = {"stage": "complete", "attempts": 2, "shard_sha256": "new"}
+        measured = {"catalog_revision": pin, "index_batch": batch}
+        with (patch.object(refresh, "passage_gaps", return_value={"missing"}),
+              patch.object(refresh, "refresh_passages", side_effect=[batch, {"stage": "complete", "attempts": 0}]) as extract,
+              patch.object(refresh, "measure_passages", return_value=measured),
+              patch.object(refresh, "prepare_discovery", side_effect=[RuntimeError("interrupted"), None]) as prepare):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                refresh.publish(self.root, passage_catch_up=2)
+            refresh.publish(self.root, passage_catch_up=2)
+            self.assertEqual(2, prepare.call_count)
+            extract.assert_called_once()
+        self.assertEqual(measured, refresh.read_json(self.root / "catalog-summary.json")["passage_corpus"])
+        self.assertFalse((self.state / "passage-catch-up.json").exists())
+
+    def test_catch_up_reconciles_unknown_commit_and_ignores_superseded_work(self):
+        import refresh_catalog as refresh
+
+        pin = "b" * 64
+        receipt = self.state / "catalog-refresh.json"
+        atomic_json(receipt, {"catalog_sha256": pin, "loaded_at": "one"})
+        refresh.save_summary(self.root, pin, {"catalog_revision": pin, "passage_corpus": {"catalog_revision": pin}})
+        with (patch.object(refresh, "passage_gaps", return_value=set()),
+              patch.object(refresh, "refresh_passages", side_effect=[InterruptedError, InterruptedError,
+                                                                    {"stage": "complete", "attempts": 0}]),
+              patch.object(refresh, "measure_passages", return_value={"catalog_revision": pin}) as measure,
+              patch.object(refresh, "prepare_discovery") as prepare):
+            with self.assertRaises(InterruptedError):
+                refresh.publish(self.root, passage_catch_up=2)
+            refresh.publish(self.root, passage_catch_up=2)
+            self.assertEqual("interrupted", measure.call_args.args[-1]["stage"])
+            with self.assertRaises(InterruptedError):
+                refresh.publish(self.root, passage_catch_up=2)
+            atomic_json(receipt, {"catalog_sha256": pin, "loaded_at": "two"})
+            refresh.publish(self.root, passage_catch_up=2)
+            prepare.assert_called_once()
+            measure.assert_called_once()
+
+    def test_catch_up_does_not_publish_a_disk_reserve_stop(self):
+        import refresh_catalog as refresh
+
+        pin = "c" * 64
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin})
+        prior = {"catalog_revision": pin, "passage_corpus": {"catalog_revision": pin}}
+        refresh.save_summary(self.root, pin, prior)
+        with (patch.object(refresh, "passage_gaps", return_value={"missing"}),
+              patch.object(refresh, "refresh_passages", return_value={"stage": "disk_reserve", "attempts": 1}),
+              patch.object(refresh, "measure_passages") as measure):
+            with self.assertRaisesRegex(RuntimeError, "disk_reserve"):
+                refresh.publish(self.root, passage_catch_up=2)
+            measure.assert_not_called()
+        self.assertEqual(prior, refresh.read_json(self.root / "catalog-summary.json"))
+        self.assertFalse((self.state / "passage-catch-up.json").exists())
+
+    def test_discovery_failure_keeps_publication_pending(self):
+        pin = "f" * 64
+        with (patch("refresh_catalog.passage_gap_page", return_value={"through": "", "missing": []}),
+              patch("refresh_catalog.refresh_passages", return_value={"stage": "complete"}),
+              patch("refresh_catalog.refresh_summary", return_value={"passage_corpus": {"catalog_revision": pin}}),
+              patch("refresh_catalog.prepare_discovery", side_effect=ValueError("checksum mismatch")),
+              patch("refresh_catalog.replay_search") as replay):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                publish_coverage(self.root, self.root / "catalog.jsonl", self.root, "registry", pin)
+        replay.assert_not_called()
+        self.assertEqual("pending", json.loads((self.state / "passage-tail.json").read_bytes())["state"])
+        self.assertFalse((self.state / "passage-gap-cursor.json").exists())
+
+    def test_discovery_verifies_publication_and_file(self):
+        from refresh_catalog import prepare_discovery
+        pin = "a" * 64
+        path = self.root / "snapshots" / pin / "explore-v1.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"{}")
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin, "loaded_at": "now"})
+        result = {"snapshot": pin, "loaded_at": "now", "sha256": sha256(b"{}").hexdigest()}
+        with patch("refresh_catalog.passage_task", return_value=result):
+            prepare_discovery(self.root, self.root, pin)
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                prepare_discovery(self.root, self.root, pin)
+            result["loaded_at"] = "older"
+            with self.assertRaisesRegex(ValueError, "publication"):
+                prepare_discovery(self.root, self.root, pin)
+
+    def test_failed_search_retries_without_reimporting_passages(self):
+        import refresh_catalog as refresh
+
+        pin = "f" * 64
+        generation = "b" * 64
+        summary = {"catalog_revision": pin, "catalog_uuids": 2, "weekly_reconciliation": {},
+                   "passage_corpus": {"catalog_revision": pin, "current_passages": 12}}
+        folder = self.root / "snapshots" / pin
+        folder.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin, "loaded_at": "one"})
+        atomic_json(self.state / "general-feed.json", {"active": generation})
+        (self.root / "catalog.sha256").write_text(pin + "  catalog.jsonl.gz\n")
+        refresh.save_summary(self.root, pin, summary)
+        failure = subprocess.CompletedProcess([], 1, "", "wrong snapshot")
+        success = subprocess.CompletedProcess([], 0, json.dumps(self.replay_result(pin)), "")
+        with (patch.object(refresh, "passage_gap_page", return_value={"through": "next", "missing": []}),
+              patch.object(refresh, "refresh_passages", return_value={"stage": "complete"}) as extract,
+              patch.object(refresh, "refresh_summary", return_value=summary),
+              patch.object(refresh, "prepare_discovery") as discovery,
+              patch.object(refresh.subprocess, "run", side_effect=[failure, success]) as run):
+            with self.assertRaisesRegex(RuntimeError, "search replay"):
+                publish_coverage(self.root, self.root / "catalog.jsonl", self.root, generation, pin)
+            self.assertFalse((self.state / "catalog-daily").exists())
+            self.assertFalse((self.state / "passage-gap-cursor.json").exists())
+            self.assertFalse((folder / "search-replay.json").exists())
+            self.assertEqual(1, refresh.read_json(self.state / "search-replay.json")["exit_code"])
+            self.assertTrue(refresh.resume_passage_tail(self.root))
+            self.assertEqual(2, run.call_count)
+            extract.assert_called_once()
+            discovery.assert_called_once()
+        self.assertFalse(refresh.resume_passage_tail(self.root))
+        self.assertEqual("next", refresh.read_json(self.state / "passage-gap-cursor.json")["after"])
+        self.assertEqual("complete", refresh.read_json(self.state / "passage-tail.json")["state"])
+        self.assertEqual(0, refresh.read_json(folder / "search-replay.json")["exit_code"])
+        self.assertEqual(pin, refresh.read_json(next((self.state / "catalog-daily").glob("*.json")))["snapshot"])
+
+    @staticmethod
+    def replay_result(pin):
+        return {"snapshot": pin, "results": [{"query": str(i), "matches": []} for i in range(40)],
+                "summary": {"queries": 40, "identity_top_one": 10, "identity_total": 10,
+                                             "task_total": 14, "task_top_five": 11}}
+
+    def test_empty_or_mismatched_search_results_never_become_success_receipts(self):
+        pin = "a" * 64
+        folder = self.root / "snapshots" / pin
+        folder.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin, "loaded_at": "first"})
+        invalid = self.replay_result(pin)
+        invalid["summary"]["task_top_five"] = 6
+        truncated = self.replay_result(pin)
+        truncated["results"].pop()
+        duplicate = self.replay_result(pin)
+        duplicate["results"][0] = duplicate["results"][1]
+        for output in ("", "{}", "[]", json.dumps(self.replay_result("b" * 64)), json.dumps(invalid),
+                       json.dumps(truncated), json.dumps(duplicate)):
+            with patch("refresh_catalog.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+                with self.assertRaisesRegex(RuntimeError, "search replay"):
+                    replay_search(self.root, self.root, pin, port=3778)
+                self.assertFalse((folder / "search-replay.json").exists())
+
+    def test_replay_follows_passage_measurement_on_unchanged_catalog(self):
+        pin = "f" * 64
+        atomic_json(self.state / "catalog-refresh.json", {"catalog_sha256": pin, "loaded_at": "first"})
+        folder = self.root / "snapshots" / pin
+        folder.mkdir(parents=True, exist_ok=True)
+        corpus = {"catalog_revision": pin, "current_passages": 200, "observed_at": "first"}
+        success = subprocess.CompletedProcess([], 0, json.dumps(self.replay_result(pin)), "")
+        with patch("refresh_catalog.subprocess.run", return_value=success) as run:
+            for stamp in ("first", "second", "second"):
+                corpus["observed_at"] = stamp
+                atomic_json(folder / "coverage.json", {"passage_corpus": corpus})
+                replay_search(self.root, self.root, pin, port=3778)
+            self.assertEqual(2, run.call_count)
+            corpus["current_passages"] += 1
+            atomic_json(folder / "coverage.json", {"passage_corpus": corpus})
+            replay_search(self.root, self.root, pin, port=3778)
+            self.assertEqual(3, run.call_count)
 
     def test_replay_retries_failures_and_runs_once_for_each_import(self):
         pin = "f" * 64
         publication = self.state / "catalog-refresh.json"
         atomic_json(publication, {"catalog_sha256": pin, "loaded_at": "first"})
         failure = subprocess.CompletedProcess([], 1, "", "wrong snapshot")
-        success = subprocess.CompletedProcess([], 0, json.dumps({"snapshot": pin}), "")
+        success = subprocess.CompletedProcess([], 0, json.dumps(self.replay_result(pin)), "")
         with patch("refresh_catalog.subprocess.run", side_effect=[failure, success, success]) as run:
-            replay_search(self.root, self.root, pin, port=3778)
+            with self.assertRaisesRegex(RuntimeError, "search replay"):
+                replay_search(self.root, self.root, pin, port=3778)
             replay_search(self.root, self.root, pin, port=3778)
             replay_search(self.root, self.root, pin, port=3778)
             self.assertEqual(2, run.call_count)

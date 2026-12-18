@@ -28,7 +28,7 @@ from compose_catalog import (GENERAL, add_community_links, add_description, add_
                              apply_readme_source_review, apply_stdlib, downstream_references, matching_claim_readmes,
                              project_location, publication_record, readme_reference, resolve_discovery, reviewed_publisher_readme,
                              retain_discovered_publishers, stdlib_authorities)
-from catalog_snapshots import reconcile_additions, registry_transitions, retain, retain_package_feeds
+from catalog_snapshots import reconcile_transitions, registry_transitions, retain, retain_package_feeds
 from catalog_summary import label_review_disposition, linked_discovery, unregistered_tree_coverage
 from census_capsule import CapsuleRun, matches_shipped_manifest_entry, normalized_version, reusable_runtime, runtime_identity
 from census_offline_pilot import stage_archive
@@ -268,11 +268,18 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(observation["daily_counts"], {uuid: [None] * 27 + [0, None, 5]})
             self.assertNotIn("trend", observation)
             verified = {"uuid": uuid}
-            add_download_observation(verified, {"start": observation["start"], "end": observation["end"]},
-                                     observation["counts"], observation["daily_counts"])
+            add_download_observation(verified, observation)
             self.assertEqual(verified["downloads"]["daily_counts"], [None] * 27 + [0, None, 5])
             self.assertEqual(verified["downloads"]["successful_user_requests"], 5)
             self.assertNotIn("trend", verified["downloads"])
+
+    def test_request_trends_follow_uuid_without_registration(self):
+        record = {"uuid": "572bf9c6-b013-11e8-0682-13c52dd2789a", "registrations": []}
+        uuid = record["uuid"]
+        window = {"start": "2026-12-02", "previous_start": "2026-11-18"}
+        add_download_observation(record, {"counts": {uuid: 10}, "trend": window, "trend_counts": {uuid: [2, 8]}})
+        self.assertNotIn("trend_counts", record["downloads"])
+        self.assertEqual(record["downloads"]["trend"], {**window, "requests": 2, "previous_requests": 8, "increase": -6})
 
     def test_registration_keeps_exact_publisher_evidence_and_separate_origins(self):
         published = {
@@ -326,10 +333,18 @@ class PipelineTest(unittest.TestCase):
             pins = ("a" * 64, "b" * 64, "b" * 64)
             candidates = {"counts": {"direct_dependencies_in_scope": 2},
                           "representative_candidates": [{"registry": "a"}, {"registry": "b"}]}
-            with patch.object(census_general, "generation", side_effect=pins), \
+            with patch.object(census_general, "generation", side_effect=(pins[0], *pins)), \
                     patch.object(census_general, "build_alternate_preflight", return_value=candidates), \
                     patch.object(census_general, "julia_count", return_value=0), \
+                    patch.object(census_general.shutil, "disk_usage") as disk_usage, \
                     patch.object(census_general, "alternate_run", return_value={"selected": 1}) as run:
+                minimum = census_general.STOP_AT + census_general.SOURCE_BUDGET + census_general.JOB_DISK_LIMIT
+                disk_usage.return_value.free = minimum - 1
+                paused = census_general.alternate_round_robin(root, root / "census", 1, False)
+                self.assertEqual("julia_slot_or_disk_reserve", paused["state"])
+                run.assert_not_called()
+                self.assertFalse((root / "census/alternate/round-robin.json").exists())
+                disk_usage.return_value.free = minimum
                 for _ in pins:
                     census_general.alternate_round_robin(root, root / "census", 1, False)
             self.assertEqual(["a", "b", "a"], [call.args[3] for call in run.call_args_list])
@@ -423,6 +438,7 @@ REPL = "repl"
             bounds({"ranges": [{"type": "SEMVER", "events": [{"fixed": "1.0.0"}]}]})
 
     def test_changed_advisory_feed_keeps_old_proof_and_rejects_bad_identity(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         uuid = "cd3eb016-35fb-5094-929b-558a96fad6f3"
         tree = "e" * 40
         old, new, generation = "a" * 40, "b" * 40, "c" * 64
@@ -491,7 +507,7 @@ REPL = "repl"
                 census_full.next_rows(root, 1)
 
     def test_scheduled_full_tail_prioritizes_one_current_shard_even_after_cutoff(self):
-        root = Path("${JULIAPACKAGES_DATA}")
+        root = Path("data").resolve()
         for elapsed, returncode, expected in (
             (255, 0, [["--next", "4"], ["--current", "--next", "4", "--scheduled-tail"], ["--next", "4"]]),
             (300, 0, [["--next", "4"], ["--current", "--next", "4", "--scheduled-tail"]]),
@@ -833,6 +849,17 @@ REPL = "repl"
             self.assertNotIn("description_evidence", record)
         add_description(record, {"exact": [review]})
         self.assertEqual(record["description_evidence"], review)
+
+    def test_source_links_count_physical_lines(self):
+        for separator in ("\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r"):
+            with self.subTest(separator=repr(separator)):
+                text = f"# comment{separator}function hidden()\r\nfunction visible()\nend\n"
+                functions = [(a, b, symbol) for kind, a, b, _, symbol, *_ in text_units("src/Example.jl", text)
+                             if kind == "declaration"]
+                self.assertEqual(functions, [(2, 2, "visible")])
+                doc = f"paragraph{separator}padding\r\n# Physical line\r\n"
+                headings = [row[1:4] for row in text_units("docs/page.md", doc) if row[0] == "heading"]
+                self.assertEqual(headings, [(2, 2, "Physical line")])
 
     def test_long_fences_and_named_docstrings_keep_exact_coordinates(self):
         source = ["````jldoctest example", "```", "resample(r; crs=projection)", "````"]
@@ -1190,6 +1217,67 @@ type = "executable"
             status, details = project_page_observation([dict(complete, total_count=2, items=[item, item])])
             self.assertEqual(("project_count_mismatch", 1), (status, details["unique_locations"]))
 
+    def test_partial_code_cache_cannot_become_stable_after_a_smaller_first_page(self):
+        from discover import coverage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = "github-code-Project.toml-1-2"
+            coverage(root, key, "stable", expected_pages=2, retry_after=time.time() + 86400)
+            small = dict(total_count=0, items=[], incomplete_results=False)
+            first = root / f"{key}-1.json"
+            first.write_text(json.dumps(small))
+            with patch("discover.github_search", side_effect=RuntimeError("unavailable")) as search:
+                retry_project_leaves(root, 1)
+            search.assert_called_once()
+            receipt = json.loads((root / "coverage" / f"{key}.json").read_bytes())
+            self.assertEqual("missing_pages", receipt["status"])
+            self.assertEqual([2], receipt["missing_page_numbers"])
+            self.assertEqual(small, json.loads(first.read_bytes()))
+            with patch("discover.github_search") as search:
+                retry_project_leaves(root, 1)
+                search.assert_not_called()
+            with (patch("discover.time.time", return_value=time.time() + 21601),
+                  patch("discover.github_search", return_value=small) as search):
+                retry_project_leaves(root, 1)
+                search.assert_called_once()
+            recovered = json.loads((root / "coverage" / f"{key}.json").read_bytes())
+            self.assertEqual(("stable", 1), (recovered["status"], recovered["expected_pages"]))
+            self.assertNotIn("missing_page_numbers", recovered)
+
+    def test_missing_middle_repository_page_invalidates_prior_success(self):
+        from discover import coverage, retry_repository_leaves
+        from resume_discovery import reconcile_repository_partition
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = "github-2026-03-30-2026-04-20"
+            coverage(root, key, "pages_observed", expected_pages=3, advertised=201,
+                     unique_repositories=201, received_rows=201)
+            for page in [1, 3]:
+                (root / f"{key}-{page}.json").write_text(json.dumps(dict(
+                    total_count=201, incomplete_results=False, items=[{"id": page}])))
+            state = root / "maintenance"
+            weekly = state / "weekly-github"
+            weekly.mkdir(parents=True)
+            (weekly / f"{key}.json").write_text(json.dumps({"verified_at": time.time()}))
+            with patch("resume_discovery.github_search", side_effect=RuntimeError("offline")) as search:
+                reconcile_repository_partition(root, state)
+            search.assert_called_once()
+            with patch("discover.github_search") as search:
+                retry_repository_leaves(root, 0)
+                search.assert_not_called()
+            receipt = json.loads((root / "coverage" / f"{key}.json").read_bytes())
+            self.assertEqual("repository_count_mismatch", receipt["status"])
+            self.assertEqual([2], receipt["missing_page_numbers"])
+            self.assertEqual(2, receipt["unique_repositories"])
+            with patch("discover.github_search", return_value=dict(total_count=0, items=[],
+                                                                    incomplete_results=False)):
+                retry_repository_leaves(root, 1)
+            recovered = json.loads((root / "coverage" / f"{key}.json").read_bytes())
+            self.assertEqual(("pages_observed", 1), (recovered["status"], recovered["expected_pages"]))
+            self.assertNotIn("missing_page_numbers", recovered)
+
     def test_repository_retry_recovers_complete_cache_after_interrupted_receipt_update(self):
         from discover import coverage, retry_repository_leaves
 
@@ -1398,6 +1486,7 @@ type = "executable"
             self.assertNotIn("passage_corpus", json.loads(path.read_text()))
 
     def test_empty_passage_catch_up_preserves_the_published_shard(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "maintenance").mkdir()
@@ -1515,6 +1604,11 @@ type = "executable"
         self.assertEqual([fixture], result[3])
         self.assertEqual(reusable, resolve_discovery(claims[:2], exclusions)[0])
         self.assertEqual((None, 0, [], [fixture]), resolve_discovery(claims[:1], exclusions))
+        # History contributes to the snapshot digest even when all locations are excluded.
+        another = dict(fixture, repository=alternate["repository"])
+        both = {**exclusions, ("shared", project_location(alternate), "Example"): another}
+        for order in (claims, reversed(claims)):
+            self.assertEqual([another, fixture], resolve_discovery(order, both)[3])
         root = dict(project, subdir=None, module_oid="root-blob", project_blob="root-project")
         proof = dict(fixture, root={"name": "Example", "module_blob": "root-blob", "project_blob": "root-project"},
                      project_blob="nested-project", test_harness=[{"path": "test/runtests.jl", "blob": "a" * 40}])
@@ -1974,6 +2068,7 @@ type = "executable"
                                      ("topic", 5), ("topic", 6), ("page", 4), ("topic", 7)])
 
     def test_runtime_events_keep_exact_receipts_and_exclude_reuse(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         tree = "a" * 40
         receipt = {"uuid": "package", "name": "Example", "registry": GENERAL, "tree": tree, "version": "1.0",
                    "observed_at": "2026-12-11T00:00:00+00:00", "receipt_sha256": "b" * 64,
@@ -2040,7 +2135,7 @@ type = "executable"
             self.assertEqual(updated, retain_package_feeds(partial, before, [], [later]))
 
     def test_projection_change_replays_without_changing_snapshot(self):
-        pin = "a" * 64
+        self.enterContext(patch("catalog_snapshots.STOP_AT", 0))
         stamps = []
         receipts = []
 
@@ -2057,6 +2152,13 @@ type = "executable"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "maintenance").mkdir()
+            raw = root / "catalog.jsonl"
+            history = root / "maintenance/fixture-tombstones.json"
+            history.write_text("{}")
+            raw.write_bytes(b'{"uuid":"active"}\n')
+            archive = root / "catalog.jsonl.gz"
+            refresh_catalog.compress(raw, archive)
+            pin = retain(archive, root)
             with (patch.object(refresh_catalog, "file_stamp", side_effect=stamp),
                   patch.object(refresh_catalog, "staged_paths", return_value=[]),
                   patch.object(refresh_catalog, "read_json", side_effect=read),
@@ -2064,6 +2166,15 @@ type = "executable"
                   patch.object(refresh_catalog, "import_catalog") as project,
                   patch.object(refresh_catalog, "refresh_readmes") as readmes,
                   patch.object(refresh_catalog, "publish_coverage") as coverage):
+                for path, replacement in ((raw, b"{}"), (history, b'{"missing":true}')):
+                    saved = path.read_bytes()
+                    path.write_bytes(replacement)
+                    with self.assertRaisesRegex(ValueError, "Rails input differs"):
+                        refresh_catalog.publish(root)
+                    project.assert_not_called()
+                    coverage.assert_not_called()
+                    path.write_bytes(saved)
+                    stamps.clear()
                 refresh_catalog.publish(root)
                 self.assertEqual(root / "catalog.jsonl", project.call_args.args[1])
                 self.assertEqual(4, len(project.call_args.args))
@@ -2087,6 +2198,7 @@ type = "executable"
                 self.assertEqual(2, decode.call_count)
 
     def test_snapshot_delta_contains_changed_added_and_deleted_uuids(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         import json
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2125,7 +2237,7 @@ type = "executable"
                         {**registration, "versions": {"1.0": {"git-tree-sha1": tree}}}]})
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 history.append((stamp, path))
-            results = list(reconcile_additions([skip, lapse, event, skips_lapse, independent, revised], history))
+            results = list(reconcile_transitions([skip, lapse, event, skips_lapse, independent, revised], history))
         self.assertEqual(4, len(results))
         first = next(row for row in results if row["registry_after"] == "b" and row.get("registry_transitions"))
         second = next(row for row in results if row["registry_before"] == "d")
@@ -2135,6 +2247,36 @@ type = "executable"
         self.assertEqual(["05", "06"], [row["observed_at"] for row in second["registry_transitions"]])
         self.assertIn(independent, results)
         self.assertIn(revised, results)
+
+    def test_skipped_registry_refresh_preserves_distinct_yank_runs(self):
+        tree = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = None
+            for index, (revision, yanked) in enumerate(zip("abcdef", (False, True, True, False, True, True))):
+                folder = root / "registry-current" / revision
+                folder.mkdir(parents=True)
+                release = {"git-tree-sha1": tree, "yanked": yanked}
+                registration = {"registry": {"uuid": GENERAL, "sha256": revision}, "versions": {"1.0": release}}
+                package = {"uuid": "example", "name": "Example", "registrations": [registration]}
+                data = (json.dumps(package) + "\n").encode()
+                (folder / "registry.jsonl").write_bytes(data)
+                ready = folder / "ready"
+                ready.touch()
+                os.utime(ready, (100 + index, 100 + index))
+                if revision in "acf":
+                    source = folder / "catalog.jsonl.gz"
+                    source.write_bytes(gzip.compress(data))
+                    previous = retain(source, root, previous, folder)
+            snapshot = root / "snapshots" / previous
+            events = json.loads((snapshot / "observations.json").read_text())
+            feed = json.loads((snapshot / "package-feeds" / "exa.json").read_text())
+            self.assertEqual(events, feed["example"]["observations"])
+            self.assertEqual([("d", "e"), ("a", "b")],
+                             [(e["registry_before"], e["registry_after"]) for e in events])
+            self.assertTrue(all(e["kind"] == "registry_yank" and "first_observed_registration" not in e
+                                for e in events))
+            self.assertEqual({"b", "c"}, {r["registry_after"] for r in events[1]["registry_transitions"]})
 
     def test_registry_transitions_use_retained_states_and_keep_the_observation_date(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2237,6 +2379,7 @@ type = "executable"
                 fcntl.flock(publication, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_passage_refresh_reuses_exact_tree_after_registry_admission(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         from passage_pilot import extract
         origin = "https://github.com/owner/NewlyRegistered.jl"
         with tempfile.TemporaryDirectory() as work:
@@ -2273,6 +2416,7 @@ type = "executable"
             self.assertEqual(extract(root, package, {}), ("no_verified_mirror", []))
 
     def test_passage_refresh_prioritizes_the_receipt_release_over_the_latest(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         older, latest = "a" * 40, "b" * 40
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2714,6 +2858,25 @@ type = "executable"
         for changed in (project.replace(b"9B", b"9A"), project.replace(b"Demo", b"demo"),
                         project.replace(b"9B", b"9B "), b'name = "Demo"\nuuid = 123'):
             self.assertEqual(verify(changed), ("project_identity_mismatch", None))
+
+    def test_static_entrypoint_accepts_one_literal_package_root_file(self):
+        entry = b'Base.include(@__MODULE__, joinpath(@__DIR__, "..", "main.jl"))\n'
+        source = b'module Demo\nend\n'
+        for prefix in ("", "packages/Example/"):
+            path = prefix + "src/Demo.jl"
+            target = prefix + "main.jl"
+            files = {target: ("a" * 40, source)}
+            self.assertEqual(static_module_target(entry, path, "Demo", files.__getitem__),
+                             {"path": target, "blob": "a" * 40, "sha256": sha256(source).hexdigest()})
+            for bad in (b"../outside.jl", b"/tmp/file.jl", b"$file.jl", b"dir/main.jl", b"main.jl\x00"):
+                self.assertIsNone(static_module_target(entry.replace(b"main.jl", bad), path, "Demo", self.fail))
+            for bad in (entry + b'run(cmd)\n', entry * 2, entry.replace(b"@__DIR__", b"pwd()"),
+                        entry.replace(b'".."', b'"..", ".."'), entry.replace(b'"main.jl"', b'variable')):
+                self.assertIsNone(static_module_target(bad, path, "Demo", self.fail))
+            for other in ("Demo.jl", "lib/Demo.jl", "src/Other.jl"):
+                self.assertIsNone(static_module_target(entry, prefix + other, "Demo", self.fail))
+            for invalid in (b'module Other\nend', b'#=\nmodule Demo\n=#', b'println(1)\nmodule Demo\nend'):
+                self.assertIsNone(static_module_target(entry, path, "Demo", lambda _: ("a" * 40, invalid)))
 
     def test_static_entrypoint_requires_one_local_include_and_leading_module(self):
         shim = b'# Loader shim\nBase.include(@__MODULE__, "julia/Demo.jl")\n'

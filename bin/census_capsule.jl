@@ -60,13 +60,13 @@ if phase == "resolve"
             env = Pkg.Types.EnvCache(joinpath(project, "Project.toml"))
             local context = Pkg.Types.Context(; env, registries)
             specs = Pkg.PackageSpec[]
-            trees = Dict{Base.UUID,String}()
+            requested = Dict{Base.UUID,Tuple{String,String,String}}()
             for row in eachline(request)
                 name, uuid, version, tree = split(row, '\t')
                 id = Base.UUID(uuid)
                 env.project.deps[name] = id
                 push!(specs, Pkg.PackageSpec(; name, uuid=id, version=VersionNumber(version)))
-                trees[id] = tree
+                requested[id] = (String(name), String(version), String(tree))
             end
             if !isempty(extras)
                 if basename(dirname(extras)) == "test"
@@ -98,9 +98,46 @@ if phase == "resolve"
                     error("unsupported non-registry dependency")
                 end
             end
-            for (id, tree) in trees
+            for (id, (req_name, req_version, tree)) in requested
                 chosen = only(filter(pkg -> pkg.uuid == id, resolved))
-                @assert string(chosen.tree_hash) == tree "resolved tree mismatch"
+                if chosen.tree_hash === nothing
+                    if Pkg.Types.is_stdlib(id)
+                        bundled_version = chosen.version === nothing ? "" : string(chosen.version)
+                        open(joinpath(project, "bundled-stdlib.toml"), "w") do io
+                            Pkg.TOML.print(io, Dict(
+                                "kind" => "bundled_stdlib_runtime",
+                                "name" => req_name,
+                                "uuid" => string(id),
+                                "requested_version" => req_version,
+                                "requested_tree" => tree,
+                                "bundled_name" => string(chosen.name),
+                                "bundled_version" => bundled_version,
+                                "bundled_tree_hash_present" => false,
+                                "julia_version" => string(VERSION),
+                                "julia_revision" => REVISION,
+                                "registry_source_proven" => false,
+                            ))
+                        end
+                        error("bundled stdlib runtime cannot prove versioned registry source")
+                    end
+                    error("resolved package missing tree hash")
+                end
+                if string(chosen.tree_hash) != tree
+                    open(joinpath(project, "resolved-tree-mismatch.toml"), "w") do io
+                        Pkg.TOML.print(io, Dict(
+                            "kind" => "resolved_tree_mismatch",
+                            "name" => req_name,
+                            "uuid" => string(id),
+                            "requested_version" => req_version,
+                            "requested_tree" => tree,
+                            "resolved_name" => string(chosen.name),
+                            "resolved_version" => chosen.version === nothing ? "" : string(chosen.version),
+                            "resolved_tree" => string(chosen.tree_hash),
+                            "is_stdlib" => Pkg.Types.is_stdlib(id),
+                        ))
+                    end
+                    @assert string(chosen.tree_hash) == tree "resolved tree mismatch"
+                end
             end
             checkpoint("manifest_write")
             Pkg.Operations.update_manifest!(env, resolved, dependencies, VERSION, context.registries)

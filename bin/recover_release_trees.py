@@ -43,6 +43,8 @@ PUBLISHER_GIT_TREE = "verified_publisher_git_tree"
 TREE_LIMIT = 128 * 1024**2
 JLL_MANIFEST_LIMIT = 16 * 1024**2
 ARCHIVE_LIMIT_OUTCOMES = {"compressed_size_limit", "uncompressed_size_limit", "member_limit", "unsupported_member"}
+XZ_MAGIC = b"\xfd7zXZ\x00"
+XZ_MEMORY_LIMIT = 128 * 1024**2
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
@@ -108,7 +110,7 @@ def receipt_archive(store, receipt):
             return body
 
 
-def archive_payload(body, *, allow_bzip2=False):
+def archive_payload(body, *, artifact_codecs=False):
     """Decode bounded tar bytes from the stored wire representation."""
     buffer = io.BytesIO(body)
     if body.startswith(ZSTD_MAGIC):
@@ -121,7 +123,16 @@ def archive_payload(body, *, allow_bzip2=False):
                 data = compressed.read(TREE_LIMIT + 1)
         except zstd.ZstdError as error:
             raise ValueError("invalid_zstd_archive") from error
-    elif allow_bzip2 and body.startswith(b"BZh"):
+    elif artifact_codecs and body.startswith(XZ_MAGIC):
+        import lzma
+        try:
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT)
+            data = decoder.decompress(body, max_length=TREE_LIMIT + 1)
+        except lzma.LZMAError as error:
+            raise ValueError("invalid_xz_archive") from error
+        if len(data) <= TREE_LIMIT and (not decoder.eof or decoder.unused_data):
+            raise ValueError("invalid_xz_archive")
+    elif artifact_codecs and body.startswith(b"BZh"):
         try:
             with bz2.BZ2File(buffer) as compressed:
                 data = compressed.read(TREE_LIMIT + 1)
@@ -135,13 +146,13 @@ def archive_payload(body, *, allow_bzip2=False):
     return data
 
 
-def open_archive(body, *, allow_bzip2=False):
-    return tarfile.open(fileobj=io.BytesIO(archive_payload(body, allow_bzip2=allow_bzip2)), mode="r:")
+def open_archive(body, *, artifact_codecs=False):
+    return tarfile.open(fileobj=io.BytesIO(archive_payload(body, artifact_codecs=artifact_codecs)), mode="r:")
 
 
-def archive_tree(body, *, allow_bzip2=False):
+def archive_tree(body, *, artifact_codecs=False):
     """Hash Git modes and bytes without extracting or following archive links."""
-    return tar_tree(archive_payload(body, allow_bzip2=allow_bzip2))
+    return tar_tree(archive_payload(body, artifact_codecs=artifact_codecs))
 
 
 def tar_tree(data):

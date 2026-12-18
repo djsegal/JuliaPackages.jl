@@ -285,7 +285,7 @@ def main():
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.julia_version):
         parser.error("--julia-version must be a stable Julia release")
     if (args.wait_for_mirror and args.julia_version == "1.13.5"
-            and root == Path("${JULIAPACKAGES_DATA}")
+            and root == Path(os.environ.get("JULIAPACKAGES_DATA", "data")).resolve()
             and (root / "build-census/campaign-1377zzzs/enabled").is_file()):
         from census_campaign import run_campaign
         return run_campaign(root)

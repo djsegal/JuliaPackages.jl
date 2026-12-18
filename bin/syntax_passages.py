@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify exact release files and import bounded parser-only Julia declarations."""
+import os
 import argparse
 import fcntl
 from hashlib import sha256
@@ -87,8 +88,8 @@ def main():
     args = parser.parse_args()
     root = args.root.resolve()
     rows = json.loads(args.input.read_text())
-    if not (root.is_relative_to(Path("${JULIAPACKAGES_DATA}")) and 0 < len(rows) <= 16):
-        parser.error("Use Sandia and at most 16 exact file coordinates")
+    if not (root.is_relative_to(Path(os.environ.get("JULIAPACKAGES_DATA", "data")).resolve()) and 0 < len(rows) <= 16):
+        parser.error("Use JULIAPACKAGES_DATA and at most 16 exact file coordinates")
     with (root / "build-census/census.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if julia_count() or shutil.disk_usage(root).free < STOP_AT:

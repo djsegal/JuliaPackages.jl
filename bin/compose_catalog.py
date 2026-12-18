@@ -341,7 +341,7 @@ def resolve_discovery(claims, exclusions):
         sources.extend(dict(repository=record["repository"], subdir=record["subdir"], name=name,
                             revision=revision or None, module_blob=blob or None, feed=feed)
                        for revision, name, blob, feed in origins)
-    return selected, len(locations), sources, list(filtered.values())
+    return selected, len(locations), sources, [filtered[key] for key in sorted(filtered)]
 
 
 def matching_claim_readmes(claims, origins):
@@ -1103,16 +1103,21 @@ def add_community_links(record, community):
         record["community_links"] = list(rows.values())
 
 
-def add_download_observation(record, observation, counts, daily, trend=None, trend_counts=None):
+def add_download_observation(record, downloads):
     uuid = record["uuid"]
+    counts = downloads.get("counts", {})
     if uuid not in counts:
         return
-    result = {**observation, "successful_user_requests": counts[uuid]}
+    result = {key: value for key, value in downloads.items()
+              if key not in {"counts", "daily_counts", "trend", "trend_counts"}}
+    result["successful_user_requests"] = counts[uuid]
+    daily = downloads.get("daily_counts", {})
     if uuid in daily:
         result["daily_counts"] = daily[uuid]
-    if trend_counts and uuid in trend_counts:
+    trend_counts = downloads.get("trend_counts", {})
+    if uuid in trend_counts:
         recent, previous = trend_counts[uuid]
-        result["trend"] = {**trend, "requests": recent, "previous_requests": previous, "increase": recent - previous}
+        result["trend"] = {**downloads["trend"], "requests": recent, "previous_requests": previous, "increase": recent - previous}
     record["downloads"] = result
 
 
@@ -1410,10 +1415,6 @@ def main():
               for path in PUBLISHER_SUITES if path.is_file()
               for suite in [json.loads(path.read_text())]}
     downloads = json.loads(args.downloads.read_text()) if args.downloads else {}
-    download_counts = downloads.pop("counts", {})
-    trend = downloads.pop("trend", {})
-    trend_counts = downloads.pop("trend_counts", {})
-    daily_counts = downloads.pop("daily_counts", {})
     tests, pkgeval_origin = {}, {}
     pkgeval_history = load_snapshot_history(args.previous_catalog) if args.previous_catalog else {}
     if PKGEVAL_HISTORY_BOOTSTRAP.is_file():
@@ -1596,7 +1597,7 @@ def main():
                 if fallback:
                     record["readme"] = fallback
                     counts["release_readme"] += 1
-            add_download_observation(record, downloads, download_counts, daily_counts, trend, trend_counts)
+            add_download_observation(record, downloads)
             add_pkgeval(record, tests, pkgeval_origin)
             if uuid in pkgeval_history:
                 restore_historical_results(record, pkgeval_history[uuid])
@@ -1789,7 +1790,7 @@ def main():
                 readme = record.get("readme") or {}
                 add_documentation(record, documentation[uuid], manuals.get((uuid, readme.get("source"), readme.get("oid"))))
                 add_community_links(record, community)
-                add_download_observation(record, downloads, download_counts, daily_counts)
+                add_download_observation(record, downloads)
                 counts["reviewed_description"] += "description_evidence" in record
                 if authority:
                     record["source_authority"] = {"status": authority["selection"], "claims": origins,

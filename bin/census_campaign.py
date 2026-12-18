@@ -379,11 +379,18 @@ class TierLedger:
         previous = prior_results(root, active, {coordinate(row) for row in rows}, heavy,
                                  per_platform=True, visit=self.visit, first=first, carry=True)
         for (key, system), result in previous.items():
-            if not needs_campaign_retry(result, system == tiers.MACOS and key in heavy):
+            heavy_eligible = system == tiers.MACOS and (
+                key in heavy or (needs_resolver_retry(result) and tiers.tier(self.counts.get(key[0], 0)) in (1, 2))
+            )
+            if not needs_campaign_retry(result, heavy_eligible):
                 self.record(key, system, result)
                 self.build_times[key][system] = first.get((key, system), datetime.now(timezone.utc))
-        self.requeued = {key: result for (key, system), result in previous.items()
-                         if system == tiers.MACOS and needs_campaign_retry(result, key in heavy)}
+        self.requeued = {
+            key: result for (key, system), result in previous.items()
+            if system == tiers.MACOS and needs_campaign_retry(
+                result, key in heavy or (needs_resolver_retry(result) and tiers.tier(self.counts.get(key[0], 0)) in (1, 2))
+            )
+        }
         heavy.update(self.requeued)
 
     def record(self, key, system, result):
@@ -393,33 +400,54 @@ class TierLedger:
         self.families[key][system] = tiers.family(result)
         self.generations[key][system] = result.get("registry_generation")
 
+    def platform_result(self, key, system):
+        if system in self.builds.get(key, {}):
+            return dict(platform=system, status=self.builds[key][system],
+                        receipt_sha256=self.receipts[key][system],
+                        observed_generation=self.generations[key][system],
+                        reason=self.families[key][system])
+        evidence = self.states[key][system]
+        return dict(platform=system, status=tiers.EXERCISED,
+                    dependent_uuid=evidence["dependent"]["uuid"],
+                    receipt_sha256=evidence["dependent_receipt_sha256"],
+                    manifest_sha256=evidence["manifest_sha256"])
+
     def package_shards(self, directory, outcomes):
         """Publish only changed buckets. Readers verify each against latest.json."""
         base = directory / "packages"
         base.mkdir(exist_ok=True)
+        pointer = directory / "latest.json"
+        previous = json.loads(pointer.read_bytes()).get("package_shards", {}) if pointer.is_file() else {}
         for bucket in self.dirty:
             entries = []
             for row in self.shards[bucket]:
                 key = coordinate(row)
                 status = outcomes.get(key, "pending")
                 entry = dict(row, status=status, tier=tiers.tier(self.counts.get(key[0], 0)))
-                if systems := self.builds.get(key):
-                    system = min(systems, key=lambda name: systems[name] != "verified")
-                    entry.update(platform=system, receipt_sha256=self.receipts[key][system],
-                                 observed_generation=self.generations[key][system],
-                                 reason=self.families[key][system])
-                elif status == tiers.EXERCISED:
-                    system = min(name for name in self.states[key] if name is not None)
-                    evidence = self.states[key][system]
-                    entry.update(platform=system, dependent_uuid=evidence["dependent"]["uuid"],
-                                 receipt_sha256=evidence["dependent_receipt_sha256"],
-                                 manifest_sha256=evidence["manifest_sha256"])
+                # Keep the original root verdict. A result on one platform must
+                # not hide a different verdict on another platform.
+                systems = self.builds.get(key, {})
+                decisions = self.states.get(key, {})
+                platforms = systems.keys() | (decisions.keys() - {None})
+                if platforms:
+                    primary = min(systems, key=lambda name: systems[name] != "verified") if systems else min(platforms)
+                    entry.update(self.platform_result(key, primary))
+                    if len(platforms) > 1:
+                        entry["other_platforms"] = [self.platform_result(key, name)
+                                                    for name in sorted(platforms - {primary})]
                 elif status == tiers.NO_USE:
                     entry.update(window=self.window)
                 entries.append(entry)
             body = json.dumps(entries, sort_keys=True, separators=(",", ":")) + "\n"
-            atomic_text(base / f"{bucket}.json", body)
-            self.checksums[bucket] = sha256(body.encode()).hexdigest()
+            # Keep the published bytes readable until latest.json commits the new map.
+            # Two slots per bucket bound disk use across retries and generation rolls.
+            digest = sha256(body.encode()).hexdigest()
+            path = base / f"{bucket}.json"
+            if path.exists() and sha256(path.read_bytes()).hexdigest() == previous.get(bucket):
+                path = base / f"{bucket}-next.json"
+            if not path.exists() or sha256(path.read_bytes()).hexdigest() != digest:
+                atomic_text(path, body)
+            self.checksums[bucket] = digest
         self.dirty.clear()
         return self.checksums.copy()
 

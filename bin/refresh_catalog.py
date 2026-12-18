@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
+import gzip
 from hashlib import file_digest, sha256
 import json
 import os
@@ -20,8 +21,9 @@ from uuid import UUID
 
 from advisory_feed import projection_path, refresh as refresh_advisories
 from catalog_input_scan import directory_stamps
+from check_publication import replay_identity, valid_replay
 from catalog_release import compress, write_checksum
-from catalog_snapshots import retain
+from catalog_snapshots import digest, retain, verify_snapshot
 from release_tags import PROJECTION as RELEASE_TAG_PROJECTION
 from compose_catalog import (PKGEVAL_HISTORY_BOOTSTRAP, EDITORIAL_V, EDITORIAL_W, EDITORIAL_X, EDITORIAL_Y, EDITORIAL_Z, EDITORIAL_ZA, EDITORIAL_ZB, PUBLISHER_SUITES, SELECTED_ASSERTION, ACADEMIC_REGISTRY, ADVISORY_INPUT, ALTERNATE_SOURCE_HISTORY, CITATION_INPUT, DOCUMENTATION_INPUT, FIXTURE_EXCLUSIONS, PARTIAL_REGISTRY, PROJECT_INPUTS, PROJECT_SCOPE_REVIEWS, REGISTRY_REDIRECTS, RELEASE_PURPOSE_INPUT, SHARED_PURPOSE_REVIEWS,
                              PUBLISHER_MANUALS, PUBLISHER_MIGRATIONS, README_SOURCE_REVIEWS, REGISTRY_SOURCE_CHECKS, REVIEWED_LABELS, REVIEWED_SOURCE_HISTORY, STABLE_RNG_RUNTIME,
@@ -56,15 +58,31 @@ def read_json(path):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
+def downloads_snapshot(raw, checksum):
+    if isinstance(checksum, str) and len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum):
+        return raw / f"sha256-{checksum}.csv.gz"
+    return None
+
+
 def refresh_downloads(root):
     raw = root / "raw/pkgserver"
     raw.mkdir(exist_ok=True)
     state = raw / "current.json"
+    output = root / "downloads.json"
     prior = read_json(state)
     headers = {"User-Agent": "JuliaPackages catalog refresh"}
-    for key in ("ETag", "Last-Modified"):
-        if key in prior:
-            headers[{"ETag": "If-None-Match", "Last-Modified": "If-Modified-Since"}[key]] = prior[key]
+    # Bind validators to the last successful source and generated summary.
+    checksum = prior.get("source_sha256")
+    snapshot = downloads_snapshot(raw, checksum)
+
+    def valid_summary():
+        return output.is_file() and prior.get("summary_sha256") == digest(output)
+
+    if snapshot and (valid_summary() or (snapshot.is_file() and digest(snapshot) == checksum)):
+        for key in ("ETag", "Last-Modified"):
+            if key in prior:
+                headers[{"ETag": "If-None-Match", "Last-Modified": "If-Modified-Since"}[key]] = prior[key]
+    unchanged = False
     try:
         with urlopen(Request(DATA_URL, headers=headers), timeout=30) as response:
             current = {key: response.headers[key] for key in ("ETag", "Last-Modified") if key in response.headers}
@@ -72,25 +90,34 @@ def refresh_downloads(root):
             with partial.open("wb") as target:
                 shutil.copyfileobj(response, target)
     except HTTPError as error:
-        if error.code == 304:
-            error.close()
-            output = root / "downloads.json"
-            previous = read_json(output)
-            if checksum := previous.get("sha256"):
-                snapshot = raw / f"sha256-{checksum}.csv.gz"
-                if "daily_counts" not in previous and snapshot.is_file():
-                    subprocess.run([sys.executable, SCRIPTS / "package_downloads.py", snapshot, output], check=True)
+        if error.code != 304:
+            raise
+        error.close()
+        if snapshot and valid_summary():
             return
-        raise
-    with partial.open("rb") as stream:
-        checksum = file_digest(stream, "sha256").hexdigest()
-    snapshot = raw / f"sha256-{checksum}.csv.gz"
-    partial.replace(snapshot)
-    output = root / "downloads.json"
-    previous = read_json(output)
-    if previous.get("sha256") != checksum or "daily_counts" not in previous:
-        subprocess.run([sys.executable, SCRIPTS / "package_downloads.py", snapshot, output], check=True)
-    atomic_json(state, current)
+        if not checksum:
+            # Older receipts stored the source checksum only in downloads.json.
+            checksum = read_json(output).get("sha256")
+        snapshot = downloads_snapshot(raw, checksum)
+        if not snapshot or not snapshot.is_file() or digest(snapshot) != checksum:
+            raise ValueError("304 without a verified package request source") from error
+        current = prior.copy()
+        unchanged = True
+    else:
+        checksum = digest(partial)
+        snapshot = raw / f"sha256-{checksum}.csv.gz"
+        partial.replace(snapshot)
+    if checksum != prior.get("source_sha256") or not valid_summary():
+        try:
+            subprocess.run([sys.executable, SCRIPTS / "package_downloads.py", snapshot, output], check=True)
+        except subprocess.CalledProcessError as error:
+            if unchanged:
+                raise ValueError("Cannot rebuild package request summary after 304") from error
+            raise
+        summary = read_json(output)
+        if summary.get("sha256") != checksum or not {"counts", "daily_counts", "start", "end"} <= summary.keys():
+            raise ValueError("Missing or incomplete package request summary")
+    atomic_json(state, {**current, "source_sha256": checksum, "summary_sha256": digest(output)})
 
 
 def file_stamp(path):
@@ -266,7 +293,84 @@ def publication_lock(stack, root, wait):
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
     except BlockingIOError:
         return False
-    return True
+    return lock
+
+
+def projected_snapshot():
+    rails = SCRIPTS.parent.parent / "julia_packages"
+    # Serialize the read with an import that survived its parent process.
+    code = """Package.transaction do
+      Package.lock_slugs
+      puts JSON.generate(Package.connection_pool.internal_metadata[CatalogImport::SNAPSHOT_KEY])
+    end"""
+    output = subprocess.check_output(
+        ["/bin/sh", "-c", '. ./bin/dev_env.sh && exec bundle exec rails runner "$1"', "rails", code],
+        cwd=rails, text=True, timeout=120)
+    return json.loads(output.strip().splitlines()[-1])
+
+
+def check_projection_files(folder, catalog, history):
+    with gzip.open(folder / "catalog.jsonl.gz") as stream:
+        if file_digest(stream, "sha256").hexdigest() != digest(catalog):
+            raise ValueError("Rails input differs from retained catalog")
+    retained = folder / "fixture-history.json"
+    if json.loads(history.read_bytes()) != (json.loads(retained.read_bytes()) if retained.exists() else {}):
+        raise ValueError("Rails input differs from retained exclusion history")
+
+
+def finish_commit(root, job):
+    state = root / "maintenance"
+    pin = job["catalog_sha256"]
+    paths = [
+        (root / "catalog-staged.jsonl", root / "catalog.jsonl", job["raw_sha256"]),
+        (root / "catalog-staged.jsonl.gz", root / "catalog.jsonl.gz", pin),
+        (state / "fixture-tombstones-staged.json", state / "fixture-tombstones.json", job["history_sha256"]),
+    ]
+    for staged, dest, expected in paths:
+        source = staged if staged.exists() else dest
+        if digest(source) != expected:
+            raise ValueError(f"Catalog commit checksum mismatch for {source.name}")
+    for staged, dest, _ in paths:
+        if staged.exists():
+            staged.replace(dest)
+    write_checksum(root / "catalog.sha256", pin, "catalog.jsonl.gz")
+    atomic_json(root / "catalog-counts.json", job["counts"])
+    atomic_json(state / "passage-tail.json", {"snapshot": pin, "registry_generation": job["registry_generation"],
+                                              "state": "pending"})
+    receipt = {key: job[key] for key in ("inputs_sha256", "catalog_sha256", "rails_projection_sha256")}
+    atomic_json(state / "catalog-refresh.json", {**receipt, "loaded_at": datetime.now(timezone.utc).isoformat()})
+    (state / "catalog-commit.json").unlink()
+
+
+def recover_commit(root):
+    state = root / "maintenance"
+    journal = state / "catalog-commit.json"
+    if not journal.exists():
+        return
+    job = read_json(journal)
+    current = read_json(state / "catalog-refresh.json")
+    pin = job["catalog_sha256"]
+    if len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+        raise ValueError("Invalid pending catalog snapshot")
+    projected = projected_snapshot()
+    if projected == pin:
+        verify_snapshot(root / "snapshots" / pin, pin)
+    if current != job["previous"]:
+        if projected == pin and all(current.get(k) == job[k] for k in
+                                    ("inputs_sha256", "catalog_sha256", "rails_projection_sha256")):
+            # The receipt is written last. Preserve its load time on restart.
+            journal.unlink()
+            return
+        raise ValueError("Publication changed during catalog commit")
+    if projected == current.get("catalog_sha256") and projected != pin:
+        if not all(path.is_file() for path in (root / "catalog-staged.jsonl", root / "catalog-staged.jsonl.gz",
+                                               state / "fixture-tombstones-staged.json")):
+            raise ValueError("Database reverted during file replacement")
+        journal.unlink()
+        return
+    if projected != pin:
+        raise ValueError("Pending catalog differs from the database")
+    finish_commit(root, job)
 
 
 def publish(root, *, wait=False, passage_catch_up=None, fingerprint_only=False):
@@ -282,6 +386,7 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
             with ExitStack() as probe:
                 if not publication_lock(locks if passage_catch_up is not None else probe, root, wait):
                     return
+                recover_commit(root)
                 if passage_catch_up is None and resume_passage_tail(root):
                     return
         began = monotonic()
@@ -290,22 +395,7 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         active = read_json(feed).get("active")
         prior_receipt = receipt.read_bytes() if receipt.is_file() else None
         if passage_catch_up is not None:
-            snapshot = read_json(root / "maintenance/catalog-refresh.json").get("catalog_sha256")
-            summary_path = root / "catalog-summary.json"
-            summary = read_json(coverage_path(root, snapshot)) if snapshot else {}
-            if not summary:
-                summary = read_json(summary_path)
-            if not snapshot or summary.get("catalog_revision") != snapshot:
-                raise ValueError("Publish the catalog normally before passage catch-up")
-            rails = SCRIPTS.parent.parent / "julia_packages"
-            stats = refresh_passages(root, root / "catalog.jsonl", rails, limit=passage_catch_up,
-                                     missing=passage_gaps(rails), current_only=True,
-                                     generation=summary.get("registry_refresh", {}).get("active_generation"))
-            if stats.get("attempts") == 0 and summary.get("passage_corpus", {}).get("catalog_revision") == snapshot:
-                return
-            summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
-            save_summary(root, snapshot, summary)
-            print(json.dumps(summary["passage_corpus"], sort_keys=True), flush=True)
+            catch_up_passages(root, passage_catch_up)
             return
         generation = root / "registry-current" / active if active else None
         census = generation / "registry.jsonl" if generation else root / "registry-v3.jsonl"
@@ -328,7 +418,7 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         profile = {}
         inputs = [census, downloads, queue, dependencies, labels, SCRIPTS / "compose_catalog.py", SCRIPTS / "binary_artifacts.py",
                   SCRIPTS / "runtime_projection.py", SCRIPTS / "census_full.py", *current_admission_paths(), DIAGNOSTICS,
-                  SCRIPTS / "artifact_platforms.jl", SCRIPTS / "catalog_snapshots.py",
+                  SCRIPTS / "artifact_platforms.jl", SCRIPTS / "catalog_snapshots.py", SCRIPTS / "catalog_release.py",
                   RECOVERED_REGISTRY_SOURCES, REGISTRY_ORIGIN_REVIEWS, FIXTURE_EXCLUSIONS, *STDLIB_INPUTS, *PROJECT_INPUTS,
                   DOCUMENTATION_INPUT, PUBLISHER_MANUALS, CITATION_INPUT, ADVISORY_INPUT, STDLIB_LABEL_INPUT, RELEASE_PURPOSE_INPUT,
                   AUTHORITY_INPUT, PROJECT_SCOPE_REVIEWS, SOURCE_RELATIONSHIPS, REVIEWED_SOURCE_HISTORY, SHARED_PURPOSE_REVIEWS,
@@ -428,9 +518,10 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         if fingerprint_only:
             print(inputs_digest, flush=True)
             return
-        if not publication_lock(locks, root, wait):
+        lock = publication_lock(locks, root, wait)
+        if not lock:
             return
-        if (active != read_json(feed).get("active") or
+        if ((root / "maintenance/catalog-commit.json").exists() or active != read_json(feed).get("active") or
                 prior_receipt != (receipt.read_bytes() if receipt.is_file() else None)):
             print("Catalog publication advanced during fingerprinting. Discarding the input scan.", flush=True)
             return True
@@ -441,8 +532,13 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         projection_changed = previous.get("rails_projection_sha256") != projection
         if previous.get("inputs_sha256") == inputs_digest:
             if projection_changed:
-                import_catalog(rails, catalog, dependencies, root / "maintenance/fixture-tombstones.json",
-                               snapshot=previous["catalog_sha256"])
+                pin = previous["catalog_sha256"]
+                folder = root / "snapshots" / pin
+                history = root / "maintenance/fixture-tombstones.json"
+                verify_snapshot(folder, pin)
+                check_projection_files(folder, catalog, history)
+                import_catalog(rails, catalog, dependencies, history,
+                               lock=lock, snapshot=previous["catalog_sha256"])
                 atomic_json(receipt, {**previous, "rails_projection_sha256": projection,
                                       "loaded_at": datetime.now(timezone.utc).isoformat()})
             else:
@@ -482,13 +578,13 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         counts = subprocess.check_output(compose, text=True)
         print(f"Catalog compose: {monotonic() - composing:.3f}s.", flush=True)
         publishing = monotonic()
-        archive = root / "catalog.jsonl.gz"
-        catalog_hash = compress(staged, staged_archive)
-        retain(staged_archive, root, prior_hash, registry_generation=generation,
-               tombstones=read_json(fixture_tombstones))
+        tombstones = json.loads(fixture_tombstones.read_bytes())
+        catalog_hash = compress(staged, staged_archive, tombstones=tombstones)
+        retain(staged_archive, root, prior_hash, registry_generation=generation, tombstones=tombstones)
         if catalog_hash == prior_hash and previous:
             if projection_changed:
-                import_catalog(rails, catalog, dependencies, fixture_tombstones, snapshot=catalog_hash)
+                check_projection_files(root / "snapshots" / catalog_hash, catalog, fixture_tombstones)
+                import_catalog(rails, catalog, dependencies, fixture_tombstones, lock=lock, snapshot=catalog_hash)
             else:
                 refresh_readmes(rails)
             if projection_changed:
@@ -504,25 +600,23 @@ def _publish(root, *, wait, passage_catch_up, fingerprint_only):
         atomic_json(coverage_path(root, catalog_hash), base_summary)
         delta_path = snapshot / "delta.jsonl.gz" if (
             delta and delta["from"] == prior_hash and previous and not projection_changed) else None
+        job = {"previous": previous, "catalog_sha256": catalog_hash, "registry_generation": active,
+               "inputs_sha256": inputs_digest, "rails_projection_sha256": projection, "counts": json.loads(counts),
+               "raw_sha256": digest(staged), "history_sha256": digest(fixture_tombstones)}
+        atomic_json(root / "maintenance/catalog-commit.json", job)
         importing = monotonic()
         import_catalog(rails, staged, dependencies, fixture_tombstones, delta_path,
-                       delta_sha256=delta["sha256"] if delta_path else None, snapshot=catalog_hash,
+                       lock=lock, delta_sha256=delta["sha256"] if delta_path else None, snapshot=catalog_hash,
                        delta_base=prior_hash if delta_path else None)
         imported = monotonic()
         print(f"Rails catalog import ({'delta' if delta_path else 'full'}): {imported - importing:.3f}s.", flush=True)
-        staged.replace(catalog)
-        staged_archive.replace(archive)
-        write_checksum(checksum, catalog_hash, archive.name)
-        atomic_json(root / "catalog-counts.json", json.loads(counts))
-        fixture_tombstones.replace(root / "maintenance/fixture-tombstones.json")
-        atomic_json(receipt, {"inputs_sha256": inputs_digest, "catalog_sha256": catalog_hash,
-                              "rails_projection_sha256": projection, "loaded_at": datetime.now(timezone.utc).isoformat()})
+        finish_commit(root, job)
         print("Updated the catalog, bulk export, and preview database.", flush=True)
         publish_coverage(root, catalog, rails, active, catalog_hash, base_summary=base_summary)
         print(f"Catalog publication and coverage: {monotonic() - publishing - (imported - importing):.3f}s.", flush=True)
 
 
-def import_catalog(rails, catalog, dependencies, fixture_tombstones, delta=None, *, delta_sha256=None, snapshot=None, delta_base=None):
+def import_catalog(rails, catalog, dependencies, fixture_tombstones, delta=None, *, lock, delta_sha256=None, snapshot=None, delta_base=None):
     env = dict(os.environ, JULIAPACKAGES_DEPENDENCIES=str(dependencies), JULIAPACKAGES_CATALOG=str(catalog),
                JULIAPACKAGES_FIXTURE_TOMBSTONES=str(fixture_tombstones))
     for key, value in (("JULIAPACKAGES_IMPORT_SNAPSHOT", snapshot), ("JULIAPACKAGES_IMPORT_BASE", delta_base)):
@@ -536,13 +630,56 @@ def import_catalog(rails, catalog, dependencies, fixture_tombstones, delta=None,
     env.pop("JULIAPACKAGES_CATALOG_DELTA_SHA256", None)
     if delta and delta_sha256:
         env["JULIAPACKAGES_CATALOG_DELTA_SHA256"] = delta_sha256
+    # Keep staged files locked if the publisher dies before Rails takes its database lock.
     subprocess.run(["/bin/sh", "-c", ". ./bin/dev_env.sh && exec bundle exec rails custom_seed:catalog_refresh"],
-                   env=env, cwd=rails, check=True)
+                   env=env, cwd=rails, check=True, pass_fds=(lock.fileno(),))
 
 
 def refresh_readmes(rails):
     subprocess.run(["/bin/sh", "-c", ". ./bin/dev_env.sh && exec bundle exec rails custom_seed:catalog_readmes"],
                    cwd=rails, check=True)
+
+
+def current_measurement(corpus, snapshot):
+    return corpus.get("catalog_revision") == snapshot and not corpus.get("refresh_status")
+
+
+def catch_up_passages(root, limit):
+    # The publication lock is held through import, coverage measurement and discovery.
+    maintenance = root / "maintenance"
+    journal = maintenance / "passage-catch-up.json"
+    publication = read_json(maintenance / "catalog-refresh.json")
+    snapshot = publication.get("catalog_sha256")
+    identity = {"snapshot": snapshot, "loaded_at": publication.get("loaded_at")}
+    summary = read_json(coverage_path(root, snapshot)) if snapshot else {}
+    summary = summary or read_json(root / "catalog-summary.json")
+    if not snapshot or summary.get("catalog_revision") != snapshot:
+        raise ValueError("Publish the catalog normally before passage catch-up")
+
+    rails = SCRIPTS.parent.parent / "julia_packages"
+    pending = read_json(journal)
+    if pending and pending.get("publication") == identity:
+        # A crash inside the importer can leave committed passages without a batch receipt.
+        stats = pending.get("batch", {"stage": "interrupted"})
+    else:
+        missing = passage_gaps(rails)
+        atomic_json(journal, {"publication": identity})
+        stats = refresh_passages(root, root / "catalog.jsonl", rails, limit=limit,
+                                 missing=missing, current_only=True,
+                                 generation=summary.get("registry_refresh", {}).get("active_generation"))
+        if stats.get("stage") != "complete":
+            journal.unlink()
+            raise RuntimeError(f"Passage catch-up incomplete: {stats['stage']}")
+        if stats.get("attempts") == 0 and current_measurement(summary.get("passage_corpus", {}), snapshot):
+            journal.unlink()
+            return
+        atomic_json(journal, {"publication": identity, "batch": stats})
+
+    summary["passage_corpus"] = measure_passages(rails, snapshot, stats)
+    save_summary(root, snapshot, summary)
+    prepare_discovery(root, rails, snapshot)
+    journal.unlink()
+    print(json.dumps(summary["passage_corpus"], sort_keys=True), flush=True)
 
 
 def publish_coverage(root, catalog, rails, generation, snapshot, *, base_summary=None):
@@ -565,22 +702,37 @@ def publish_coverage(root, catalog, rails, generation, snapshot, *, base_summary
     finally:
         summary = refresh_summary(root, catalog, generation, snapshot, stats, base_summary=base_summary)
     if stats.get("stage") == "complete":
-        record_daily_publication(root, snapshot, generation, summary)
-        atomic_json(cursor, {"after": page["through"]})
-        replay_search(root, rails, snapshot)
-        atomic_json(tail, {**identity, "state": "complete"})
+        if not current_measurement(summary.get("passage_corpus", {}), snapshot):
+            raise RuntimeError("Passage coverage measurement incomplete")
+        prepare_discovery(root, rails, snapshot)
+        pending = {**identity, "state": "search_pending", "through": page["through"],
+                   "publication": read_json(root / "maintenance/catalog-refresh.json")}
+        atomic_json(tail, pending)
+        finish_publication(root, rails, pending, summary)
     else:
         raise RuntimeError(f"Passage refresh incomplete: {stats['stage']}")
+
+
+def finish_publication(root, rails, pending, summary):
+    snapshot = pending["snapshot"]
+    generation = pending["registry_generation"]
+    maintenance = root / "maintenance"
+    replay_search(root, rails, snapshot)
+    record_daily_publication(root, snapshot, generation, summary)
+    atomic_json(maintenance / "passage-gap-cursor.json", {"after": pending["through"]})
+    (maintenance / "passage-catch-up.json").unlink(missing_ok=True)
+    atomic_json(maintenance / "passage-tail.json", {"snapshot": snapshot, "registry_generation": generation,
+                                                    "state": "complete"})
 
 
 def replay_search(root, rails, snapshot, *, port=3777):
     """Retry a failed or unavailable replay on the next publication pass."""
     publication = read_json(root / "maintenance/catalog-refresh.json")
-    identity = {key: publication.get(key) for key in ("loaded_at", "rails_projection_sha256")}
-    identity["snapshot"] = snapshot
+    corpus = read_json(coverage_path(root, snapshot)).get("passage_corpus") or {}
+    identity = replay_identity(publication, snapshot, corpus)
     receipt = root / "maintenance/search-replay.json"
     previous = read_json(receipt)
-    if previous.get("identity") == identity and previous.get("exit_code") == 0:
+    if valid_replay(previous, identity):
         return
     command = [sys.executable, rails / "bin/search_benchmark.py", "--port", str(port),
                "--snapshot", snapshot, "--minimum-task-hits", "7"]
@@ -593,14 +745,17 @@ def replay_search(root, rails, snapshot, *, port=3777):
     print(f"Catalog search replay exit {report['exit_code']}.", flush=True)
     result = {"identity": identity, **report, "observed_at": datetime.now(timezone.utc).isoformat()}
     retained = root / "snapshots" / snapshot
-    if report["exit_code"] == 0 and retained.is_dir():
+    if not valid_replay(result, identity):
+        atomic_json(receipt, result)
+        raise RuntimeError("Catalog search replay failed or returned incomplete results")
+    if retained.is_dir():
         atomic_json(retained / "search-replay.json", result)
     atomic_json(receipt, result)
 
 
 def resume_passage_tail(root):
     pending = read_json(root / "maintenance/passage-tail.json")
-    if pending.get("state") != "pending":
+    if pending.get("state") not in ("pending", "search_pending"):
         return False
     snapshot = read_json(root / "maintenance/catalog-refresh.json").get("catalog_sha256")
     generation = read_json(root / "maintenance/general-feed.json").get("active")
@@ -611,6 +766,13 @@ def resume_passage_tail(root):
     summary = read_json(coverage_path(root, snapshot))
     if summary.get("catalog_revision") != snapshot:
         raise ValueError("Pending passage tail has no matching published coverage")
+    if pending["state"] == "search_pending":
+        if pending["publication"] != read_json(root / "maintenance/catalog-refresh.json"):
+            return False
+        if not current_measurement(summary.get("passage_corpus", {}), snapshot):
+            raise ValueError("Pending search has no matching passage counts")
+        finish_publication(root, SCRIPTS.parent.parent / "julia_packages", pending, summary)
+        return True
     print(f"Resuming passage coverage for published catalog {snapshot}.", flush=True)
     publish_coverage(root, root / "catalog.jsonl", SCRIPTS.parent.parent / "julia_packages",
                      generation, snapshot, base_summary=summary)
@@ -630,11 +792,23 @@ def passage_gap_page(rails, after):
     ))
 
 
-def passage_task(rails, task):
+def prepare_discovery(root, rails, snapshot):
+    result = passage_task(rails, "prepare_discovery", JULIAPACKAGES_DISCOVERY_SNAPSHOT=snapshot,
+                          JULIAPACKAGES_DISCOVERY_ROOT=str(root))
+    publication = read_json(root / "maintenance/catalog-refresh.json")
+    if (publication.get("catalog_sha256") != snapshot or result.get("snapshot") != snapshot
+            or not result.get("loaded_at") or result["loaded_at"] != publication.get("loaded_at")):
+        raise ValueError("Discovery projection does not match the publication")
+    with (root / "snapshots" / snapshot / "explore-v1.json").open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != result.get("sha256"):
+            raise ValueError("Discovery projection checksum mismatch")
+
+
+def passage_task(rails, task, **variables):
     seconds = 180 if task == "passage_coverage" else 90
     options = os.environ.get("PGOPTIONS", "")
     # Bound reads on the server as well as the client so a timed-out task releases PostgreSQL I/O.
-    environment = dict(os.environ, PGOPTIONS=f"{options} -c statement_timeout={seconds * 1000}".strip())
+    environment = dict(os.environ, **variables, PGOPTIONS=f"{options} -c statement_timeout={seconds * 1000}".strip())
     return json.loads(subprocess.check_output(
         ["/bin/sh", "-c", '. ./bin/dev_env.sh && exec bundle exec rails "$1"', "rails", f"catalog:{task}"],
         cwd=rails, text=True, timeout=seconds + 60, env=environment,
@@ -680,7 +854,7 @@ def refresh_summary(root, catalog, generation, snapshot, stats=None, *, base_sum
                      and corpus.get("catalog_revision") == snapshot), {})
     try:
         publisher_import = (stats or {}).get("publisher_readme_batch", {}).get("import_receipt")
-        if previous and stats and stats.get("attempts") == 0 and not publisher_import:
+        if current_measurement(previous, snapshot) and stats and stats.get("attempts") == 0 and not publisher_import:
             summary["passage_corpus"] = previous
         else:
             summary["passage_corpus"] = measure_passages(rails, snapshot, stats)

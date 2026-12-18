@@ -443,9 +443,10 @@ def main():
     if bool(args.alternate) != bool(args.preflight) or (args.recheck and not args.name) or (args.alternate and args.alternate_round_robin):
         parser.error('Alternate admission requires preflight, and recheck requires explicit names')
     root = args.root.resolve()
-    if not root.is_relative_to(Path('${JULIAPACKAGES_DATA}')) or not Path('${DATA_VOLUME}').is_mount():
-        parser.error('Sandia Julia storage is required')
-    scheduled = args.scope == 'both' and args.fetch and not args.name and root == Path('${JULIAPACKAGES_DATA}')
+    data = Path(os.environ.get('JULIAPACKAGES_DATA', 'data')).resolve()
+    if not root.is_relative_to(data) or not data.is_dir():
+        parser.error('JULIAPACKAGES_DATA storage is required')
+    scheduled = args.scope == 'both' and args.fetch and not args.name and root == data
     if not scheduled:
         return run_census(args, root, cycle_started, scheduled=False)
     from census_campaign import campaign_lock, campaign_pending

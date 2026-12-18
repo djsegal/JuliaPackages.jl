@@ -23,6 +23,7 @@ from recover_release_trees import (
     archive_tree, git_object, open_archive, receipt_archive, receipt_archive_path, reviewed_large_size,
 )
 from registry_census import public_url
+from release_tags import accepted as accepted_release_tag, safe_tags
 from storage_guard import STOP_AT
 
 
@@ -105,8 +106,13 @@ def julia_line_starts(lines):
                 string = token
 
 
+def source_lines(text):
+    """Match Git file line numbers. Form feeds and Unicode separators stay inside a line."""
+    return [line.removesuffix("\r") for line in text.removesuffix("\n").split("\n")] if text else []
+
+
 def text_units(path, text, *, entrypoint=False):
-    lines = text.splitlines()
+    lines = source_lines(text)
     if path.endswith(".jl"):
         if entrypoint:
             for n, line in enumerate(lines[:100]):
@@ -344,6 +350,14 @@ def archive_passages(package, registration, proof, archive, retrieved, limit):
         source, archive_scope = directory, "verified_software_heritage_directory"
     if retrieved and proof.get("acquisition") == "assembled_public_git_objects":
         source = proof["source"]
+    # Keep independently verified archive links. Local-only receipts can also
+    # cite a publisher file when the catalog proves this exact package tree.
+    tag = accepted_release_tag(package, package.get("registered_release_tag"))
+    if (archive_scope != "exact_local_archive" or not tag or tag["registry"] != registry
+            or package.get("readme_source_conflict") or (package.get("source_authority") or {}).get("status") == "unresolved"
+            or not re.fullmatch(r"https://github.com/[\w.-]+/[\w.-]+", tag["repository"])
+            or source_key(bare_origin(registration)) != source_key(tag["repository"])):
+        tag = None
     units = []
     seen = set()
     deadline = monotonic() + ARCHIVE_SCAN_SECONDS
@@ -355,15 +369,21 @@ def archive_passages(package, registration, proof, archive, retrieved, limit):
         if path.lower().endswith(".md"):
             passages = chain(passages, prose_units(text))
         elif path.startswith("examples/"):
-            lines = text.splitlines()
+            lines = source_lines(text)
             passages = (("example", first, last, excerpt, None)
                         for first, last, excerpt in example_units(lines, 0, len(lines)))
         for kind, first, last, excerpt, symbol, *span in passages:
-            yield {"uuid": package["uuid"], "name": package["name"], "version": version,
+            row = {"uuid": package["uuid"], "name": package["name"], "version": version,
                    "registry": registry, "tree": tree, "commit": None, "blob": blob,
                    "path": path, "first_line": first, "last_line": last, "kind": kind, "symbol": symbol,
                    "excerpt": excerpt, "sha256": sha256(excerpt.encode()).hexdigest(), "source": source,
                    "source_scope": archive_scope, **(span[0] if span else {})}
+            if tag and not any(part in ("", ".", "..") for part in path.split("/")):
+                full_path = "/".join(filter(None, (tag["subdir"], path)))
+                link = f'{tag["repository"]}/blob/{tag["commit"]}/{quote(full_path, safe="/")}#L{first}-L{last}'
+                row.update(commit=tag["commit"], source=link, archive_source=source,
+                           subdir=tag["subdir"] or None, source_scope="exact_release_locator")
+            yield row
 
     def append(row):
         key = (row["kind"], row["sha256"])
@@ -468,6 +488,107 @@ def local_mirrors(root, url):
             yield repo
 
 
+def passage_commit(repo, url, name, version, subdir, tree):
+    """Link to a commit only when its package directory matches the registered tree."""
+    origin = git(repo, "config", "--local", "--get", "remote.origin.url").strip()
+    if origin.rstrip(b"/").removesuffix(b".git") != url.encode():
+        return None
+    tags = list(safe_tags({"name": name, "version": version}))
+    if name.endswith("_jll"):
+        build = "" if "+" in version else "+0"
+        tags.append(f"{name[:-4]}-v{version}{build}")
+    refs = [f"refs/tags/{tag}" for tag in tags if re.fullmatch(r"[\w.+/-]+", tag)]
+    if not refs:
+        return None
+    lines = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", *refs)
+    commits = set()
+    package_commits = set()
+    for line in lines.splitlines():
+        ref, oid = line.split()
+        if ref.decode("utf-8", "replace") not in refs:
+            continue
+        # Resolve the object once so a moving tag cannot change the linked commit.
+        commit = git(repo, "rev-parse", "--verify", oid.decode() + "^{commit}").decode().strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            continue
+        target = f"{commit}:{subdir}" if subdir else f"{commit}^{{tree}}"
+        if git(repo, "rev-parse", "--verify", target).strip() == tree.encode():
+            commits.add(commit)
+            # A repository-wide release may share a version with a nested package.
+            if subdir and ref.decode() not in (f"refs/tags/v{version}", f"refs/tags/{version}"):
+                package_commits.add(commit)
+    commits = package_commits or commits
+    return next(iter(commits)) if len(commits) == 1 else None
+
+
+def verified_itu_links(package, repo, passages):
+    """Prepare the reviewed 0.1.0 import only. Never infer ownership from a moving README."""
+    import tomllib
+
+    def require(ok):
+        if not ok:
+            raise ValueError("unverified ItuRPropagations release or passage")
+
+    origin = "https://github.com/HillaryKchao/ItuRPropagations.jl"
+    commit = "4cfe0e025eaffaea8f8999d57196ec94c4e2c30d"
+    tree = "eeb9a0866c4bb78123e8ab8e441e8133628f84f7"
+    registry = "23338594-aafe-5451-b93e-139f81909106"
+    identity = dict(name="ItuRPropagations", uuid="27e0793c-dcf3-4b51-9682-e1c9838db8f8", version="0.1.0")
+    version, reg = selected_release(package)
+    require(reg and reg["registry"]["uuid"] == registry and not reg.get("subdir")
+            and version == identity["version"] and reg["versions"][version]["git-tree-sha1"] == tree
+            and reg["repository"].removesuffix(".git") == origin)
+    conflict = package.get("readme_source_conflict") or {}
+    require(conflict.get("status") == "different_publisher_uuid" and conflict.get("readme_disposition") == "checked_release")
+    require(all(package[k] == reg[k] == identity[k] for k in ("name", "uuid")))
+    require(git(repo, "config", "--local", "--get", "remote.origin.url").strip().removesuffix(b".git") == origin.encode())
+    require(git(repo, "rev-parse", "--verify", commit + "^{tree}").strip() == tree.encode())
+    proof = dict(identity, registry=registry, repository=origin, tree=tree, commit=commit,
+                 verification="exact_bare_git_tree", source=f"{origin}/tree/{commit}")
+    matches = [p for p in package.get("bare_release_fields", ()) if proof.items() <= p.items() and not p.get("subdir")]
+    require(len(matches) == 1)
+    project = git(repo, "cat-file", "blob", commit + ":Project.toml")
+    require(git_object(b"blob", project).hex() == matches[0]["project"]["blob"]
+            == conflict.get("release_identity", {}).get("project", {}).get("blob"))
+    require(identity.items() <= tomllib.loads(project.decode()).items())
+
+    require(len(passages) == 123)
+    checked, seen, result = {}, set(), []
+    for row in passages:
+        require(dict(identity, tree=tree, registry=registry).items() <= row.items() and not row.get("subdir"))
+        path = row["path"]
+        require(all(part not in ("", ".", "..") for part in path.split("/")))
+        if path not in checked:
+            entry = git(repo, "ls-tree", "-z", commit, "--", path)
+            body = git(repo, "cat-file", "blob", commit + ":" + path)
+            oid = git_object(b"blob", body).hex()
+            require(entry in [f"{mode} blob {oid}\t{path}\0".encode() for mode in ("100644", "100755")])
+            text = body.decode()
+            units = text_units(path, text, entrypoint=path == "src/ItuRPropagations.jl")
+            if path.lower().endswith(".md"):
+                units = chain(units, prose_units(text))
+            checked[path] = oid, list(units)
+        oid, units = checked[path]
+        a, b = row["first_line"], row["last_line"]
+        require(type(a) is int and type(b) is int and 1 <= a <= b)
+        require(oid == row["blob"] and sha256(row["excerpt"].encode()).hexdigest() == row["sha256"])
+        span = {k: row[k] for k in ("start_byte", "end_byte") if k in row}
+        unit = (row["kind"], a, b, row["excerpt"], row["symbol"])
+        require(any(tuple(u[:5]) == unit and (u[5] if len(u) > 5 else {}) == span for u in units))
+        key = (oid, path, row["kind"], a, b, tuple(span.items()))
+        require(key not in seen)
+        seen.add(key)
+        link = f"{origin}/blob/{commit}/{quote(path, safe='/')}#L{a}-L{b}"
+        if row.get("source") or row.get("commit"):
+            require(row.get("commit") == commit and row.get("source") == link)
+            result.append(row)
+        else:
+            require(row["source_scope"] == "exact_bare_tree")
+            result.append(dict(row, source=link, commit=commit, source_scope="exact_release_locator",
+                               source_observation="exact_bare_tree"))
+    return result
+
+
 def extract(root, package, checkout_cache, *, expanded=False):
     version, registration = selected_release(package)
     if not registration:
@@ -487,13 +608,7 @@ def extract(root, package, checkout_cache, *, expanded=False):
     else:
         return status, []
     subdir = registration.get("subdir")
-    commit = None
-    for tag in (f"v{version}", str(version)):
-        ref = f"refs/tags/{tag}"
-        at_tree = git(repo, "rev-parse", "--verify", f"{ref}:{subdir}" if subdir else f"{ref}^{{tree}}")
-        if at_tree.decode().strip() == tree:
-            commit = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
-            break
+    commit = passage_commit(repo, url, package["name"], version, subdir, tree)
     units = []
     seen = set()
     files = {}

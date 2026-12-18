@@ -14,7 +14,7 @@ import time
 
 
 from confirm_forges import archive_origins
-from discover import BoundaryRefresh, coverage, github_search, repository_page_counts, repository_query
+from discover import BoundaryRefresh, coverage, github_search, missing_page_numbers, repository_page_counts, repository_query
 from mirror_activity import main as refresh_activity
 from refresh_catalog import refresh_sources
 
@@ -63,7 +63,8 @@ def reconcile_repository_partition(cache, state):
         first = cache / f"{path.stem}-1.json"
         last = cache / f"{path.stem}-{row['expected_pages']}.json"
         retained = min((page.stat().st_mtime if page.is_file() else 0) for page in (first, last))
-        previous = max(retained, prior.get("verified_at", 0))
+        missing = missing_page_numbers(cache, path.stem, row["expected_pages"])
+        previous = 0 if missing else max(retained, prior.get("verified_at", 0))
         if previous + BoundaryRefresh.age <= now and prior.get("retry_after", 0) <= now:
             candidates.append((previous, path.stem, match, receipt, prior))
     if not candidates:
@@ -103,8 +104,8 @@ def main():
     parser.add_argument("data_root", type=Path)
     args = parser.parse_args()
     root = args.data_root
-    if not Path("${DATA_VOLUME}").is_mount() or shutil.disk_usage(root).free < 52_000_000_000:
-        print("Waiting for Sandia disk headroom.")
+    if not root.is_dir() or shutil.disk_usage(root).free < 52_000_000_000:
+        print("Waiting for data disk headroom.")
         return
     scripts = Path(__file__).resolve().parent
     # The independent catalog refresh publishes retained discovery evidence.

@@ -90,16 +90,16 @@ def verify_policy(prefix, source, job, sibling, environment):
         raise RuntimeError("Sandbox wrote outside its private directory")
 
 
-def stage_archive(archive, target, digest, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False, allow_bzip2=False):
+def stage_archive(archive, target, digest, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False, artifact_codecs=False):
     with archive.open("rb") as stream:
         body = stream.read(limit + 1)
     if len(body) > limit or sha256(body).hexdigest() != digest or (
-            not tree_verified and archive_tree(body, allow_bzip2=allow_bzip2) != tree):
+            not tree_verified and archive_tree(body, artifact_codecs=artifact_codecs) != tree):
         raise ValueError(f"{archive.name}: exact archive bytes or tree unavailable")
     target.mkdir(parents=True)
     target = target.resolve()
     links = []
-    with open_archive(body, allow_bzip2=allow_bzip2) as stream:
+    with open_archive(body, artifact_codecs=artifact_codecs) as stream:
         for member in stream:
             path = target / member.name
             if member.isdir():

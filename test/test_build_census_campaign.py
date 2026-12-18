@@ -283,6 +283,44 @@ class CensusCampaignTest(TestCase):
         self.assertFalse(campaign.needs_resolver_retry({**first, 'campaign_queue': 'heavy'}))
         self.assertFalse(campaign.needs_resolver_retry({**first, 'status': 'resolver_timeout'}))
 
+    def test_prior_generation_tier1_and_tier2_resolver_timeouts_promote_once_to_heavy_while_tier3_preserved(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            t1_row, t2_row, t3_row = request(0), request(1), request(2)
+            (root / 'downloads.json').write_text(json.dumps({
+                'start': '2026-11-16', 'end': '2026-12-15',
+                'counts': {t1_row['uuid']: 150, t2_row['uuid']: 12, t3_row['uuid']: 0},
+            }))
+            directory = root / campaign.CAMPAIGN
+            work = directory / 'older-generation/attempts/normal-timeout'
+            work.mkdir(parents=True)
+            seal(work, [t1_row, t2_row, t3_row],
+                 {'status': 'resolver_job_error', 'resolver': {'status': 'timeout'},
+                  'registry_generation': 'older-generation'})
+            campaign.publish_receipt(work)
+
+            with patch.multiple(campaign, receipt_paths=lambda _: [], all_receipt_paths=lambda _: []):
+                heavy = set()
+                ledger = campaign.TierLedger(root, 'active-generation', [t1_row, t2_row, t3_row], heavy)
+                k1, k2, k3 = map(campaign.coordinate, (t1_row, t2_row, t3_row))
+                self.assertEqual(set(ledger.requeued), {k1, k2})
+                self.assertTrue({k1, k2}.issubset(heavy))
+                self.assertNotIn(k3, ledger.requeued)
+                self.assertEqual(ledger.builds[k3][campaign.tiers.MACOS], 'resolver_job_error')
+
+                # Once retried in heavy queue, it must never requeue again even if it times out.
+                retry_work = directory / 'active-generation/attempts/heavy-attempt'
+                retry_work.mkdir(parents=True)
+                seal(retry_work, [t1_row],
+                     {'status': 'resolver_job_error', 'resolver': {'status': 'timeout'},
+                      'campaign_queue': 'heavy', 'registry_generation': 'active-generation'})
+                campaign.publish_receipt(retry_work)
+
+                heavy_after = set()
+                ledger_after = campaign.TierLedger(root, 'active-generation', [t1_row, t2_row, t3_row], heavy_after)
+                self.assertEqual(set(ledger_after.requeued), {k2})
+                self.assertEqual(ledger_after.builds[k1][campaign.tiers.MACOS], 'resolver_job_error')
+
     def test_machine_and_capsule_slot_limits(self):
         with patch.object(campaign, 'julia_count') as count:
             for foreign, inflight, available in [(0, 0, 2), (1, 0, 1), (2, 0, 0),
@@ -468,7 +506,8 @@ class CensusCampaignTest(TestCase):
 
             def read(row, index):
                 bucket = campaign.sha256(row["uuid"].encode()).hexdigest()[:2]
-                path = directory / "packages" / f"{bucket}.json"
+                path = next(p for p in (directory / "packages").glob(f"{bucket}*.json")
+                            if campaign.sha256(p.read_bytes()).hexdigest() == index[bucket])
                 body = path.read_bytes()
                 self.assertEqual(campaign.sha256(body).hexdigest(), index[bucket])
                 return json.loads(body)[0], path.stat().st_ino
@@ -481,9 +520,35 @@ class CensusCampaignTest(TestCase):
             key = campaign.coordinate(rows[0])
             policy.record(key, campaign.tiers.MACOS, dict(status="verified", registry_generation="old",
                                                         receipt_sha256="a" * 64))
+            original = campaign.atomic_text
+            def interrupted(path, text):
+                if path.name == "latest.json":
+                    raise OSError("publication interrupted")
+                original(path, text)
+            with patch.object(campaign, "atomic_text", interrupted), self.assertRaises(OSError):
+                publish()
+            self.assertEqual(read(rows[0], index)[0]["status"], "pending")
             updated = publish()
             self.assertNotEqual(updated, index)
             verified, _ = read(rows[0], updated)
             self.assertEqual(verified["receipt_sha256"], "a" * 64)
             self.assertEqual(verified["observed_generation"], "old")
             self.assertEqual(read(rows[1], updated), (skipped, inode))
+
+            linux = campaign.tiers.ANVIL
+            policy.states.setdefault(key, {})[linux] = dict(dependent={"uuid": "2"},
+                dependent_receipt_sha256="b" * 64, manifest_sha256="c" * 64)
+            policy.dirty.add(campaign.sha256(rows[0]["uuid"].encode()).hexdigest()[:2])
+            mixed, _ = read(rows[0], publish())
+            secondary, = mixed.pop("other_platforms")
+            self.assertEqual(mixed, verified)
+            self.assertEqual(secondary, dict(platform=linux, status=campaign.tiers.EXERCISED,
+                dependent_uuid="2", receipt_sha256="b" * 64, manifest_sha256="c" * 64))
+
+            policy.record(key, linux, dict(status="load_worker_exit", registry_generation="new",
+                                           receipt_sha256="d" * 64))
+            dual, _ = read(rows[0], publish())
+            secondary, = dual.pop("other_platforms")
+            self.assertEqual(dual, verified)
+            self.assertEqual(secondary, dict(platform=linux, status="load_worker_exit",
+                reason="load_worker_exit", observed_generation="new", receipt_sha256="d" * 64))

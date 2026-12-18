@@ -1,5 +1,4 @@
 using JSON
-using Markdown
 
 length(ARGS) == 2 || error("Usage: render_readmes.jl CACHE OUTPUT")
 cache, output = ARGS
@@ -12,7 +11,7 @@ open(partial, "w") do stream
         endswith(evidence["source"], "/README.md") || continue
         text = evidence["text"]
         repository = first(split(evidence["source"], "/blob/"; limit=2))
-        html = sprint(show, MIME("text/html"), Markdown.parse(text))
+        html = read(pipeline(`pandoc --sandbox --from=gfm --to=html5 --wrap=none`; stdin=IOBuffer(text)), String)
         JSON.print(stream, Dict("repository" => repository, "source_url" => evidence["source"],
                                 "revision" => evidence["oid"], "html" => html, "text" => text))
         println(stream)

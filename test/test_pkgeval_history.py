@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from catalog_snapshots import retain
 from pkgeval_feed import GENERAL, SNAPSHOT_HISTORY, load_snapshot_history, restore_historical_results
@@ -36,6 +37,7 @@ class PkgEvalHistoryTest(unittest.TestCase):
         self.assertEqual(package["pkgeval"], current)
 
     def test_retained_projection_and_legacy_snapshot_have_identical_history(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         observation = {"uuid": UUID, "registry": GENERAL, "version": "1.0.0", "tree": TREE,
                        "status": "test", "run": "daily-2026-12-11"}
         package = {"uuid": UUID, "name": "Example", "pkgeval": observation}

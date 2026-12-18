@@ -25,7 +25,7 @@ Run the scripts in `bin/` with the development environment sourced. Python 3.11 
 
 Run `julia --project test/runtests.jl` from the checkout after instantiation.
 
-Run `github_readmes.py` to cache revision-pinned public README evidence. The `render_readmes.jl` script renders Markdown through Julia's standard library for the Rails import.
+Run `github_readmes.py` to cache revision-pinned public README evidence. The `render_readmes.jl` script requires Pandoc with sandbox support on PATH. It reads GitHub Flavored Markdown from standard input so reference links and embedded HTML survive the import. Treat the generated HTML as untrusted. Always use the Rails README sanitizer before display.
 
 ## Build and mirror measurements
 

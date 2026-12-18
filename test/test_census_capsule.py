@@ -14,6 +14,59 @@ from census_capsule import (BuildPaused, CapsuleRun, HEAVY_RESOLVER_TIMEOUT, Jul
 
 
 class CensusCapsuleTest(TestCase):
+    def test_full_registry_uses_only_unique_version_authority(self):
+        from census_capsule import CURRENT_FULL_REGISTRY_SCOPE, RegistryOverlap, spec
+
+        runner = CapsuleRun.__new__(CapsuleRun)
+        runner.full_registry = True
+        runner.production = {"scope": CURRENT_FULL_REGISTRY_SCOPE}
+        runner.shipped = Path(".")
+        runner.packed = False
+        first, second = Path("first"), Path("second")
+        runner.registries = {first: "a" * 64, second: "b" * 64}
+        tree = "a" * 40
+        entry = {"uuid": "id", "name": "A", "version": "1.0.0+1", "git-tree-sha1": tree}
+        tables = {}
+        for registry, version in [(first, "1.0.0+1"), (second, "1.0.0+2")]:
+            tables[registry, "Registry.toml"] = {"packages": {"id": {"path": "A"}}}
+            tables[registry, "A/Package.toml"] = {"name": "A", "uuid": "id"}
+            tables[registry, "A/Versions.toml"] = {version: {"git-tree-sha1": tree}}
+        runner.registry_table = lambda reg, path: tables[reg, path]
+        with self.assertRaises(RegistryOverlap):
+            runner.index_origins(False)
+        with patch("census_capsule.manifest_entries", return_value=[entry]):
+            for order in (runner.registries, dict(reversed(runner.registries.items()))):
+                runner.registries = order
+                runner.index_origins(True)
+                self.assertNotIn("id", runner.origins)
+                self.assertEqual(runner.prove_manifest(None, spec(entry))[2][0]["registry"], "first")
+                other = dict(entry, version="1.0.0+2")
+                self.assertEqual(runner.source_origin(other), (second, "A"))
+                self.assertEqual(runner.source_origin(entry), (first, "A"))
+            runner.full_registry = False
+            with self.assertRaises(RegistryOverlap):
+                runner.prove_manifest(None, spec(entry))
+            runner.full_registry = True
+            runner.production = {"scope": "other"}
+            with self.assertRaises(RegistryOverlap):
+                runner.prove_manifest(None, spec(entry))
+            runner.production = {"scope": CURRENT_FULL_REGISTRY_SCOPE}
+            for key, release in [("1.0.0+1", {"git-tree-sha1": tree}),
+                                 ("1.0.0+1", {"git-tree-sha1": "b" * 40, "yanked": True}),
+                                 ("v1.0.0+1", {"git-tree-sha1": tree}),
+                                 ("1.0.0+01", {"git-tree-sha1": tree})]:
+                tables[second, "A/Versions.toml"] = {key: release}
+                with self.assertRaises(RegistryOverlap):
+                    runner.prove_manifest(None, spec(entry))
+            tables[second, "A/Versions.toml"] = {}
+            for release in [{"git-tree-sha1": "b" * 40}, {"git-tree-sha1": tree, "yanked": True}]:
+                tables[first, "A/Versions.toml"]["1.0.0+1"] = release
+                with self.assertRaisesRegex(ValueError, "non-yanked"):
+                    runner.prove_manifest(None, spec(entry))
+            tables[first, "A/Package.toml"]["uuid"] = "other"
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                runner.prove_manifest(None, spec(entry))
+
     def test_exact_archive_then_mirror_before_network_for_sources_only(self):
         from census_capsule import Unsupported
 
@@ -35,7 +88,7 @@ class CensusCapsuleTest(TestCase):
                 runner.allow_fetch = False
                 with self.assertRaises(Unsupported):
                     runner.archive(tree, "url", "b" * 64, source_uuid="uuid")
-                mirror.assert_called_once_with("uuid", tree)
+                mirror.assert_called_once_with("uuid", tree, None)
 
     def test_prior_archives_require_regular_files_and_matching_bytes_and_tree(self):
         import gzip
@@ -140,6 +193,22 @@ class CensusCapsuleTest(TestCase):
 
     def test_pinned_bzip2_artifact_preserves_wire_digest_tree_and_size_limits(self):
         import bz2
+        self.check_artifact_codec(bz2.compress, "bz2", "invalid_bzip2_archive")
+
+    def test_pinned_xz_artifact(self):
+        import lzma
+        from recover_release_trees import archive_payload
+
+        self.check_artifact_codec(lzma.compress, "xz", "invalid_xz_archive")
+        packed = lzma.compress(b"contents")
+        for bad in (packed + packed, packed + b"trailing", packed[:-1] + b"!"):
+            with self.assertRaisesRegex(ValueError, "invalid_xz_archive"):
+                archive_payload(bad, artifact_codecs=True)
+        with patch("recover_release_trees.XZ_MEMORY_LIMIT", 1024):
+            with self.assertRaisesRegex(ValueError, "invalid_xz_archive"):
+                archive_payload(packed, artifact_codecs=True)
+
+    def check_artifact_codec(self, compress, suffix, invalid):
         from hashlib import sha256
         import io
         import tarfile
@@ -151,14 +220,14 @@ class CensusCapsuleTest(TestCase):
             item.size = 4
             archive.addfile(item, io.BytesIO(b"data"))
         payload = raw.getvalue()
-        packed = bz2.compress(payload)
+        packed = compress(payload)
         with self.assertRaises(OSError):
             archive_payload(packed)
-        with self.assertRaisesRegex(ValueError, "invalid_bzip2_archive"):
-            archive_payload(packed[:-8], allow_bzip2=True)
+        with self.assertRaisesRegex(ValueError, invalid):
+            archive_payload(packed[:-8], artifact_codecs=True)
         checksum = sha256(packed).hexdigest()
         tree = tar_tree(payload)
-        url = "https://github.com/example/example/releases/download/v1/example.tar.bz2"
+        url = f"https://github.com/example/example/releases/download/v1/example.tar.{suffix}"
         with TemporaryDirectory() as work:
             runner = CapsuleRun.__new__(CapsuleRun)
             runner.root = Path(work)
@@ -185,6 +254,7 @@ class CensusCapsuleTest(TestCase):
                 self.assertEqual((runner.sealed / "artifacts" / tree / "lib/example").read_bytes(), b"data")
                 runner.allow_fetch = False
                 path, actual, source = runner.archive(tree, url, checksum)
+                self.assertEqual(path.name, f"{tree}.tar.{suffix}")
                 self.assertEqual((path.read_bytes(), actual, source), (packed, checksum, "verified_local_archive"))
 
     def test_publisher_worker_uses_pkg_test_warning_flags_and_working_directory(self):
@@ -449,3 +519,154 @@ class CensusCapsuleTest(TestCase):
         self.assertNotEqual(load(CENSUS_CAPSULE_BUDGETS=json.dumps(partial))[0], 0)
         worker = (Path(__file__).parents[1] / 'scripts/anvil/worker.sh').read_text()
         self.assertIn('CENSUS_CAPSULE_BUDGETS=$(cat scripts/anvil/budgets.json)', worker)
+
+    def test_bundled_stdlib_provenance_distinguishes_registry_source_and_genuine_mismatches(self):
+        import tempfile
+        import census_capsule as cc
+        import census_campaign as camp
+
+        # 1. Bundled stdlib with missing tree_hash and matching version (e.g., Downloads 1.7.0)
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / 'run-match'
+            job.mkdir()
+            req = ('Downloads', 'f43a241f-c20a-4ad4-852c-f6b1247861c6', '1.7.0',
+                   'ca3091aba677e7d100eaccf8fefedac66418aa5b')
+            (job / 'bundled-stdlib.toml').write_text(
+                'kind = "bundled_stdlib_runtime"\n'
+                'name = "Downloads"\n'
+                'uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"\n'
+                'requested_version = "1.7.0"\n'
+                'requested_tree = "ca3091aba677e7d100eaccf8fefedac66418aa5b"\n'
+                'bundled_name = "Downloads"\n'
+                'bundled_version = "1.7.0"\n'
+                'bundled_tree_hash_present = false\n'
+                'julia_version = "1.13.5"\n'
+                f'julia_revision = "{cc.REVISION}"\n'
+                'registry_source_proven = false\n'
+            )
+            report = {'request': {'name': req[0], 'uuid': req[1], 'version': req[2], 'tree': req[3]}}
+            cc.classify_resolver_failure(job, req, report)
+            self.assertEqual(report['status'], 'unsupported')
+            self.assertEqual(report['reason_code'], 'bundled_stdlib_no_tree_hash')
+            self.assertNotEqual(report['status'], 'verified')
+            prov = report['stdlib_provenance']
+            self.assertFalse(prov['registry_source_proven'])
+            self.assertIsNone(prov['bundled_runtime']['tree_hash'])
+            self.assertTrue(prov['bundled_runtime']['version_matches_request'])
+            self.assertEqual(prov['registry_source']['tree'], req[3])
+            self.assertEqual(prov['bundled_runtime']['julia_revision'], cc.REVISION)
+            # In coverage mode, unsupported -> coverage_gap and is not retried as a missing coverage retry.
+            cov = dict(report, status='coverage_gap')
+            self.assertFalse(camp.needs_coverage_retry(cov))
+
+        # 2. Bundled stdlib with missing tree_hash and DIFFERENT version (e.g., Tar 1.9.2 vs bundled 1.10.0)
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / 'run-verdiff'
+            job.mkdir()
+            req = ('Tar', 'a4e569a6-e804-4fa4-b0f3-eef7a1d5b13e', '1.9.2',
+                   'f8d7ba38f13482269a9c61edbdb0f232b6026e51')
+            (job / 'bundled-stdlib.toml').write_text(
+                'kind = "bundled_stdlib_runtime"\n'
+                'name = "Tar"\n'
+                'uuid = "a4e569a6-e804-4fa4-b0f3-eef7a1d5b13e"\n'
+                'requested_version = "1.9.2"\n'
+                'requested_tree = "f8d7ba38f13482269a9c61edbdb0f232b6026e51"\n'
+                'bundled_name = "Tar"\n'
+                'bundled_version = "1.10.0"\n'
+                'bundled_tree_hash_present = false\n'
+                'julia_version = "1.13.5"\n'
+                f'julia_revision = "{cc.REVISION}"\n'
+                'registry_source_proven = false\n'
+            )
+            report = {'request': {'name': req[0], 'uuid': req[1], 'version': req[2], 'tree': req[3]}}
+            cc.classify_resolver_failure(job, req, report)
+            self.assertEqual(report['status'], 'unsupported')
+            self.assertEqual(report['reason_code'], 'bundled_stdlib_version_mismatch')
+            prov = report['stdlib_provenance']
+            self.assertFalse(prov['registry_source_proven'])
+            self.assertFalse(prov['bundled_runtime']['version_matches_request'])
+            self.assertEqual(prov['registry_source']['version'], '1.9.2')
+            self.assertEqual(prov['bundled_runtime']['version'], '1.10.0')
+
+        # 3. Genuine resolved tree mismatch on non-stdlib AND on upgradable stdlib (non-null wrong tree)
+        for is_stdlib in (False, True):
+            with tempfile.TemporaryDirectory() as directory:
+                job = Path(directory) / f'run-mismatch-{is_stdlib}'
+                job.mkdir()
+                req = ('Example', '7876af07-990d-54b4-ab0e-23690620f79a', '0.5.5', '1' * 40)
+                (job / 'resolved-tree-mismatch.toml').write_text(
+                    'kind = "resolved_tree_mismatch"\n'
+                    'name = "Example"\n'
+                    'uuid = "7876af07-990d-54b4-ab0e-23690620f79a"\n'
+                    'requested_version = "0.5.5"\n'
+                    f'requested_tree = "{"1" * 40}"\n'
+                    'resolved_name = "Example"\n'
+                    'resolved_version = "0.5.5"\n'
+                    f'resolved_tree = "{"2" * 40}"\n'
+                    f'is_stdlib = {"true" if is_stdlib else "false"}\n'
+                )
+                report = {'request': {'name': req[0], 'uuid': req[1], 'version': req[2], 'tree': req[3]}}
+                cc.classify_resolver_failure(job, req, report)
+                self.assertEqual(report['status'], 'source_or_manifest_proof_failed')
+                self.assertEqual(report['reason_code'], 'resolved_tree_mismatch')
+                self.assertNotIn('stdlib_provenance', report)
+                self.assertEqual(report['tree_mismatch']['resolved_tree'], '2' * 40)
+                self.assertEqual(report['tree_mismatch']['is_stdlib'], is_stdlib)
+
+        # 4. Tampered provenance (claiming proven=true, wrong tree, or symlink) must fail closed
+        for case, payload in (
+            ('proven_true', 'registry_source_proven = true'),
+            ('has_tree', 'bundled_tree_hash_present = true'),
+            ('wrong_tree', 'requested_tree = "' + 'f' * 40 + '"'),
+            ('symlink', None),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                job = Path(directory) / f'run-bad-{case}'
+                job.mkdir()
+                req = ('SHA', 'ea8e919c-243c-51af-8825-aaa63cd721ce', '0.7.0',
+                       '8281f355957722c67a3b13e19cbdea004a4ad457')
+                target = job / 'bundled-stdlib.toml'
+                if case == 'symlink':
+                    real = Path(directory) / 'outside.toml'
+                    real.write_text('kind = "bundled_stdlib_runtime"\n')
+                    target.symlink_to(real)
+                else:
+                    body = (
+                        'kind = "bundled_stdlib_runtime"\n'
+                        'name = "SHA"\n'
+                        'uuid = "ea8e919c-243c-51af-8825-aaa63cd721ce"\n'
+                        'requested_version = "0.7.0"\n'
+                        'requested_tree = "8281f355957722c67a3b13e19cbdea004a4ad457"\n'
+                        'bundled_name = "SHA"\n'
+                        'bundled_version = "1.0.0"\n'
+                        'bundled_tree_hash_present = false\n'
+                        'julia_version = "1.13.5"\n'
+                        f'julia_revision = "{cc.REVISION}"\n'
+                        'registry_source_proven = false\n'
+                    )
+                    key = payload.split('=')[0].strip()
+                    lines = [payload if l.startswith(key + ' ') else l for l in body.splitlines()]
+                    target.write_text('\n'.join(lines) + '\n')
+                report = {'request': {'name': req[0], 'uuid': req[1], 'version': req[2], 'tree': req[3]}}
+                cc.classify_resolver_failure(job, req, report)
+                self.assertEqual(report['status'], 'source_or_manifest_proof_failed', case)
+                self.assertEqual(report['reason_code'], 'invalid_stdlib_provenance', case)
+                self.assertNotIn('stdlib_provenance', report, case)
+
+        # 5. Non-stdlib missing tree_hash still uses unsupported-dependency.txt unchanged
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / 'run-nonstdlib'
+            job.mkdir()
+            req = ('PkgA', '11111111-1111-1111-1111-111111111111', '1.0.0', 'a' * 40)
+            (job / 'unsupported-dependency.txt').write_text('LocalDep 22222222-2222-2222-2222-222222222222')
+            report = {'request': {'name': req[0], 'uuid': req[1], 'version': req[2], 'tree': req[3]}}
+            cc.classify_resolver_failure(job, req, report)
+            self.assertEqual(report['status'], 'unsupported')
+            self.assertEqual(report['reason'], 'dependency: LocalDep 22222222-2222-2222-2222-222222222222')
+
+        # 6. Verify bin/census_capsule.jl preserves strict tree assertion and stdlib provenance emission
+        jl = (Path(__file__).parents[1] / 'bin/census_capsule.jl').read_text()
+        self.assertIn('@assert string(chosen.tree_hash) == tree "resolved tree mismatch"', jl)
+        self.assertIn('bundled-stdlib.toml', jl)
+        self.assertIn('resolved-tree-mismatch.toml', jl)
+        self.assertIn('"registry_source_proven" => false', jl)

@@ -234,6 +234,49 @@ def linux_producer(root, work, plan, shard, fence):
     return receipt
 
 
+DIAGNOSTIC_LOG_LIMIT = 64 * 1024
+
+
+def _persist_diagnostic_log(work, source, destination, relative):
+    if source.is_symlink() or not source.is_file():
+        return None
+    resolved = source.resolve()
+    if not resolved.is_relative_to(work):
+        return None
+    raw = resolved.read_bytes()
+    truncated = len(raw) > DIAGNOSTIC_LOG_LIMIT
+    if truncated:
+        prefix = f"[truncated to last {DIAGNOSTIC_LOG_LIMIT} bytes]\n".encode()
+        raw = prefix + raw[-DIAGNOSTIC_LOG_LIMIT:]
+    target = destination / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw)
+    return {"path": str(relative), "sha256": capsule.digest(target), "bytes": len(raw), "truncated": truncated}
+
+
+def _collect_failure_diagnostics(work, destination, receipt):
+    non_verified = [row for row in receipt["results"] if row.get("status") != "verified"]
+    if not non_verified:
+        return
+    shared_logs = []
+    for candidate in sorted((work / "resolver").glob("*.log")) + [work / "fence/isolation.log"]:
+        if candidate.is_file() and not candidate.is_symlink():
+            rel = Path("diagnostics") / candidate.relative_to(work)
+            if entry := _persist_diagnostic_log(work, candidate, destination, rel):
+                shared_logs.append(entry)
+    for row in non_verified:
+        entries = list(shared_logs)
+        if job_name := row.get("job"):
+            job_dir = work / job_name
+            if job_dir.is_dir() and not job_dir.is_symlink() and job_dir.resolve().is_relative_to(work):
+                for candidate in sorted(job_dir.glob("*.log")):
+                    rel = Path(job_name) / candidate.name
+                    if entry := _persist_diagnostic_log(work, candidate, destination, rel):
+                        entries.append(entry)
+        if entries:
+            row["diagnostic_logs"] = entries
+
+
 def execute(root, plan, index, output, producer, *, repetitions=1):
     if repetitions not in (1, 2):
         raise ValueError("Expected one production run or two fixture runs")
@@ -267,6 +310,7 @@ def execute(root, plan, index, output, producer, *, repetitions=1):
                     target = destination / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(manifest, target)
+                _collect_failure_diagnostics(work, destination, receipt)
                 write(destination / "receipt.json", receipt)
 
 

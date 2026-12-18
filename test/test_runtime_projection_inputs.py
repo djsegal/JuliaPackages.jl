@@ -121,6 +121,7 @@ class RuntimeProjectionInputsTest(unittest.TestCase):
                 self.assertEqual({}, observations(root, generation))
 
     def test_matched_warm_imports_reach_global_and_package_feeds(self):
+        self.enterContext(patch("shutil.disk_usage")).return_value.free = 100_000_000_000
         import gzip
         from catalog_snapshots import retain
         from runtime_projection import execution_key, execution_observations, WARM_FLAGS
@@ -169,7 +170,7 @@ class RuntimeProjectionInputsTest(unittest.TestCase):
             _, old = project(10, [95, 100, 105])
             path, new = project(11, [115, 120, 125])
             package = dict(uuid=request["uuid"], name="Fixture", runtime_observations=[new, old], registrations=[
-                {"registry": {"uuid": GENERAL}, "versions": {"1.0.0": {"git-tree-sha1": request["tree"]}}}])
+                {"registry": {"uuid": GENERAL, "sha256": checksum}, "versions": {"1.0.0": {"git-tree-sha1": request["tree"]}}}])
             archive = root / "catalog.gz"
             archive.write_bytes(gzip.compress((json.dumps(package) + "\n").encode()))
             snapshot = root / "snapshots" / retain(archive, root)
@@ -204,3 +205,12 @@ class RuntimeProjectionInputsTest(unittest.TestCase):
             self.assertEqual(changed["phases"]["load"]["status"], "verified")
             package["runtime_observations"] = [old, changed]
             self.assertFalse(any(e["kind"] == "runtime_regression" for e in runtime_milestones(package)))
+            revised = root / "revised.gz"
+            revised.write_bytes(gzip.compress((json.dumps(package) + "\n").encode()))
+            current = root / "snapshots" / retain(revised, root, snapshot.name)
+            shard = Path("package-feeds/123.json")
+            for feed in (json.loads((current / "observations.json").read_bytes()),
+                         json.loads((current / shard).read_bytes())[request["uuid"]]["observations"]):
+                self.assertFalse(any(e["kind"] == "runtime_regression" for e in feed))
+                self.assertEqual(2, sum(e["kind"] == "runtime_observation" for e in feed))
+            self.assertEqual(local, json.loads((snapshot / shard).read_bytes())[request["uuid"]]["observations"])

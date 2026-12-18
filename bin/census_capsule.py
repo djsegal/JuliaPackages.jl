@@ -27,7 +27,7 @@ from build_census import (AllocationError, allocated_bytes, julia_count, julia_p
 from census_offline_pilot import PROFILE, stage_archive, verify_policy
 from census_packed import (LAPTOP_FLOOR, SCRATCH_ROOT, SCRATCH_SHARDS, BuildPaused, BuildStorageLimit, authority_tables,
                            packed_registry, scratch_usage)
-from recover_release_trees import (COMPRESSED_LIMIT, TREE_LIMIT, archive_path, archive_tree, git_object,
+from recover_release_trees import (COMPRESSED_LIMIT, TREE_LIMIT, XZ_MAGIC, archive_path, archive_tree, git_object,
                                    receipt_archive_path, receipt_limit)
 from registry_census import public_url
 from storage_guard import STOP_AT, run_guarded
@@ -115,6 +115,11 @@ def archive_opener():
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+# A deliberately narrow subset with one spelling per Julia VersionNumber.
+_COMPONENT = r"(?:0|[1-9][0-9]*)"
+CANONICAL_RELEASE = re.compile(rf"{_COMPONENT}[.]{_COMPONENT}[.]{_COMPONENT}(?:[+]{_COMPONENT})?")
 
 
 def normalized_version(version):
@@ -353,16 +358,7 @@ class CapsuleRun:
         self.optimized = (production or {}).get('compare_no_declarations', False)
         self.skip_empty_artifact_scan = self.optimized or (production or {}).get('skip_empty_artifact_scan', False)
         self.full_registry = bool(resolver_registries)
-        self.origins = {}
-        self.overlapping_uuids = set()
-        for registry_path in self.registries:
-            index = self.registry_table(registry_path, 'Registry.toml')['packages']
-            if overlap := self.origins.keys() & index.keys():
-                if not overlap_experiment:
-                    raise RegistryOverlap(overlap)
-                self.overlapping_uuids.update(overlap)
-            for uuid, entry in index.items():
-                self.origins[uuid] = (registry_path, entry['path'])
+        self.index_origins(overlap_experiment)
         self.sealed = work / 'sealed'
         self.sealed.mkdir()
         self.profile = work / 'capsule.sb'
@@ -404,6 +400,48 @@ class CapsuleRun:
                     raise ValueError('Packed registry archive changed')
             elif (path / '.snapshot').read_text().strip() != fingerprint:
                 raise ValueError('Registry fingerprint mismatch')
+
+    def index_origins(self, allow_overlap):
+        self.origins = {}
+        self.shared_origins = {}
+        for registry in self.registries:
+            index = self.registry_table(registry, 'Registry.toml')['packages']
+            if not allow_overlap and (overlap := self.origins.keys() & index.keys()):
+                raise RegistryOverlap(overlap)
+            for uuid, entry in index.items():
+                location = registry, entry['path']
+                if uuid in self.origins:
+                    self.shared_origins[uuid] = [self.origins.pop(uuid)]
+                if uuid in self.shared_origins:
+                    self.shared_origins[uuid].append(location)
+                else:
+                    self.origins[uuid] = location
+        self.overlapping_uuids = set(self.shared_origins)
+
+    def source_origin(self, entry):
+        uuid = entry['uuid']
+        if uuid not in self.shared_origins:
+            return self.origins[uuid]
+        # Pkg merges bounds from every registry listing the selected version.
+        # Only disjoint versions have a unique authority. Refuse aliases that
+        # Julia could normalize to the same VersionNumber, even for yanked rows.
+        if (not self.full_registry or (self.production or {}).get('scope') != CURRENT_FULL_REGISTRY_SCOPE
+                or 'git-tree-sha1' not in entry):
+            raise RegistryOverlap([uuid])
+        matches = []
+        for registry, relative in self.shared_origins[uuid]:
+            versions = self.registry_table(registry, f'{relative}/Versions.toml')
+            if not all(CANONICAL_RELEASE.fullmatch(v) for v in versions):
+                raise RegistryOverlap([uuid])
+            if entry['version'] in versions:
+                matches.append((registry, relative))
+        if len(matches) != 1:
+            raise RegistryOverlap([uuid])
+        registry, relative = matches[0]
+        package = self.registry_table(registry, f'{relative}/Package.toml')
+        if (package['uuid'], package['name']) != (uuid, entry['name']):
+            raise ValueError('Selected registry package identity mismatch')
+        return registry, relative
 
     def registry_id(self, path):
         return self.packed[path]['uuid'] if self.packed else path.name
@@ -480,8 +518,8 @@ class CapsuleRun:
             result['julia_flags'] = test_flags
         return result
 
-    def mirror_source(self, uuid, tree):
-        location = self.origins.get(uuid)
+    def mirror_source(self, uuid, tree, location=None):
+        location = location or self.origins.get(uuid)
         if not location:
             return None
         registry, relative = location
@@ -527,14 +565,16 @@ class CapsuleRun:
             pass
         return None
 
-    def archive(self, tree, url, expected_digest=None, *, source_uuid=None):
+    def archive(self, tree, url, expected_digest=None, *, source_uuid=None, source_location=None):
         coordinate = {'kind': 'artifact' if expected_digest else 'publisher_source',
                       'tree': tree, 'source': url, 'sha256': expected_digest}
         # Check the release store first. Never scan prior shards on a store hit.
         stores = (self.root / 'release-trees', self.archive_dir, *self.archive_caches)
         for directory in stores:
             path = archive_path(directory, tree)
-            candidates = [path, directory / f'{tree}.tar.bz2'] if expected_digest else [path]
+            candidates = [path]
+            if expected_digest:
+                candidates.extend(directory / f'{tree}.tar.{ext}' for ext in ('bz2', 'xz'))
             for path in candidates:
                 try:
                     if not path.is_file() or path.is_symlink() or path.stat().st_size > self.archive_limit:
@@ -546,13 +586,13 @@ class CapsuleRun:
                     checksum = sha256(data).hexdigest()
                     if expected_digest and checksum != expected_digest:
                         continue
-                    if archive_tree(data, allow_bzip2=bool(expected_digest)) == tree:
+                    if archive_tree(data, artifact_codecs=bool(expected_digest)) == tree:
                         return path, checksum, 'verified_local_archive'
                 except (ValueError, EOFError, OSError, tarfile.TarError):
                     if directory not in self.archive_caches:
                         raise
         if source_uuid and not expected_digest:
-            local = self.mirror_source(source_uuid, tree)
+            local = self.mirror_source(source_uuid, tree, source_location)
             if local:
                 return local
         if not self.allow_fetch:
@@ -592,9 +632,9 @@ class CapsuleRun:
             raise Unsupported('archive acquisition limit', blocked_archive=coordinate, reason_code=code)
         checksum = sha256(data).hexdigest()
         if ((expected_digest and checksum != expected_digest)
-                or archive_tree(data, allow_bzip2=bool(expected_digest)) != tree):
+                or archive_tree(data, artifact_codecs=bool(expected_digest)) != tree):
             raise ValueError(f'archive proof mismatch: {tree}')
-        suffix = 'bz2' if data.startswith(b'BZh') else 'gz'
+        suffix = 'xz' if data.startswith(XZ_MAGIC) else 'bz2' if data.startswith(b'BZh') else 'gz'
         path = self.archive_dir / f'{tree}.tar.{suffix}'
         with path.open('xb') as output:
             output.write(data)
@@ -603,7 +643,7 @@ class CapsuleRun:
     def archive_room(self):
         return SOURCE_BUDGET - TREE_LIMIT - allocated_bytes(self.sealed, self.archive_dir)
 
-    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False, allow_bzip2=False):
+    def stage_input(self, archive, checksum, tree, *, limit=COMPRESSED_LIMIT, tree_verified=False, artifact_codecs=False):
         if shutil.disk_usage(self.root).free < STOP_AT + SOURCE_BUDGET:
             raise SourceDiskFloor('disk_floor')
         if self.archive_room() < 0:
@@ -612,7 +652,7 @@ class CapsuleRun:
         # The digest binds the staged bytes to the archive whose tree was checked.
         try:
             stage_archive(archive, staging, checksum, tree, limit=limit, tree_verified=self.optimized and tree_verified,
-                          allow_bzip2=allow_bzip2)
+                          artifact_codecs=artifact_codecs)
         except FileExistsError as error:
             # Distinct Git names can alias on the scratch filesystem. Never merge them.
             if not error.filename or not Path(error.filename).is_relative_to(staging):
@@ -630,7 +670,8 @@ class CapsuleRun:
         if key not in self.source_receipts:
             url = f'https://storage.julialang.net/package/{uuid}/{tree}'
             store = self.root / 'release-trees'
-            registry = self.registry_id(self.origins[uuid][0]) if uuid in self.origins else None
+            location = self.source_origin(entry) if self.production else self.origins.get(uuid)
+            registry = self.registry_id(location[0]) if location else None
             receipt = store / 'receipts' / f'{uuid}-{registry}-{tree}.json'
             proof = json.loads(receipt.read_text()) if receipt.is_file() else {}
             limit = self.archive_limit
@@ -642,7 +683,7 @@ class CapsuleRun:
                     raise ValueError(f'{name}: reviewed local archive unavailable')
                 checksum, cache, limit = proof['archive_sha256'], proof['custody_bound'], receipt_limit(proof)
             else:
-                archive, checksum, cache = self.archive(tree, url, source_uuid=uuid)
+                archive, checksum, cache = self.archive(tree, url, source_uuid=uuid, source_location=location)
                 tree_verified = True
             staging = self.stage_input(archive, checksum, tree, limit=limit, tree_verified=tree_verified)
             declared = package_project(staging)
@@ -681,7 +722,7 @@ class CapsuleRun:
             path = self.sealed / 'artifacts' / tree
             if not path.exists():
                 staging = self.stage_input(archive, actual, tree, limit=self.archive_limit, tree_verified=True,
-                                           allow_bzip2=True)
+                                           artifact_codecs=True)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 staging.rename(path)
             self.artifact_receipts[key] = {'tree': tree, 'sha256': actual, 'declared_url': declared_url,
@@ -692,6 +733,7 @@ class CapsuleRun:
         entries = manifest_entries(job)
         stdlib = self.shipped / 'stdlib' / 'v1.13'
         overlap = {entry['uuid'] for entry in entries if entry['uuid'] in self.overlapping_uuids
+                   and (not self.full_registry or not self.production or 'git-tree-sha1' not in entry)
                    and not matches_shipped_manifest_entry(entry, entries, stdlib)}
         if overlap:
             raise RegistryOverlap(overlap)
@@ -705,7 +747,7 @@ class CapsuleRun:
                 if not matches_shipped_manifest_entry(entry, entries, stdlib):
                     raise ValueError(f'{entry["name"]}: closure differs from shipped Project')
             if self.production and 'git-tree-sha1' in entry:
-                registry, relative = self.origins[entry['uuid']]
+                registry, relative = self.source_origin(entry)
                 release = self.registry_table(registry, f'{relative}/Versions.toml')[entry['version']]
                 if release['git-tree-sha1'] != entry['git-tree-sha1'] or release.get('yanked'):
                     raise ValueError(f'{entry["name"]}: closure differs from non-yanked registry release')
@@ -932,6 +974,136 @@ def run(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, 
         return receipt
 
 
+def _read_bounded_toml(path, limit=16384):
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return None
+    raw = path.read_bytes()
+    if len(raw) > limit:
+        return {}
+    try:
+        parsed = tomllib.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def classify_resolver_failure(job, request, report, *, alternate=None, resolver_registries=(), dependency_pins=()):
+    """Classify failed resolution without weakening tree proofs or crediting bundled stdlibs as verified."""
+    refusal = job / 'resolver-rejection.txt'
+    report['status'] = (('resolver_rejected' if alternate or resolver_registries else 'general_resolver_rejected')
+                        if refusal.is_file() else 'resolver_job_error')
+    unsupported = job / 'unsupported-dependency.txt'
+    if unsupported.is_file():
+        report.update(status='unsupported', reason='dependency: ' + unsupported.read_text())
+        return report
+
+    targets = {request[1]: (request[0], request[2], request[3])}
+    for pin in dependency_pins:
+        targets[pin['uuid']] = (pin['name'], pin['version'], pin['tree'])
+
+    bundled_path = job / 'bundled-stdlib.toml'
+    if bundled_path.exists() or bundled_path.is_symlink():
+        data = _read_bounded_toml(bundled_path)
+        uuid = data.get('uuid') if isinstance(data, dict) else None
+        expected = targets.get(uuid)
+        valid = (
+            isinstance(data, dict)
+            and data.get('kind') == 'bundled_stdlib_runtime'
+            and expected is not None
+            and (data.get('name'), data.get('requested_version'), data.get('requested_tree')) == expected
+            and HEX40.fullmatch(data['requested_tree']) is not None
+            and data.get('bundled_tree_hash_present') is False
+            and 'bundled_tree_hash' not in data
+            and data.get('registry_source_proven') is False
+            and data.get('julia_version') == '1.13.5'
+            and data.get('julia_revision') == REVISION
+            and isinstance(data.get('bundled_name'), str) and bool(data['bundled_name'])
+            and isinstance(data.get('bundled_version'), str)
+        )
+        if not valid:
+            report.update(
+                status='source_or_manifest_proof_failed',
+                reason_code='invalid_stdlib_provenance',
+                reason='invalid bundled stdlib provenance record',
+            )
+            return report
+        req_name, req_ver, req_tree = expected
+        bname = data['bundled_name']
+        bver = data['bundled_version']
+        version_matches = bool(bver) and normalized_version(bver) == normalized_version(req_ver)
+        code = 'bundled_stdlib_no_tree_hash' if version_matches else 'bundled_stdlib_version_mismatch'
+        report.update(
+            status='unsupported',
+            reason_code=code,
+            reason=(
+                f"bundled Julia {data['julia_version']} stdlib runtime ({bname} {bver or 'unversioned'}, "
+                f"tree_hash=null) cannot prove versioned registry source ({req_name} {req_ver}, tree={req_tree})"
+            ),
+            stdlib_provenance={
+                'kind': 'bundled_stdlib_runtime',
+                'target_role': 'root' if uuid == request[1] else 'dependency_pin',
+                'registry_source': {'name': req_name, 'uuid': uuid, 'version': req_ver, 'tree': req_tree},
+                'bundled_runtime': {
+                    'name': bname,
+                    'version': bver or None,
+                    'tree_hash': None,
+                    'julia_version': data['julia_version'],
+                    'julia_revision': data['julia_revision'],
+                    'version_matches_request': version_matches,
+                },
+                'registry_source_proven': False,
+            },
+        )
+        return report
+
+    mismatch_path = job / 'resolved-tree-mismatch.toml'
+    if mismatch_path.exists() or mismatch_path.is_symlink():
+        data = _read_bounded_toml(mismatch_path)
+        uuid = data.get('uuid') if isinstance(data, dict) else None
+        expected = targets.get(uuid)
+        resolved_tree = data.get('resolved_tree') if isinstance(data, dict) else None
+        valid = (
+            isinstance(data, dict)
+            and data.get('kind') == 'resolved_tree_mismatch'
+            and expected is not None
+            and (data.get('name'), data.get('requested_version'), data.get('requested_tree')) == expected
+            and isinstance(resolved_tree, str) and HEX40.fullmatch(resolved_tree) is not None
+            and resolved_tree != expected[2]
+            and isinstance(data.get('is_stdlib'), bool)
+        )
+        if not valid:
+            report.update(
+                status='source_or_manifest_proof_failed',
+                reason_code='resolved_tree_mismatch',
+                reason='invalid resolved tree mismatch record',
+            )
+            return report
+        req_name, req_ver, req_tree = expected
+        rver = data.get('resolved_version') if isinstance(data.get('resolved_version'), str) else ''
+        report.update(
+            status='source_or_manifest_proof_failed',
+            reason_code='resolved_tree_mismatch',
+            reason=f'{req_name}: resolved tree {resolved_tree} does not match requested registry tree {req_tree}',
+            tree_mismatch={
+                'target_role': 'root' if uuid == request[1] else 'dependency_pin',
+                'name': req_name,
+                'uuid': uuid,
+                'requested_version': req_ver,
+                'requested_tree': req_tree,
+                'resolved_version': rver or None,
+                'resolved_tree': resolved_tree,
+                'is_stdlib': data['is_stdlib'],
+            },
+        )
+        return report
+
+    if (report.get('resolver', {}).get('status') == 'timeout'
+            and not refusal.is_file() and not (job / 'resolve-error.log').is_file()
+            and report.get('campaign_queue')):
+        report.update(status='resolver_timeout', reason_code=report['resolver']['timeout_cause'])
+    return report
+
+
 def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_caches, registry=None, production=None,
                 alternate=None, runtime_candidates=None, *, resolver_registries=(), scratch=None, managed=False,
                 execution_selection=None):
@@ -971,16 +1143,12 @@ def run_capsule(root, work, cohort, fingerprint, fetch, batch_resolver, archive_
             report['coverage_policy'] = COVERAGE_POLICY
         results.append(report)
         if not (job / 'resolved.txt').is_file():
-            refusal = job / 'resolver-rejection.txt'
-            report['status'] = (('resolver_rejected' if alternate or resolver_registries else 'general_resolver_rejected')
-                                if refusal.is_file() else 'resolver_job_error')
-            unsupported = job / 'unsupported-dependency.txt'
-            if unsupported.is_file():
-                report.update(status='unsupported', reason='dependency: ' + unsupported.read_text())
-            elif (report.get('resolver', {}).get('status') == 'timeout'
-                  and not refusal.is_file() and not (job / 'resolve-error.log').is_file()
-                  and report.get('campaign_queue')):
-                report.update(status='resolver_timeout', reason_code=report['resolver']['timeout_cause'])
+            classify_resolver_failure(
+                job, request, report,
+                alternate=alternate,
+                resolver_registries=resolver_registries,
+                dependency_pins=row.get('dependency_pins', ()),
+            )
             runner.save_job(job, report)
             continue
         report['resolve_seconds'] = round(float((job / 'resolved.txt').read_text()), 3)

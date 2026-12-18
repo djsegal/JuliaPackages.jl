@@ -72,3 +72,42 @@ class AnvilTest(TestCase):
             with self.assertRaisesRegex(anvil.campaign.LedgerConflict, "Duplicate anvil admission"):
                 anvil.import_task(root, plan, 0, production)
             self.assertEqual(len(list((root / anvil.LEDGER).glob("*/attempts/*/receipt.json"))), 1)
+
+    def test_non_verified_linux_failure_persists_bounded_diagnostic_logs_without_symlink_escape(self):
+        row = dict(name="StdlibConflict", uuid="u-1", version="1.0.0", tree="t" * 40, registry_uuid=anvil.capsule.GENERAL)
+        plan = dict(generation="gen51", chunks=[[dict(name="shard-fail", rows=[row])]])
+
+        def failing_stub(root, work, plan, shard):
+            (work / "resolver").mkdir()
+            (work / "resolver/resolve.log").write_bytes(b"X" * (anvil.DIAGNOSTIC_LOG_LIMIT + 500) + b"TAIL_MARKER")
+            job = work / "run-0"
+            job.mkdir()
+            (job / "resolve-error.log").write_text("stdlib tree mismatch detail\n")
+            secret = root / "outside.log"
+            secret.write_text("SECRET_OUTSIDE\n")
+            (job / "escape.log").symlink_to(secret)
+            return dict(
+                fence=anvil.FENCE, platform=anvil.ANVIL, registry_generation=plan["generation"],
+                registry_archive={"uuid": anvil.capsule.GENERAL},
+                results=[dict(request=row, status="resolver_job_error", platform=anvil.ANVIL,
+                              job=job.name, phases={}, resolver={"status": "verified"})],
+            )
+
+        with TemporaryDirectory() as temporary, patch.object(
+                anvil.shutil, "disk_usage", return_value=SimpleNamespace(free=100_000_000_000)):
+            root = Path(temporary)
+            (root / "build-census").mkdir()
+            output = root / "diag"
+            anvil.execute(root, plan, 0, output, failing_stub)
+            receipt = anvil.read(output / "0/shard-fail/receipt.json")
+            logs = receipt["results"][0]["diagnostic_logs"]
+            by_path = {entry["path"]: entry for entry in logs}
+            self.assertIn("diagnostics/resolver/resolve.log", by_path)
+            self.assertIn("run-0/resolve-error.log", by_path)
+            self.assertNotIn("run-0/escape.log", by_path)
+            self.assertTrue(by_path["diagnostics/resolver/resolve.log"]["truncated"])
+            saved_res = (output / "0/shard-fail/diagnostics/resolver/resolve.log").read_bytes()
+            self.assertTrue(saved_res.endswith(b"TAIL_MARKER"))
+            self.assertEqual(sha256(saved_res).hexdigest(), by_path["diagnostics/resolver/resolve.log"]["sha256"])
+            self.assertEqual((output / "0/shard-fail/run-0/resolve-error.log").read_text(), "stdlib tree mismatch detail\n")
+            self.assertNotIn("diagnostic_logs", anvil.sealed(receipt["results"][0]))

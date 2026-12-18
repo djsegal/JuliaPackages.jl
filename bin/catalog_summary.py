@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from build_census import (GENERAL, build_targets, jobs, matching_outcome, read_receipt, receipt_history, receipt_scope,
                           registry_fingerprint, registry_snapshot)
 from census_full import ORIGINAL, READY, coordinate, current_admission, ready_rows, receipt_paths as full_receipt_paths
-from discover import cached_repository_pages, project_page_observation, repository_page_counts
+from discover import cached_project_observation, cached_repository_counts, missing_page_numbers
 from github_catalog import github_repo
 from mirror_repositories import repository_urls
 from recover_release_trees import ARCHIVE_LIMIT_OUTCOMES, receipt_archive_path
@@ -623,18 +623,16 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None, mirror_
         status = receipt["status"]
         counts = None
         if source == "github-code" and status != "split":
-            _, pages = cached_repository_pages(path.parent.parent, partition, receipt["expected_pages"])
-            measured, counts = project_page_observation(pages)
+            measured, counts = cached_project_observation(path.parent.parent, partition, receipt["expected_pages"])
             status = "stale" if status == "stale" and measured == "stable" else measured
             totals = current.setdefault("leaf_totals", Counter())
             for key in ("advertised", "received_rows", "unique_locations", "nonpublic_rows_excluded"):
                 totals[key] += (counts or {}).get(key, 0)
             totals["leaves_with_exclusion_counts"] += "nonpublic_rows_excluded" in (counts or {})
-        if status in {"pages_observed", "repository_count_mismatch"} and partition in reconciliation:
-            _, pages = cached_repository_pages(path.parent.parent, partition, receipt["expected_pages"])
-            if pages:
-                complete, counts = repository_page_counts(pages)
-                status = "pages_observed" if complete else "repository_count_mismatch"
+        if (source == "github" and status in {"pages_observed", "repository_count_mismatch"}
+                and (partition in reconciliation or missing_page_numbers(path.parent.parent, partition, receipt["expected_pages"]))):
+            _, complete, counts = cached_repository_counts(path.parent.parent, partition, receipt)
+            status = "pages_observed" if complete else "repository_count_mismatch"
         if not status.startswith("split"):
             checked_at = receipt["observed_at"]
             weekly_status = status
@@ -644,7 +642,9 @@ def summary(snapshot, inventory, queue, julia, registry_generation=None, mirror_
                 last = raw / f"{partition}-{receipt['expected_pages']}.json"
                 checked_at = min((probe.stat().st_mtime if probe.is_file() else 0) for probe in (first, last))
                 weekly = root / "maintenance/weekly-github" / path.name
-                if weekly.is_file():
+                if (counts or {}).get("missing_page_numbers"):
+                    checked_at = 0
+                elif weekly.is_file():
                     check = json.loads(weekly.read_bytes())
                     if check["attempted_at"] > checked_at:
                         checked_at, weekly_status = check["attempted_at"], check["status"]

@@ -168,6 +168,32 @@ def cached_repository_pages(root, partition, expected):
     return paths, [json.loads(path.read_text()) for path in paths if path.is_file()]
 
 
+def missing_page_numbers(root, partition, expected):
+    return [page for page in range(1, expected + 1) if not (root / f"{partition}-{page}.json").is_file()]
+
+
+def cached_project_observation(root, partition, expected):
+    _, pages = cached_repository_pages(root, partition, expected)
+    status, counts = project_page_observation(pages)
+    # A smaller first page can look complete after an interrupted replacement.
+    if len(pages) != expected:
+        return "missing_pages", {**counts, "missing_page_numbers": missing_page_numbers(root, partition, expected)}
+    return status, counts
+
+
+def cached_repository_counts(root, partition, receipt):
+    expected = receipt["expected_pages"]
+    paths, pages = cached_repository_pages(root, partition, expected)
+    if pages:
+        complete, counts = repository_page_counts(pages)
+    else:
+        complete, counts = False, {"advertised": receipt["advertised"], "unique_repositories": 0, "received_rows": 0}
+    if len(pages) != expected:
+        counts["missing_page_numbers"] = missing_page_numbers(root, partition, expected)
+        complete = False
+    return paths, complete, counts
+
+
 def repository_query(start, end, sizes=None, seconds=None):
     created = f"{start}..{end}"
     if seconds:
@@ -192,15 +218,12 @@ def retry_repository_leaves(root, limit):
                              r"(?:-size-(\d+)-(\d+|over))?(?:-second-(\d+)-(\d+))?", partition)
         if not match or receipt["status"] not in {"pages_observed", "repository_count_mismatch"}:
             continue
-        if receipt["status"] == "pages_observed" and receipt.get("unique_repositories") == receipt["advertised"]:
-            continue
         expected = receipt["expected_pages"]
-        paths, cached = cached_repository_pages(root, partition, expected)
-        if cached:
-            complete, counts = repository_page_counts(cached)
-        else:
-            complete, counts = False, {"advertised": receipt["advertised"], "unique_repositories": 0, "received_rows": 0}
-        if complete and len(cached) == expected:
+        if (receipt["status"] == "pages_observed" and receipt.get("unique_repositories") == receipt["advertised"]
+                and not missing_page_numbers(root, partition, expected)):
+            continue
+        paths, complete, counts = cached_repository_counts(root, partition, receipt)
+        if complete:
             due = min(path.stat().st_mtime for path in paths) + BoundaryRefresh.age
             coverage(root, partition, "pages_observed", **counts, expected_pages=expected,
                      retry_after=receipt.get("retry_after", due))
@@ -339,8 +362,7 @@ def retry_project_leaves(root, limit):
             continue
         partition = receipt["partition"]
         expected = receipt["expected_pages"]
-        _, cached = cached_repository_pages(root, partition, expected)
-        status, counts = project_page_observation(cached)
+        status, counts = cached_project_observation(root, partition, expected)
         if status == "stable" and receipt.get("retry_after", 0) > time.time():
             continue
         if status == "capped":

@@ -24,7 +24,9 @@ from reviewed_intake import CODEBERG, EMSE
 HASH = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 LINE_TRIVIA = rb"(?:[ \t]*(?:\#(?!\=)[^\r\n]*)?\r?\n)*"
 STATIC_INCLUDE = re.compile(
-    LINE_TRIVIA + rb'[ \t]*Base\.include\(@__MODULE__,[ \t]*"([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.jl)"\)[ \t]*'
+    LINE_TRIVIA + rb'[ \t]*Base\.include\(@__MODULE__,[ \t]*'
+    rb'(?:"([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.jl)"|'
+    rb'joinpath\(@__DIR__,[ \t]*"\.\.",[ \t]*"([A-Za-z0-9_-]+\.jl)"\))\)[ \t]*'
     + rb"(?:\r?\n" + LINE_TRIVIA + rb")?"
 )
 
@@ -34,7 +36,14 @@ def static_module_target(body, module_path, name, blob):
     shim = STATIC_INCLUDE.fullmatch(body.removeprefix(BOM_UTF8))
     if not shim:
         return None
-    target = posixpath.join(posixpath.dirname(module_path), shim[1].decode())
+    directory = posixpath.dirname(module_path)
+    if shim[2]:
+        # One parent from the conventional src entry stays inside the package.
+        if posixpath.basename(directory) != "src" or posixpath.basename(module_path) != name + ".jl":
+            return None
+        target = posixpath.join(posixpath.dirname(directory), shim[2].decode())
+    else:
+        target = posixpath.join(directory, shim[1].decode())
     try:
         oid, source = blob(target)
     except (subprocess.CalledProcessError, FileNotFoundError):

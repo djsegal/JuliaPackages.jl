@@ -1,4 +1,6 @@
 import os
+
+from passage_pilot import extract_archive
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -27,7 +29,10 @@ class ReleaseTagTest(unittest.TestCase):
             git('init', '-q')
             (working / 'packages/Example').mkdir(parents=True)
             (working / 'packages/Example/Project.toml').write_text(f'name = "Example"\nuuid = "{uuid}"\nversion = "1.2.3"\n')
-            git('add', 'packages/Example/Project.toml')
+            doc = working / 'packages/Example/docs/src/Guide #1.md'
+            doc.parent.mkdir(parents=True)
+            doc.write_text("# Start here\n")
+            git('add', 'packages/Example')
             git('commit', '-qm', 'Fixture release')
             git('tag', 'v1.2.3')
             git('tag', '-a', 'Example-v1.2.3', '-m', 'Fixture annotation')
@@ -50,5 +55,35 @@ class ReleaseTagTest(unittest.TestCase):
             self.assertIsNone(accepted({**package, 'latest_version': '1.2.4'}, evidence))
             self.assertIsNone(verify(root, {**scope, 'tree': root_tree}))
             self.assertEqual(candidates({**package, 'registrations': [registration, {**registration, 'subdir': 'other'}]}), [])
+            with (root / "release.tar.gz").open("wb") as stream:
+                subprocess.run(["git", "archive", "--format=tar.gz", tree], cwd=working, env=env,
+                               stdout=stream, check=True)
+            store = root / "release-trees"
+            store.mkdir()
+            (root / "release.tar.gz").rename(store / f"{tree}.tar.gz")
+
+            def locate(**changes):
+                inputs = dict(package, registered_release_tag=evidence)
+                status, rows = extract_archive(root, {**inputs, **changes})
+                self.assertEqual(status, "indexed")
+                row, = rows
+                return row
+
+            row = locate()
+            self.assertEqual(row["source"], f"{repository}/blob/{commit}/packages/Example/docs/src/Guide%20%231.md#L1-L1")
+            self.assertEqual(row["archive_source"], f"https://storage.julialang.net/package/{uuid}/{tree}")
+            self.assertEqual(row["source_scope"], "exact_release_locator")
+            for changes in ({"registered_release_tag": None},
+                            {"registered_release_tag": {**evidence, "tree": root_tree}},
+                            {"registered_release_tag": {**evidence, "registry": "other"}},
+                            {"source_authority": {"status": "unresolved"}},
+                            {"readme_source_conflict": {"reason": "review"}},
+                            {"registrations": [{**registration, "verified_public_origin": {
+                                "repository": "https://github.com/julia-example/Other.jl"}}]}):
+                archive = locate(**changes)
+                self.assertIsNone(archive["commit"])
+                self.assertEqual(archive["source"], row["archive_source"])
+                self.assertEqual(archive["source_scope"], "exact_local_archive")
+                self.assertEqual(archive["blob"], row["blob"])
             git('--git-dir', str(mirror), 'tag', '-d', 'Example-v1.2.3')
             self.assertIsNone(verify(root, scope))

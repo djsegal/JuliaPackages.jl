@@ -17,6 +17,7 @@ from pkgeval_feed import SNAPSHOT_HISTORY, history_observations
 from storage_guard import STOP_AT
 from registry_census import public_url
 from compose_catalog import GENERAL
+from catalog_release import COMPRESSION_LEVEL, fixture_history_bytes
 
 
 def records(path):
@@ -193,13 +194,13 @@ def registry_history(root, current):
                   (root / "registry-current").glob("*/ready") if path.stat().st_mtime <= at)[-6:]
 
 
-def addition_coordinate(row):
-    return tuple(row[key] for key in ("registry", "uuid", "version", "tree"))
+def transition_coordinate(row):
+    return tuple(row[key] for key in ("registry", "uuid", "version", "tree", "kind"))
 
 
-def reconcile_additions(rows, history):
-    """Fold only ranges whose endpoint belongs to the same witnessed presence run."""
-    coords = {addition_coordinate(row) for row in rows}
+def reconcile_transitions(rows, history):
+    """Fold overlapping observations within one continuous presence or withdrawal."""
+    coords = {transition_coordinate(row) for row in rows}
     states = defaultdict(list)
     wanted = {key[1] for key in coords}
     seen = set()
@@ -217,8 +218,10 @@ def reconcile_additions(rows, history):
                     continue
                 for version, release in entry["versions"].items():
                     coord = authority, uuid, version, release.get("git-tree-sha1")
-                    if coord in coords:
-                        present[authority].add(coord)
+                    for kind in ("registry_addition", "registry_yank"):
+                        key = (*coord, kind)
+                        if key in coords and (kind == "registry_addition" or release.get("yanked")):
+                            present[authority].add(key)
         first = (registered - seen) if seen else set()
         for authority in states.keys() | revisions.keys():
             track = states[authority]
@@ -229,7 +232,7 @@ def reconcile_additions(rows, history):
 
     groups = defaultdict(list)
     for row in rows:
-        key = addition_coordinate(row)
+        key = transition_coordinate(row)
         track = states[key[0]]
         revisions = [revision for revision, _, _ in track]
         pair = row["registry_before"], row["registry_after"]
@@ -258,7 +261,8 @@ def reconcile_additions(rows, history):
                 {field: row[field] for field in ("registry_before", "registry_after", "observed_at")}
                 for row in sorted(transitions.values(), key=lambda row: row["observed_at"])
             ]
-        if any(left[0] == pair[0] and right[0] == pair[1] and key in right[1] and key[1] in right[2]
+        if event["kind"] == "registry_addition" and any(
+               left[0] == pair[0] and right[0] == pair[1] and key in right[1] and key[1] in right[2]
                for left, right in zip(states[key[0]], states[key[0]][1:])):
             event["first_observed_registration"] = True
         yield event
@@ -280,7 +284,7 @@ def recent_observations(rows, limit):
                     key=observation_order)
 
 
-def retain_package_feeds(partial, previous, releases, observations, additions=None):
+def retain_package_feeds(partial, previous, releases, observations, replacements=None, *, expected_shards=None):
     shards = defaultdict(dict)
     prior_shards = {}
 
@@ -292,12 +296,18 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
     for event in observations:
         history(event["uuid"])["observations"].append(event)
     if previous:
-        for shard in (previous / "package-feeds").glob("*.json"):
+        paths = list((previous / "package-feeds").glob("*.json"))
+        if expected_shards is not None and {path.stem for path in paths} != set(expected_shards):
+            raise ValueError("Parent package feed inventory mismatch")
+        for shard in paths:
             body = shard.read_bytes()
             prior_shards[shard.stem] = (shard, sha256(body).hexdigest())
+            if expected_shards is not None and prior_shards[shard.stem][1] != expected_shards[shard.stem]:
+                raise ValueError("Parent package feed checksum mismatch")
             for uuid, feed in json.loads(body).items():
                 for kind, events in feed.items():
-                    history(uuid)[kind].extend(events)
+                    # Derive comparisons again from verified samples. Keep raw historical observations.
+                    history(uuid)[kind].extend(e for e in events if e.get("kind") != "runtime_regression")
 
     directory = partial / "package-feeds"
     directory.mkdir(exist_ok=True)
@@ -308,8 +318,8 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
                                         key=lambda row: (row["published_at"], row["source"]))
             by_kind = defaultdict(list)
             events = feed["observations"]
-            if additions:
-                events = [additions.get(observation_key(event), event) for event in events]
+            if replacements:
+                events = [replacements.get(observation_key(event), event) for event in events]
             for event in events:
                 by_kind[event["kind"]].append(event)
             feed["observations"] = sorted((row for group in by_kind.values() for row in recent_observations(group, 25)),
@@ -330,8 +340,59 @@ def retain_package_feeds(partial, previous, releases, observations, additions=No
 
 def retain_fixture_history(folder, tombstones):
     path = folder / "fixture-history.json"
-    path.write_text(json.dumps(tombstones, sort_keys=True) + "\n")
+    path.write_bytes(fixture_history_bytes(tombstones))
     return digest(path)
+
+
+def release_feed_bytes(events):
+    releases = nlargest(40, events, key=lambda row: (row["published_at"], row["uuid"]))
+    return (json.dumps(releases, ensure_ascii=False) + "\n").encode()
+
+
+def compact_manifest(document):
+    compact = {key: value for key, value in document.items() if key != "package_feeds"}
+    compact["package_feed_shards"] = len(document["package_feeds"])
+    return compact
+
+
+def verify_snapshot(folder, pin, *, tombstones=None):
+    """Check all immutable files before reusing a snapshot or resuming publication."""
+    document = json.loads((folder / "manifest.json").read_bytes())
+    compact = json.loads((folder / "manifest-compact.json").read_bytes())
+    shards = document.get("package_feeds")
+    if (document.get("snapshot") != pin or not isinstance(shards, dict)
+            or compact != compact_manifest(document)):
+        raise ValueError("Retained catalog manifests disagree")
+    history = document.get("fixture_history_sha256")
+    if tombstones is not None:
+        expected = sha256(fixture_history_bytes(tombstones)).hexdigest() if tombstones else None
+        if history != expected:
+            raise ValueError("Retained catalog has different exclusion history")
+    files = {"catalog.jsonl.gz": pin,
+             "observations.json": document["observations_sha256"], SNAPSHOT_HISTORY: document["pkgeval_history_sha256"]}
+    if "changes_sha256" in document:
+        files["changes.json"] = document["changes_sha256"]
+    if history:
+        files["fixture-history.json"] = history
+    if document["delta"] is not None:
+        files["delta.jsonl.gz"] = document["delta"]["sha256"]
+    for name in ("fixture-history.json", "delta.jsonl.gz"):
+        if name not in files and (folder / name).exists():
+            raise ValueError(f"Unexpected retained file {name}")
+    feeds = folder / "package-feeds"
+    paths = list(feeds.glob("*.json"))
+    if {path.stem for path in paths} != set(shards):
+        raise ValueError("Retained package feed inventory mismatch")
+    files.update({path.relative_to(folder): shards[path.stem] for path in paths})
+    for name, checksum in files.items():
+        path = folder / name
+        if not path.is_file() or digest(path) != checksum:
+            raise ValueError(f"Retained checksum mismatch for {name}")
+    if "changes_sha256" not in document:
+        # Legacy manifests did not pin the release feed. Rebuild it from the verified archive.
+        if (folder / "changes.json").read_bytes() != release_feed_bytes(dated_releases(folder / "catalog.jsonl.gz")):
+            raise ValueError("Retained changes.json differs from the catalog")
+    return document
 
 
 def retain(source, root, previous=None, registry_generation=None, *, tombstones=None):
@@ -344,6 +405,7 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
     checksum = digest(source)
     destination = index / checksum
     if destination.is_dir():
+        verify_snapshot(destination, checksum, tombstones=tombstones)
         return checksum
 
     partial = index / f"{checksum}.partial"
@@ -358,10 +420,12 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
     counts = {"added": 0, "changed": 0, "deleted": 0, "unchanged": 0}
     count = 0
     delta = None
-    if prior_archive and prior_archive.is_file() and previous != checksum:
+    if prior_archive:
+        if not prior_archive.is_file() or digest(prior_archive) != previous:
+            raise ValueError("Parent catalog missing or changed")
         prior = {uuid: sha256(line).digest() for uuid, _, line in records(prior_archive)}
         delta_path = partial / "delta.jsonl.gz"
-        with delta_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
+        with delta_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0, compresslevel=COMPRESSION_LEVEL) as compressed:
             for uuid, package, line in records(retained):
                 count += 1
                 before = prior.pop(uuid, None)
@@ -381,7 +445,7 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
     observed_at = datetime.now(timezone.utc).isoformat()
     grouped = {"release": [], "mirror": [], "registry_addition": [], "registry_yank": [], "runtime_observation": [], "runtime_regression": []}
     history_path = partial / SNAPSHOT_HISTORY
-    with history_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
+    with history_path.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0, compresslevel=COMPRESSION_LEVEL) as compressed:
         package_events = list(dated_observations(retained, root, per_package=True, pkgeval_history=compressed))
     mirrors = set()
     for event in package_events:
@@ -390,13 +454,24 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
                 continue
             mirrors.add(event["source"])
         grouped[event["kind"]].append(event)
-    additions = {}
-    if prior_archive and prior_archive.is_file() and previous != checksum:
-        prior_observations = prior_archive.with_name("observations.json")
-        if prior_observations.is_file():
-            for event in json.loads(prior_observations.read_text()):
-                if event["kind"] in {"registry_addition", "registry_yank"}:
-                    grouped[event["kind"]].append(event)
+    replacements = {}
+    expected_shards = None
+    if prior_archive:
+        parent = json.loads(prior_archive.with_name("manifest.json").read_bytes())
+        expected_shards = parent.get("package_feeds")
+        if not isinstance(expected_shards, dict):
+            raise ValueError("Parent package feed inventory missing")
+        body = prior_archive.with_name("observations.json").read_bytes()
+        if parent.get("snapshot") != previous or sha256(body).hexdigest() != parent.get("observations_sha256"):
+            raise ValueError("Parent observation checksum mismatch")
+        # A history-only revision may be rebuilt without the activity cache.
+        carry_mirrors = counts["unchanged"] == count and not counts["deleted"]
+        for event in json.loads(body):
+            if event["kind"] in {"registry_addition", "registry_yank"}:
+                grouped[event["kind"]].append(event)
+            elif carry_mirrors and event["kind"] == "mirror" and event["source"] not in mirrors:
+                grouped["mirror"].append(event)
+                mirrors.add(event["source"])
         history = registry_history(root, registry_generation) if registry_generation else []
         for (_, before), (stamp, after) in zip(history, history[1:]):
             for event in registry_transitions(before, after, datetime.fromtimestamp(stamp, timezone.utc).isoformat()):
@@ -404,14 +479,18 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
         for event in registry_transitions(prior_archive, retained, observed_at):
             grouped[event["kind"]].append(event)
         if history:
-            raw_additions = grouped["registry_addition"]
-            grouped["registry_addition"] = list(reconcile_additions(raw_additions, history))
+            raw = grouped["registry_addition"] + grouped["registry_yank"]
+            reconciled = list(reconcile_transitions(raw, history))
+            for kind in ("registry_addition", "registry_yank"):
+                grouped[kind] = [event for event in reconciled if event["kind"] == kind]
             by_transition = {
-                (addition_coordinate(event), row["registry_before"], row["registry_after"]): event
-                for event in grouped["registry_addition"] for row in event.get("registry_transitions", [event])
+                (transition_coordinate(event), row["registry_before"], row["registry_after"]): event
+                for event in reconciled for row in event.get("registry_transitions", [event])
             }
-            additions = {observation_key(event): by_transition[addition_coordinate(event), event["registry_before"], event["registry_after"]]
-                         for event in raw_additions}
+            replacements = {
+                observation_key(event): by_transition[transition_coordinate(event), event["registry_before"], event["registry_after"]]
+                for event in raw
+            }
     observations = [event for group in grouped.values() for event in recent_observations(group, 25)]
     evidence_path = partial / "observations.json"
     evidence_path.write_text(json.dumps(observations, ensure_ascii=False) + "\n")
@@ -427,13 +506,14 @@ def retain(source, root, previous=None, registry_generation=None, *, tombstones=
     package_events.extend(grouped["registry_addition"])
     package_events.extend(grouped["registry_yank"])
     document["package_feeds"] = retain_package_feeds(partial, prior_archive.parent if prior_archive else None,
-                                                    publisher_events, package_events, additions)
+                                                    publisher_events, package_events, replacements,
+                                                    expected_shards=expected_shards)
+    (partial / "changes.json").write_bytes(release_feed_bytes(publisher_events))
+    document["changes_sha256"] = digest(partial / "changes.json")
     (partial / "manifest.json").write_text(json.dumps(document, sort_keys=True) + "\n")
-    compact = {key: value for key, value in document.items() if key != "package_feeds"}
-    compact["package_feed_shards"] = len(document["package_feeds"])
+    compact = compact_manifest(document)
     (partial / "manifest-compact.json").write_text(json.dumps(compact, sort_keys=True) + "\n")
-    releases = nlargest(40, publisher_events, key=lambda row: (row["published_at"], row["uuid"]))
-    (partial / "changes.json").write_text(json.dumps(releases, ensure_ascii=False) + "\n")
+    verify_snapshot(partial, checksum, tombstones=tombstones)
     partial.rename(destination)
     return checksum
 

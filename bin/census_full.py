@@ -22,7 +22,7 @@ CURRENT = ORIGINAL.parents[1] / "1377zzb/current-full-admission.json"
 READY = Path("maintenance/owner-after-1377zv-admission/sealed-ready-queue.json")
 READY_SHA256 = "a3559a01b774cf7959d38168304271ab71401ea58d98a5577962f8435ecad207"
 FULL_LEDGER = Path("build-census/offline-full/original")
-SAN_DATA = Path("${JULIAPACKAGES_DATA}")
+SAN_DATA = Path(os.environ.get("JULIAPACKAGES_DATA", "data")).resolve()
 
 
 def current_admission_paths():
@@ -170,8 +170,8 @@ def main():
     if args.current and (args.range_frontier or args.with_dependencies or args.alternate):
         parser.error("The current cohort does not support selection filters")
     root = SAN_DATA
-    if not root.is_relative_to(Path("${DATA_VOLUME}")) or not Path("${DATA_VOLUME}").is_mount() or not (root / "SPACE_READY").is_file():
-        parser.error("Mounted Sandia and SPACE_READY required")
+    if not root.is_dir() or not (root / "SPACE_READY").is_file():
+        parser.error("JULIAPACKAGES_DATA with SPACE_READY required")
     with (root / "build-census/census.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
